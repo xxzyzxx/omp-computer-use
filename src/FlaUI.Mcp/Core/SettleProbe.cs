@@ -16,13 +16,23 @@ namespace PlaywrightWindows.Mcp.Core;
 /// by another one is still measured and the overlay never shows up in them. Actions settle on these pixels
 /// alone (no motion for <see cref="ScreenSettle.QuietMs"/>); windows_wait stable also tracks UI Automation
 /// structure changes.
+///
+/// A probe allocates its pixel buffers once (a <see cref="WindowSampler"/>, the baseline grid and two grids the
+/// samples alternate between) and no sample allocates a bitmap or a grid.
 /// </summary>
 public sealed class SettleProbe : IDisposable
 {
+    private const int GridCells = ScreenSettle.GridColumns * ScreenSettle.GridRows;
+
     private readonly Services _services;
     private readonly WindowInfo _window;
     private readonly bool _allowScreenCopy;
+    private readonly WindowSampler _sampler;
     private readonly Sample _baseline;
+    // A sample is written into the grid that is not the tracker's last one, so the comparison never reads a grid
+    // that is being overwritten; the baseline grid is never written after Begin.
+    private readonly byte[][] _grids = { new byte[GridCells], new byte[GridCells] };
+    private int _nextGrid;
     private readonly HashSet<IntPtr> _windowsBefore;
     private readonly IntPtr _foregroundBefore;
     private Window? _element;
@@ -31,11 +41,12 @@ public sealed class SettleProbe : IDisposable
 
     private readonly record struct Sample(byte[] Grid, Rectangle Physical);
 
-    private SettleProbe(Services services, WindowInfo window, bool allowScreenCopy, Sample baseline)
+    private SettleProbe(Services services, WindowInfo window, bool allowScreenCopy, WindowSampler sampler, Sample baseline)
     {
         _services = services;
         _window = window;
         _allowScreenCopy = allowScreenCopy;
+        _sampler = sampler;
         _baseline = baseline;
         _windowsBefore = Native.TopLevelWindows().Where(Native.IsWindowVisible).ToHashSet();
         _foregroundBefore = ForegroundRoot();
@@ -68,18 +79,31 @@ public sealed class SettleProbe : IDisposable
     /// </summary>
     public static SettleProbe? Begin(Services services, WindowInfo window, bool trackStructure = false, bool allowScreenCopy = false)
     {
-        Sample? baseline;
+        var sampler = new WindowSampler();
+        var grid = new byte[GridCells];
+        bool sampled;
+        Rectangle physical;
         try
         {
-            baseline = TakeSample(window, allowScreenCopy);
+            sampled = sampler.TrySample(window, allowScreenCopy, grid, ScreenSettle.GridColumns, ScreenSettle.GridRows, out physical);
         }
         catch (ExternalException)
         {
-            // GDI+ could not render the sample: no baseline, so the caller does not settle.
+            // GDI could not render the sample: no baseline, so the caller does not settle.
+            sampler.Dispose();
             return null;
         }
-        if (baseline == null) return null;
-        var probe = new SettleProbe(services, window, allowScreenCopy, baseline.Value);
+        catch
+        {
+            sampler.Dispose();
+            throw;
+        }
+        if (!sampled)
+        {
+            sampler.Dispose();
+            return null;
+        }
+        var probe = new SettleProbe(services, window, allowScreenCopy, sampler, new Sample(grid, physical));
         if (trackStructure) probe.Subscribe();
         return probe;
     }
@@ -162,6 +186,7 @@ public sealed class SettleProbe : IDisposable
 
     public void Dispose()
     {
+        _sampler.Dispose();
         var handler = _handler;
         _handler = null;
         if (handler == null || _element == null) return;
@@ -193,12 +218,15 @@ public sealed class SettleProbe : IDisposable
         }
     }
 
-    /// <summary>A sample during the wait; null when none can be taken right now.</summary>
+    /// <summary>A sample during the wait, in the grid after the last one; null when none can be taken right now.</summary>
     private Sample? TrySample()
     {
+        var grid = _grids[_nextGrid];
         try
         {
-            return TakeSample(_window, _allowScreenCopy);
+            if (!_sampler.TrySample(_window, _allowScreenCopy, grid, ScreenSettle.GridColumns, ScreenSettle.GridRows, out var physical)) return null;
+            _nextGrid ^= 1;
+            return new Sample(grid, physical);
         }
         catch (ToolException)
         {
@@ -207,18 +235,8 @@ public sealed class SettleProbe : IDisposable
         }
         catch (ExternalException)
         {
-            // GDI+ or the screen copy failed (secure desktop, display change).
+            // GDI or the screen copy failed (secure desktop, display change).
             return null;
-        }
-    }
-
-    private static Sample? TakeSample(WindowInfo window, bool allowScreenCopy)
-    {
-        var captured = ScreenCapture.TryPrintWindow(window) ?? (allowScreenCopy ? ScreenCapture.Window(window) : null);
-        if (captured == null) return null;
-        using (captured.Bitmap)
-        {
-            return new Sample(ImageOps.Thumbnail(captured.Bitmap, ScreenSettle.GridColumns, ScreenSettle.GridRows), captured.Physical);
         }
     }
 

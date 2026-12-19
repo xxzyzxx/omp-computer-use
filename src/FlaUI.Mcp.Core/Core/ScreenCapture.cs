@@ -7,7 +7,8 @@ namespace PlaywrightWindows.Mcp.Core;
 /// <summary>
 /// Pixel capture in physical coordinates. Windows are captured with PrintWindow(PW_RENDERFULLCONTENT), which
 /// renders occluded windows too; monitors and regions use a screen BitBlt. Capture scopes (the overlay hides
-/// itself) are entered around every capture except <see cref="TryPrintWindow"/>, whose output cannot show it.
+/// itself) are entered around every capture; <see cref="WindowSampler"/>'s PrintWindow samples skip it, because
+/// a window's own render cannot show the overlay.
 /// </summary>
 public static class ScreenCapture
 {
@@ -43,6 +44,14 @@ public static class ScreenCapture
     /// </summary>
     public static Captured Window(WindowInfo window)
     {
+        var visible = RequireCapturable(window);
+        using var _ = CaptureScope?.Invoke();
+        return Render(window, visible) ?? Region(visible) with { Method = "bitblt-fallback" };
+    }
+
+    /// <summary>The window's visible bounds; window_minimized / window_empty when it has no pixels to capture.</summary>
+    internal static Rectangle RequireCapturable(WindowInfo window)
+    {
         if (window.Minimized)
         {
             throw new ToolException("window_minimized", $"Window {window.Handle} is minimized and has no pixels to capture.",
@@ -55,24 +64,29 @@ public static class ScreenCapture
             throw new ToolException("window_empty", $"Window {window.Handle} has no visible bounds.",
                 "Call windows_list_windows to pick a visible window.");
         }
-
-        using var _ = CaptureScope?.Invoke();
-        return Render(window, visible) ?? Region(visible) with { Method = "bitblt-fallback" };
+        return visible;
     }
 
     /// <summary>
-    /// The window's own PrintWindow render, cropped to its visible bounds like <see cref="Window"/>; null when
-    /// the window is minimized, has no visible bounds, PrintWindow fails or the render is blank. No capture
-    /// scope and no screen-copy fallback: the settle probe samples about twenty times a second, and hiding
-    /// the "agent is driving" overlay that often would make it flicker, while a window's own render never
-    /// contains the overlay anyway.
+    /// Where a PrintWindow render goes and what it shows: <paramref name="full"/> is the window rectangle,
+    /// <paramref name="visible"/> its visible bounds, <paramref name="dwmScale"/> from <see cref="DwmScale"/>.
+    /// Render is the size PrintWindow draws at (the window's own DPI), Crop the visible part in screen-size
+    /// pixels relative to <paramref name="full"/>, Physical that part on screen. Shared by <see cref="Window"/>
+    /// and <see cref="WindowSampler"/> so both cut the same pixels.
     /// </summary>
-    public static Captured? TryPrintWindow(WindowInfo window)
+    internal static (Size Render, Rectangle Crop, Rectangle Physical) RenderGeometry(Rectangle full, Rectangle visible, double dwmScale)
     {
-        if (Native.IsIconic(window.Hwnd)) return null;
-        var visible = Native.GetVisibleWindowBounds(window.Hwnd);
-        return visible.Width <= 0 || visible.Height <= 0 ? null : Render(window, visible);
+        var render = new Size(Math.Max(1, (int)Math.Round(full.Width / dwmScale)), Math.Max(1, (int)Math.Round(full.Height / dwmScale)));
+        // Crop the invisible resize border so the image matches the visible bounds exactly.
+        var crop = new Rectangle(visible.X - full.Left, visible.Y - full.Top, visible.Width, visible.Height);
+        crop.Intersect(new Rectangle(0, 0, full.Width, full.Height));
+        if (crop.Width <= 0 || crop.Height <= 0) crop = new Rectangle(0, 0, full.Width, full.Height);
+        return (render, crop, new Rectangle(full.Left + crop.X, full.Top + crop.Y, crop.Width, crop.Height));
     }
+
+    /// <summary>The source rectangle in render pixels of a crop that DWM stretches by <paramref name="dwmScale"/> on screen.</summary>
+    internal static RectangleF StretchSource(Rectangle crop, double dwmScale)
+        => new((float)(crop.X / dwmScale), (float)(crop.Y / dwmScale), (float)(crop.Width / dwmScale), (float)(crop.Height / dwmScale));
 
     /// <summary>
     /// PrintWindow(PW_RENDERFULLCONTENT) at the window's on-screen size, cropped to <paramref name="visible"/>;
@@ -86,9 +100,8 @@ public static class ScreenCapture
         if (!Native.GetWindowRect(window.Hwnd, out var full) || full.Width <= 0 || full.Height <= 0) return null;
 
         var dwmScale = DwmScale(window.Hwnd);
-        var renderWidth = Math.Max(1, (int)Math.Round(full.Width / dwmScale));
-        var renderHeight = Math.Max(1, (int)Math.Round(full.Height / dwmScale));
-        var bmp = new Bitmap(renderWidth, renderHeight, PixelFormat.Format32bppArgb);
+        var (render, crop, physical) = RenderGeometry(full.ToRectangle(), visible, dwmScale);
+        var bmp = new Bitmap(render.Width, render.Height, PixelFormat.Format32bppArgb);
         bmp.SetResolution(96, 96);
         var ok = false;
         using (var g = Graphics.FromImage(bmp))
@@ -110,15 +123,14 @@ public static class ScreenCapture
             return null;
         }
 
-        // Crop the invisible resize border so the image matches the visible bounds exactly.
-        var crop = new Rectangle(visible.X - full.Left, visible.Y - full.Top, visible.Width, visible.Height);
-        crop.Intersect(new Rectangle(0, 0, full.Width, full.Height));
-        if (crop.Width <= 0 || crop.Height <= 0) crop = new Rectangle(0, 0, full.Width, full.Height);
-        var physical = new Rectangle(full.Left + crop.X, full.Top + crop.Y, crop.Width, crop.Height);
-        if (renderWidth != full.Width || renderHeight != full.Height)
+        if (render.Width != full.Width || render.Height != full.Height)
         {
-            var stretched = Stretch(bmp, new RectangleF((float)(crop.X / dwmScale), (float)(crop.Y / dwmScale),
-                (float)(crop.Width / dwmScale), (float)(crop.Height / dwmScale)), crop.Size);
+            var stretched = new Bitmap(crop.Width, crop.Height, PixelFormat.Format32bppArgb);
+            stretched.SetResolution(96, 96);
+            using (var g = Graphics.FromImage(stretched))
+            {
+                Stretch(g, bmp, StretchSource(crop, dwmScale), crop.Size);
+            }
             bmp.Dispose();
             return new Captured(stretched, physical, WindowMethod);
         }
@@ -132,24 +144,21 @@ public static class ScreenCapture
     }
 
     /// <summary>
-    /// One nearest-neighbour pass from <paramref name="from"/> of <paramref name="source"/> to a new bitmap of
-    /// <paramref name="size"/>: the DPI stretch and the crop at once, fast enough to sample twenty times a second.
+    /// One nearest-neighbour pass from <paramref name="from"/> of <paramref name="source"/> onto the top-left
+    /// <paramref name="size"/> of <paramref name="target"/>'s surface: the DPI stretch and the crop at once, fast
+    /// enough to sample twenty times a second.
     /// </summary>
-    private static Bitmap Stretch(Bitmap source, RectangleF from, Size size)
+    internal static void Stretch(Graphics target, Bitmap source, RectangleF from, Size size)
     {
-        var result = new Bitmap(size.Width, size.Height, PixelFormat.Format32bppArgb);
-        result.SetResolution(96, 96);
-        using var g = Graphics.FromImage(result);
-        g.CompositingMode = CompositingMode.SourceCopy;
-        g.CompositingQuality = CompositingQuality.HighSpeed;
-        g.InterpolationMode = InterpolationMode.NearestNeighbor;
-        g.PixelOffsetMode = PixelOffsetMode.Half;
-        g.DrawImage(source, new Rectangle(Point.Empty, size), from, GraphicsUnit.Pixel);
-        return result;
+        target.CompositingMode = CompositingMode.SourceCopy;
+        target.CompositingQuality = CompositingQuality.HighSpeed;
+        target.InterpolationMode = InterpolationMode.NearestNeighbor;
+        target.PixelOffsetMode = PixelOffsetMode.Half;
+        target.DrawImage(source, new Rectangle(Point.Empty, size), from, GraphicsUnit.Pixel);
     }
 
     /// <summary>How much DWM stretches the window on screen: its monitor's DPI over the DPI it renders at (1 when DPI-aware).</summary>
-    private static double DwmScale(IntPtr hwnd)
+    internal static double DwmScale(IntPtr hwnd)
     {
         var windowDpi = Native.GetDpiForWindow(hwnd);
         var monitorDpi = Monitors.ForWindow(hwnd)?.Dpi ?? 0;
@@ -173,17 +182,35 @@ public static class ScreenCapture
     /// <summary>Samples up to 1024 pixels; true when none has visible colour (PrintWindow failure signature).</summary>
     public static bool IsBlankOrNearlyBlank(Bitmap bitmap)
     {
-        const int maxSamples = 1024;
-        var stepX = Math.Max(1, bitmap.Width / 32);
-        var stepY = Math.Max(1, bitmap.Height / 32);
-        var samples = 0;
-        for (var y = 0; y < bitmap.Height && samples < maxSamples; y += stepY)
+        if (bitmap.Width <= 0 || bitmap.Height <= 0) return false;
+        var data = bitmap.LockBits(new Rectangle(0, 0, bitmap.Width, bitmap.Height), ImageLockMode.ReadOnly, PixelFormat.Format32bppArgb);
+        try
         {
-            for (var x = 0; x < bitmap.Width && samples < maxSamples; x += stepX)
+            unsafe
+            {
+                return IsBlankOrNearlyBlank((byte*)data.Scan0, data.Stride, bitmap.Width, bitmap.Height);
+            }
+        }
+        finally
+        {
+            bitmap.UnlockBits(data);
+        }
+    }
+
+    /// <summary><see cref="IsBlankOrNearlyBlank(Bitmap)"/> over <paramref name="width"/> x <paramref name="height"/> BGRA pixels at <paramref name="scan0"/>.</summary>
+    internal static unsafe bool IsBlankOrNearlyBlank(byte* scan0, int stride, int width, int height)
+    {
+        const int maxSamples = 1024;
+        var stepX = Math.Max(1, width / 32);
+        var stepY = Math.Max(1, height / 32);
+        var samples = 0;
+        for (var y = 0; y < height && samples < maxSamples; y += stepY)
+        {
+            for (var x = 0; x < width && samples < maxSamples; x += stepX)
             {
                 samples++;
-                var pixel = bitmap.GetPixel(x, y);
-                if (pixel.A > 0 && (pixel.R > 8 || pixel.G > 8 || pixel.B > 8))
+                var p = scan0 + (long)y * stride + x * 4; // B, G, R, A
+                if (p[3] > 0 && (p[2] > 8 || p[1] > 8 || p[0] > 8))
                 {
                     return false;
                 }

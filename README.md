@@ -581,7 +581,10 @@ dotnet test tests/FlaUI.Mcp.IntegrationTests  # needs an interactive desktop ses
 ```powershell
 ./scripts/run-acceptance.ps1              # build, unit tests, sequential desktop M1–M8
 ./scripts/run-acceptance.ps1 -Milestone M2
+./scripts/run-acceptance.ps1 -ContinueOnFailure  # run every milestone, print a summary, exit 1 if any failed
 ```
+
+Without `-ContinueOnFailure` the run stops at the first failing milestone.
 
 Desktop scenarios cover Calculator refs, Notepad File → Save as, the Settings
 snapshot budget, screenshot-coordinate hits, Settings/Electron marks, Explorer's

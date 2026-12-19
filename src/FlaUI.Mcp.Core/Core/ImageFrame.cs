@@ -225,43 +225,71 @@ public static class ImageOps
     public static byte[] Thumbnail(Bitmap bitmap, int columns = ThumbnailWidth, int rows = ThumbnailHeight)
     {
         var thumbnail = new byte[columns * rows];
+        Thumbnail(bitmap, thumbnail, columns, rows);
+        return thumbnail;
+    }
+
+    /// <summary>
+    /// <see cref="Thumbnail(Bitmap, int, int)"/> written into <paramref name="into"/> (<paramref name="columns"/> x
+    /// <paramref name="rows"/> bytes), so a caller that thumbnails twenty times a second keeps one buffer.
+    /// </summary>
+    public static void Thumbnail(Bitmap bitmap, byte[] into, int columns, int rows)
+    {
         int w = bitmap.Width, h = bitmap.Height;
-        if (w <= 0 || h <= 0) return thumbnail;
+        if (w <= 0 || h <= 0)
+        {
+            Array.Clear(into, 0, columns * rows);
+            return;
+        }
         var data = bitmap.LockBits(new Rectangle(0, 0, w, h), ImageLockMode.ReadOnly, PixelFormat.Format32bppArgb);
         try
         {
             unsafe
             {
-                for (var cy = 0; cy < rows; cy++)
-                {
-                    var y0 = cy * h / rows;
-                    var y1 = Math.Min(h, Math.Max(y0 + 1, (cy + 1) * h / rows));
-                    y0 = Math.Min(y0, h - 1);
-                    for (var cx = 0; cx < columns; cx++)
-                    {
-                        var x0 = cx * w / columns;
-                        var x1 = Math.Min(w, Math.Max(x0 + 1, (cx + 1) * w / columns));
-                        x0 = Math.Min(x0, w - 1);
-                        long sum = 0;
-                        for (var y = y0; y < y1; y++)
-                        {
-                            var p = (byte*)data.Scan0 + (long)y * data.Stride + x0 * 4;
-                            for (var x = x0; x < x1; x++, p += 4)
-                            {
-                                sum += p[0] * 29 + p[1] * 150 + p[2] * 77; // B, G, R
-                            }
-                        }
-                        var count = (long)Math.Max(1, y1 - y0) * Math.Max(1, x1 - x0);
-                        thumbnail[cy * columns + cx] = (byte)(sum / (count * 256));
-                    }
-                }
+                Thumbnail((byte*)data.Scan0, data.Stride, w, h, into, columns, rows);
             }
         }
         finally
         {
             bitmap.UnlockBits(data);
         }
-        return thumbnail;
+    }
+
+    /// <summary>
+    /// The thumbnail arithmetic over <paramref name="w"/> x <paramref name="h"/> BGRA pixels starting at
+    /// <paramref name="scan0"/>, rows <paramref name="stride"/> bytes apart: a bitmap's locked bits or a region of
+    /// any other pixel buffer, with identical results for identical pixels.
+    /// </summary>
+    internal static unsafe void Thumbnail(byte* scan0, int stride, int w, int h, byte[] into, int columns, int rows)
+    {
+        if (w <= 0 || h <= 0)
+        {
+            Array.Clear(into, 0, columns * rows);
+            return;
+        }
+        for (var cy = 0; cy < rows; cy++)
+        {
+            var y0 = cy * h / rows;
+            var y1 = Math.Min(h, Math.Max(y0 + 1, (cy + 1) * h / rows));
+            y0 = Math.Min(y0, h - 1);
+            for (var cx = 0; cx < columns; cx++)
+            {
+                var x0 = cx * w / columns;
+                var x1 = Math.Min(w, Math.Max(x0 + 1, (cx + 1) * w / columns));
+                x0 = Math.Min(x0, w - 1);
+                long sum = 0;
+                for (var y = y0; y < y1; y++)
+                {
+                    var p = scan0 + (long)y * stride + x0 * 4;
+                    for (var x = x0; x < x1; x++, p += 4)
+                    {
+                        sum += p[0] * 29 + p[1] * 150 + p[2] * 77; // B, G, R
+                    }
+                }
+                var count = (long)Math.Max(1, y1 - y0) * Math.Max(1, x1 - x0);
+                into[cy * columns + cx] = (byte)(sum / (count * 256));
+            }
+        }
     }
 
     /// <summary>Physical pixels per side of one <see cref="LumaGrid"/> cell.</summary>

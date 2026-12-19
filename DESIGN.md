@@ -14,6 +14,20 @@ Windows.Graphics.Capture is not implemented: the current native path covers the
 Win32, WinForms, WPF and Chromium applications exercised here. DirectX-exclusive
 and capture-protected surfaces remain limits rather than promised support.
 
+## Settle samples reuse one buffer per probe
+
+A settle probe samples its window about every 50 ms. Each sample used to be a
+`PrintWindow` into a new bitmap of the whole window (17 MB at 2,358×1,779), a
+second full-size bitmap when DWM stretches a window that is not DPI-aware, and a
+new grid. `WindowSampler` keeps a GDI DIB section selected into a memory DC for the
+probe's lifetime: `PrintWindow` draws into it, the blank test and the 192×120 grid
+read its memory directly, and the stretch case draws through one reused target.
+The render area is cleared before every `PrintWindow`, as a new bitmap would be,
+and render size, crop, stretch and blank test are the same functions
+`ScreenCapture.Window` uses, so the grids are identical (checked byte for byte
+against the old path on the WinForms and WPF test apps). Most of a sample's cost is
+`PrintWindow` itself: the median fell only from 29.2 ms to 25.4 ms.
+
 ## Snapshot: one UIA Subtree cache fetch
 
 Snapshot walks the tree with a `CacheRequest` scoped to the subtree (elements,
@@ -205,8 +219,9 @@ is out of scope. Works-with-your-luck, unsupported.
 
 `src/FlaUI.Mcp.Core` (assembly `FlaUI.Mcp.Core`) holds what a host without MCP and
 without UI Automation needs to see and drive a window safely: capture and pixels
-(`ScreenCapture`, `GameCapture`, `Monitors`, `ImageFrame.cs`, the pure settle logic
-`ScreenSettle`/`SettleTracker`/`ScreenChange`), input (`Injector`, `HeldInput`,
+(`ScreenCapture`, `WindowSampler`, `GameCapture`, `Monitors`, `ImageFrame.cs`, the pure
+settle logic `ScreenSettle`/`SettleTracker`/`ScreenChange`, the pure freshness
+comparisons `Freshness`), input (`Injector`, `HeldInput`,
 `KeyChords`, `ScanCodes`, `GameInput`, `GameSequence`, `GameProfiles`,
 `GameProcessTracker`, `WindowActivation`), the safety primitives (`InputWatchdog`,
 `InputWatchdogProcess`, `KillSwitch`, `InputMonitor`, `SafetyState`, `HotkeyParser`,
@@ -226,9 +241,9 @@ and the server builds the tool-call record (`ToolAudit.Record`) and appends it w
 `AuditLog.Write`; `ScreenChange` shortens window titles with `TextLimit.Truncate`
 (formerly `TargetResolver.Truncate`); `SettleProbe`, which needs UI Automation
 structure events and the session's window lookup, was split off `ScreenSettle.cs` and
-stayed in the server.
-The freshness gate's patch and pixel comparisons are still static members of
-`TargetResolver`, where the unit tests call them. Namespaces did not change.
+stayed in the server, while the sampling it drives (`WindowSampler`) is in the core.
+The freshness gate's pure patch and pixel comparisons and their limits are the core's
+`Freshness`; `TargetResolver` captures and decides. Namespaces did not change.
 
 Why: a second executable, a game-loop driver that talks to a local model directly,
 will join this solution. It needs capture, input, game input, held-input tracking, the

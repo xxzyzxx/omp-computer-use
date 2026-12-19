@@ -30,8 +30,8 @@ public class FreshnessPatchTests
     private static string? Patch(Bitmap before, Bitmap after, Rectangle source, Point target, double scale)
     {
         var luma = ImageOps.QuarterLuma(before);
-        var cells = TargetResolver.PatchCells(source, target, scale, luma.Columns, luma.Rows);
-        return TargetResolver.PatchChange(luma, cells, ImageOps.QuarterLuma(after, cells), target, scale);
+        var cells = Freshness.PatchCells(source, target, scale, luma.Columns, luma.Rows);
+        return Freshness.PatchChange(luma, cells, ImageOps.QuarterLuma(after, cells), target, scale);
     }
 
     [Theory]
@@ -40,10 +40,10 @@ public class FreshnessPatchTests
     [InlineData(3.0, 192, 48, 115)]
     public void PatchSize_FollowsTheMonitorDpi(double scale, int pixels, int cells, int limit)
     {
-        Assert.Equal(pixels, TargetResolver.PatchSidePixels(scale));
-        Assert.Equal(cells, TargetResolver.PatchSideCells(scale));
-        Assert.Equal(limit, TargetResolver.PatchChangeLimit(scale));
-        var rect = TargetResolver.PatchCells(new Rectangle(0, 0, 3840, 2160), new Point(1920, 1080), scale, 960, 540);
+        Assert.Equal(pixels, Freshness.PatchSidePixels(scale));
+        Assert.Equal(cells, Freshness.PatchSideCells(scale));
+        Assert.Equal(limit, Freshness.PatchChangeLimit(scale));
+        var rect = Freshness.PatchCells(new Rectangle(0, 0, 3840, 2160), new Point(1920, 1080), scale, 960, 540);
         Assert.Equal(new Rectangle(480 - cells / 2, 270 - cells / 2, cells, cells), rect);
     }
 
@@ -75,7 +75,7 @@ public class FreshnessPatchTests
         Fill(after, new Rectangle(1220, 704, 24, 24), 20);
 
         // The thumbnail check lets it through: the cell moves by about 37 of 255 (limit 80).
-        Assert.Null(TargetResolver.PixelChange(ImageOps.Thumbnail(before), ImageOps.Thumbnail(after), source, new[] { target }));
+        Assert.Null(Freshness.PixelChange(ImageOps.Thumbnail(before), ImageOps.Thumbnail(after), source, new[] { target }));
 
         var reason = Patch(before, after, source, target, 1.0);
         Assert.NotNull(reason);
@@ -101,16 +101,16 @@ public class FreshnessPatchTests
                 var caret = new Rectangle(200 + ox, 120 + oy, width, height);
                 Fill(after, caret, 0);
                 var target = new Point(source.X + caret.X, source.Y + caret.Y + height / 2);
-                var cells = TargetResolver.PatchCells(source, target, scale, luma.Columns, luma.Rows);
+                var cells = Freshness.PatchCells(source, target, scale, luma.Columns, luma.Rows);
                 var now = ImageOps.QuarterLuma(after, cells);
-                worst = Math.Max(worst, TargetResolver.ChangedCells(luma, cells, now));
-                Assert.Null(TargetResolver.PatchChange(luma, cells, now, target, scale));
+                worst = Math.Max(worst, Freshness.ChangedCells(luma, cells, now));
+                Assert.Null(Freshness.PatchChange(luma, cells, now, target, scale));
             }
         }
         // A caret that straddles a cell border changes up to twice the cells of one on the grid: the reason the
         // changed share is 5 % and not 3 % (8 cells at 100 %, which 12 exceeds).
         Assert.Equal(worstCells, worst);
-        Assert.True(worst < TargetResolver.PatchChangeLimit(scale));
+        Assert.True(worst < Freshness.PatchChangeLimit(scale));
     }
 
     [Fact]
@@ -139,9 +139,9 @@ public class FreshnessPatchTests
         Assert.Equal((161, 101), (luma.Columns, luma.Rows));
 
         var topLeft = new Point(source.Left, source.Top);
-        Assert.Equal(new Rectangle(0, 0, 8, 8), TargetResolver.PatchCells(source, topLeft, 1.0, luma.Columns, luma.Rows));
+        Assert.Equal(new Rectangle(0, 0, 8, 8), Freshness.PatchCells(source, topLeft, 1.0, luma.Columns, luma.Rows));
         var bottomRight = new Point(source.Right - 1, source.Bottom - 1);
-        Assert.Equal(new Rectangle(152, 92, 9, 9), TargetResolver.PatchCells(source, bottomRight, 1.0, luma.Columns, luma.Rows));
+        Assert.Equal(new Rectangle(152, 92, 9, 9), Freshness.PatchCells(source, bottomRight, 1.0, luma.Columns, luma.Rows));
 
         // A 24x24 control in either corner is caught; the limit stays that of the whole patch (13 cells at 100 %).
         using var cornerTopLeft = Gray(230, source.Width, source.Height);
@@ -165,7 +165,7 @@ public class FreshnessPatchTests
         Fill(after, new Rectangle(1232, 702, 28, 54), 0);
 
         Assert.Null(Patch(before, after, source, target, 1.0));
-        var reason = TargetResolver.PixelChange(ImageOps.Thumbnail(before), ImageOps.Thumbnail(after), source, new[] { target });
+        var reason = Freshness.PixelChange(ImageOps.Thumbnail(before), ImageOps.Thumbnail(after), source, new[] { target });
         Assert.Contains("at physical", reason);
     }
 }

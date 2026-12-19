@@ -403,14 +403,14 @@ public class FreshnessTests
     [Fact]
     public void Unchanged_IsFresh()
     {
-        Assert.Null(TargetResolver.PixelChange(Thumb(100), Thumb(100), Source, new[] { At(10, 10) }));
+        Assert.Null(Freshness.PixelChange(Thumb(100), Thumb(100), Source, new[] { At(10, 10) }));
     }
 
     [Fact]
     public void ChangeElsewhere_BelowTheGlobalLimit_IsFresh()
     {
         // A fully changed cell far from the target: 255/2560 of a level across the image.
-        Assert.Null(TargetResolver.PixelChange(Thumb(0), Thumb(0, (50, 30, 255)), Source, new[] { At(10, 10) }));
+        Assert.Null(Freshness.PixelChange(Thumb(0), Thumb(0, (50, 30, 255)), Source, new[] { At(10, 10) }));
     }
 
     [Theory]
@@ -418,7 +418,7 @@ public class FreshnessTests
     [InlineData(12, true)]
     public void GlobalLimit_IsTwelveLevels(byte shift, bool stale)
     {
-        var reason = TargetResolver.PixelChange(Thumb(100), Thumb((byte)(100 + shift)), Source, new[] { At(10, 10) });
+        var reason = Freshness.PixelChange(Thumb(100), Thumb((byte)(100 + shift)), Source, new[] { At(10, 10) });
         Assert.Equal(stale, reason != null);
         if (stale) Assert.Contains("across the image", reason);
     }
@@ -429,7 +429,7 @@ public class FreshnessTests
     public void TargetCellLimit_IsEightyLevels(byte change, bool stale)
     {
         // Only the target cell changes: the 3x3 mean is change/9, far below its limit.
-        var reason = TargetResolver.PixelChange(Thumb(100), Thumb(100, (10, 10, (byte)(100 + change))), Source, new[] { At(10, 10) });
+        var reason = Freshness.PixelChange(Thumb(100), Thumb(100, (10, 10, (byte)(100 + change))), Source, new[] { At(10, 10) });
         Assert.Equal(stale, reason != null);
         if (stale) Assert.Contains("at physical", reason);
     }
@@ -445,7 +445,7 @@ public class FreshnessTests
             (9, 9, level), (10, 9, level), (11, 9, level), (9, 10, level),
             (11, 10, level), (9, 11, level), (10, 11, level), (11, 11, level)
         };
-        var reason = TargetResolver.PixelChange(Thumb(100), Thumb(100, ring), Source, new[] { At(10, 10) });
+        var reason = Freshness.PixelChange(Thumb(100), Thumb(100, ring), Source, new[] { At(10, 10) });
         Assert.Equal(stale, reason != null);
         if (stale) Assert.Contains("around physical", reason);
     }
@@ -455,15 +455,15 @@ public class FreshnessTests
     {
         var before = Thumb(100);
         var after = Thumb(100, (40, 20, 255));
-        Assert.Null(TargetResolver.PixelChange(before, after, Source, new[] { At(10, 10) }));
-        var reason = TargetResolver.PixelChange(before, after, Source, new[] { At(10, 10), At(40, 20) });
+        Assert.Null(Freshness.PixelChange(before, after, Source, new[] { At(10, 10) }));
+        var reason = Freshness.PixelChange(before, after, Source, new[] { At(10, 10), At(40, 20) });
         Assert.Contains($"({At(40, 20).X},{At(40, 20).Y})", reason);
     }
 
     [Fact]
     public void DifferentSizes_AreStale()
     {
-        Assert.NotNull(TargetResolver.PixelChange(new byte[10], new byte[12], Source, Array.Empty<Point>()));
+        Assert.NotNull(Freshness.PixelChange(new byte[10], new byte[12], Source, Array.Empty<Point>()));
     }
 
     // ----- frame age against the user-input clock -----
@@ -475,7 +475,7 @@ public class FreshnessTests
     [InlineData(1000, 1001, true)]            // input after the capture
     public void UserInputSince_ComparesTicks(long frameTick, long lastInputTick, bool expected)
     {
-        Assert.Equal(expected, TargetResolver.UserInputSince(frameTick, lastInputTick));
+        Assert.Equal(expected, Freshness.UserInputSince(frameTick, lastInputTick));
     }
 
     private static FrameStore StoreWithFrame(long createdTick, bool game = false)

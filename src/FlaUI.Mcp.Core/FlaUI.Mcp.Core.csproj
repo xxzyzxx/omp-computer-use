@@ -25,7 +25,7 @@
     <!-- Only for the input value types (VirtualKeyShort, MouseButton): no FlaUI.UIA2/UIA3, no automation objects. -->
     <PackageReference Include="FlaUI.Core" Version="5.0.0" />
     <PackageReference Include="System.Drawing.Common" Version="10.0.2" />
-    <PackageReference Include="System.Text.Json" Version="10.0.2" />
+    <PackageReference Include="System.Text.Json" Version="10.0.16" />
   </ItemGroup>
 
   <ItemGroup>
