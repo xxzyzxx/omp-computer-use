@@ -47,6 +47,21 @@ public static class KeyChords
         ["menu"] = VirtualKeyShort.APPS
     };
 
+    /// <summary>MOD_ flags (RegisterHotKey terms) of a chord's modifier keys.</summary>
+    public static uint ModifierFlags(IEnumerable<VirtualKeyShort> modifiers)
+    {
+        uint flags = 0;
+        foreach (var key in modifiers) flags |= Safety.KillChordDetector.ModifierOf((uint)key);
+        return flags;
+    }
+
+    /// <summary>The refusal for input that would press the kill-switch chord. Nothing has been sent when it is thrown.</summary>
+    public static ToolException KillSwitchChord(string hotkey) => new("kill_switch_chord",
+        $"{hotkey} is this server's kill-switch chord. Windows hands that keystroke to the kill switch and not to " +
+        "the application, so sending it would stop this run and never reach its target. Nothing was sent.",
+        "Reach the command another way (the application's menu, a toolbar button, another shortcut), or ask the " +
+        "user to set a different killSwitchHotkey.");
+
     public static bool IsModifier(string token, out VirtualKeyShort key)
     {
         switch (token.ToLowerInvariant())

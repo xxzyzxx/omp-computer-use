@@ -594,7 +594,7 @@ public class KillChordTests
     [Fact]
     public void CtrlPause_ArrivesAsBreak()
     {
-        // With Ctrl down the Pause key reports VK_CANCEL, not VK_PAUSE: the default chord must accept both.
+        // With Ctrl down the Pause key reports VK_CANCEL, not VK_PAUSE: a Ctrl+Pause chord must accept both.
         var d = Detector("ctrl+alt+pause");
         d.OnKey(LCtrl, down: true);
         d.OnKey(LAlt, down: true);
@@ -638,6 +638,113 @@ public class KillChordTests
         await Task.Delay(100);
         Assert.Equal(1, Volatile.Read(ref fired));
         Assert.Equal(1, kill.FireCount);
+    }
+}
+
+/// <summary>
+/// The server must never press its own kill-switch chord: a registered hotkey fires for injected keys too
+/// and the keystroke never reaches the application.
+/// </summary>
+[Collection(InjectorSinkCollection.Name)]
+public class OwnKillChordTests : IDisposable
+{
+    private const uint Ctrl = Native.MOD_CONTROL, Alt = Native.MOD_ALT, Shift = Native.MOD_SHIFT;
+    private const uint S = 0x53, Pause = 0x13, Cancel = 0x03;
+
+    public void Dispose() => Injector.Sink = null;
+
+    private static bool Refused(ServerConfig config, string chord)
+    {
+        var parsed = KeyChords.ParseSequence(new[] { chord }).Single();
+        return config.IsKillChord(KeyChords.ModifierFlags(parsed.Modifiers), (uint)parsed.Key);
+    }
+
+    [Fact]
+    public void KeyChord_MatchesTheHotkeyExactly_AsRegisterHotKeyDoes()
+    {
+        var config = new ServerConfig { KillSwitchHotkey = "ctrl+shift+s" };
+        Assert.True(Refused(config, "ctrl+shift+s"));
+        Assert.True(Refused(config, "Shift+Control+S"));
+        Assert.False(Refused(config, "ctrl+s"));
+        Assert.False(Refused(config, "shift+s"));
+        // An extra modifier is a different hotkey: it reaches the application and does not fire the kill switch.
+        Assert.False(Refused(config, "ctrl+alt+shift+s"));
+        Assert.False(Refused(config, "ctrl+shift+a"));
+    }
+
+    [Fact]
+    public void KillChord_FollowsTheConfiguredHotkey_IncludingItsBreakForm()
+    {
+        var config = new ServerConfig { KillSwitchHotkey = "ctrl+alt+pause" };
+        Assert.True(config.IsKillChord(Ctrl | Alt, Pause));
+        Assert.True(config.IsKillChord(Ctrl | Alt, Cancel));
+        Assert.False(config.IsKillChord(Ctrl | Shift, S));
+
+        config.KillSwitchHotkey = "alt+pause";
+        Assert.True(config.IsKillChord(Alt, Pause));
+        Assert.False(config.IsKillChord(Alt, Cancel));
+
+        // A hotkey that does not parse reserves nothing (the kill switch reports it as not armed).
+        config.KillSwitchHotkey = "ctrl+nonsense";
+        Assert.False(config.IsKillChord(Ctrl, S));
+    }
+
+    private static GameEvent Down(string key) => new(GameEventKind.KeyDown) { Key = ScanCodes.Require(key) };
+    private static GameEvent Up(string key) => new(GameEventKind.KeyUp) { Key = ScanCodes.Require(key) };
+    private static GameEvent Tap(string key) => new(GameEventKind.KeyTap) { Key = ScanCodes.Require(key), Ms = 50 };
+
+    private static int FirstKillChord(IEnumerable<string> held, params GameEvent[] events)
+    {
+        var config = new ServerConfig { KillSwitchHotkey = "ctrl+shift+s" };
+        // Layout-independent stand-in for MapVirtualKey.
+        uint VirtualKeyOf(ScanKey key) => key.Name switch
+        {
+            "ctrl" => 0xA2,
+            "shift" => 0xA0,
+            "alt" => 0xA4,
+            "s" => S,
+            "w" => 0x57,
+            _ => 0
+        };
+        return GameSequence.FirstKillChord(events, held.Select(ScanCodes.Require), VirtualKeyOf, config.IsKillChord);
+    }
+
+    [Fact]
+    public void GameSequence_FindsTheEventThatWouldCompleteTheChord()
+    {
+        // Sprint + sneak + back in a game is Ctrl+Shift+S.
+        Assert.Equal(2, FirstKillChord(Array.Empty<string>(), Down("ctrl"), Down("shift"), Tap("s")));
+        Assert.Equal(3, FirstKillChord(Array.Empty<string>(), Down("ctrl"), Down("shift"), Tap("w"), Down("s")));
+        // Modifiers left down by an earlier call (keep_held) count.
+        Assert.Equal(0, FirstKillChord(new[] { "ctrl", "shift" }, Tap("s")));
+
+        Assert.Equal(-1, FirstKillChord(Array.Empty<string>(), Down("shift"), Tap("s")));
+        Assert.Equal(-1, FirstKillChord(Array.Empty<string>(), Down("ctrl"), Down("shift"), Up("ctrl"), Tap("s")));
+        // A tapped modifier is up again before the next event.
+        Assert.Equal(-1, FirstKillChord(Array.Empty<string>(), Tap("ctrl"), Down("shift"), Tap("s")));
+        Assert.Equal(-1, FirstKillChord(Array.Empty<string>(), Down("ctrl"), Down("shift"), Down("alt"), Tap("s")));
+    }
+
+    [Fact]
+    public void KeysModeTyping_SendsAReservedCombinationAsUnicodeInstead()
+    {
+        var sent = new List<Native.INPUT>();
+        Injector.Sink = inputs => sent.AddRange(inputs);
+
+        // "S" is Shift+S on a Latin layout: a virtual key press wrapped in Shift.
+        Injector.TypeWithKeys('S');
+        Assert.Contains(sent, input => input.U.ki.wVk == S);
+
+        // With that combination reserved the character still arrives, as a packet that presses no key.
+        sent.Clear();
+        Injector.TypeWithKeys('S', (modifiers, vk) => modifiers == Shift && vk == S);
+        Assert.Equal(2, sent.Count);
+        Assert.All(sent, input =>
+        {
+            Assert.Equal(0, input.U.ki.wVk);
+            Assert.Equal('S', input.U.ki.wScan);
+            Assert.NotEqual(0u, input.U.ki.dwFlags & Native.KEYEVENTF_UNICODE);
+        });
     }
 }
 

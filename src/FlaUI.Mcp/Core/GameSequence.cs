@@ -88,6 +88,40 @@ public static class GameSequence
         "mouse_to {x, y, image_id}; button_down/button_up {button}; click {button, hold_ms}; scroll {amount}; " +
         "text {text}; wait {ms}.";
 
+    /// <summary>
+    /// Index of the first event whose key press would complete the kill-switch chord, given the keys already
+    /// held; -1 when none does. Modifiers count while they are down (a tapped modifier is up again before the
+    /// next event). Pure: <paramref name="virtualKeyOf"/> and <paramref name="isKillChord"/> (MOD_ flags,
+    /// virtual key) are supplied by the caller.
+    /// </summary>
+    public static int FirstKillChord(IReadOnlyList<GameEvent> events, IEnumerable<ScanKey> held,
+        Func<ScanKey, uint> virtualKeyOf, Func<uint, uint, bool> isKillChord)
+    {
+        var down = new HashSet<ScanKey>(held);
+        for (var i = 0; i < events.Count; i++)
+        {
+            var ev = events[i];
+            switch (ev.Kind)
+            {
+                case GameEventKind.KeyUp:
+                    down.Remove(ev.Key);
+                    break;
+                case GameEventKind.KeyDown or GameEventKind.KeyTap:
+                    var vk = virtualKeyOf(ev.Key);
+                    if (Safety.KillChordDetector.ModifierOf(vk) != 0)
+                    {
+                        if (ev.Kind == GameEventKind.KeyDown) down.Add(ev.Key);
+                        break;
+                    }
+                    uint modifiers = 0;
+                    foreach (var key in down) modifiers |= Safety.KillChordDetector.ModifierOf(virtualKeyOf(key));
+                    if (isKillChord(modifiers, vk)) return i;
+                    break;
+            }
+        }
+        return -1;
+    }
+
     public static IReadOnlyList<GameEvent> Parse(JsonElement? arguments)
     {
         if (arguments is not { ValueKind: JsonValueKind.Object } a

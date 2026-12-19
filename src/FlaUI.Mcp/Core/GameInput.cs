@@ -139,6 +139,16 @@ public static class GameInput
         }
     }
 
+    /// <summary>The keys the game path holds right now.</summary>
+    public static IReadOnlyList<ScanKey> HeldScanKeys()
+    {
+        lock (Lock) return HeldKeys.Keys.ToList();
+    }
+
+    /// <summary>The virtual key Windows derives from a hardware key under the active layout (left/right forms for modifiers).</summary>
+    public static uint VirtualKeyOf(ScanKey key)
+        => Native.MapVirtualKeyW(key.Extended ? 0xE000u | key.Code : key.Code, 3 /* MAPVK_VSC_TO_VK_EX */);
+
     public static (int keys, int buttons) Snapshot()
     {
         lock (Lock) return (HeldKeys.Count, HeldButtons.Count);

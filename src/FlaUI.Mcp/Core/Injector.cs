@@ -304,18 +304,21 @@ public static class Injector
     /// <summary>
     /// Types one UTF-16 unit the way a keyboard would: the virtual key the current layout maps it to, wrapped
     /// in the Shift/Ctrl/Alt that mapping needs, all in one batch. Units the layout cannot produce go out as
-    /// a Unicode packet. For applications that ignore Unicode packets (windows_type mode "keys").
+    /// a Unicode packet, and so does one whose key combination <paramref name="reserved"/> (MOD_ flags,
+    /// virtual key) claims: the kill-switch chord, which would stop the run instead of typing the character.
+    /// For applications that ignore Unicode packets (windows_type mode "keys").
     /// </summary>
-    public static void TypeWithKeys(char unit)
+    public static void TypeWithKeys(char unit, Func<uint, uint, bool>? reserved = null)
     {
         var scan = Native.VkKeyScanW(unit);
-        if (unit > 0xFE || scan == -1)
+        var vk = (ushort)(scan & 0xFF);
+        var state = (scan >> 8) & 0xFF;
+        var flags = ((state & 1) != 0 ? Native.MOD_SHIFT : 0) | ((state & 2) != 0 ? Native.MOD_CONTROL : 0) | ((state & 4) != 0 ? Native.MOD_ALT : 0);
+        if (unit > 0xFE || scan == -1 || reserved?.Invoke(flags, vk) == true)
         {
             Send(UnicodeInput(unit, up: false), UnicodeInput(unit, up: true));
             return;
         }
-        var vk = (ushort)(scan & 0xFF);
-        var state = (scan >> 8) & 0xFF;
         var inputs = new List<Native.INPUT>(8);
         Span<ushort> modifiers = stackalloc ushort[3];
         var held = 0;

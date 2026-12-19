@@ -45,9 +45,41 @@ public sealed class ServerConfig
     [JsonPropertyName("snapshotMaxNodes")]
     public int SnapshotMaxNodes { get; set; } = 600;
 
-    /// <summary>Kill switch hotkey (RegisterHotKey syntax: modifiers + key, e.g. "ctrl+alt+pause").</summary>
+    /// <summary>
+    /// Kill switch hotkey (RegisterHotKey syntax: modifiers + key, e.g. "ctrl+shift+s"). While a server
+    /// instance runs, Windows hands this keystroke to the kill switch and not to the focused application.
+    /// </summary>
     [JsonPropertyName("killSwitchHotkey")]
-    public string KillSwitchHotkey { get; set; } = "ctrl+alt+pause";
+    public string KillSwitchHotkey { get; set; } = "ctrl+shift+s";
+
+    private (string Source, uint Modifiers, uint Key)? _killChord;
+
+    /// <summary>
+    /// True when pressing <paramref name="virtualKey"/> with exactly <paramref name="modifiers"/> (MOD_ flags)
+    /// held is the kill-switch chord, or the Break form a Pause/ScrollLock chord takes under Ctrl. The
+    /// server's own input must never send it: a registered hotkey fires for injected keys too and Windows
+    /// keeps the keystroke from the application, so it would stop the run without reaching its target.
+    /// The modifier set is compared exactly, as RegisterHotKey does.
+    /// </summary>
+    public bool IsKillChord(uint modifiers, uint virtualKey)
+    {
+        if (_killChord?.Source != KillSwitchHotkey)
+        {
+            try
+            {
+                var (mods, key) = Safety.HotkeyParser.Parse(KillSwitchHotkey);
+                _killChord = (KillSwitchHotkey, mods & Safety.KillChordDetector.ModifierMask, key);
+            }
+            catch (ArgumentException)
+            {
+                _killChord = (KillSwitchHotkey, 0, 0);
+            }
+        }
+        var chord = _killChord.Value;
+        if (chord.Key == 0 || (modifiers & Safety.KillChordDetector.ModifierMask) != chord.Modifiers) return false;
+        return virtualKey == chord.Key ||
+               (virtualKey == Safety.KillChordDetector.VK_CANCEL && Safety.KillChordDetector.HasBreakAlias(chord.Modifiers, chord.Key));
+    }
 
     /// <summary>Seconds of no real user input before the agent may resume after the user touched mouse/keyboard.</summary>
     [JsonPropertyName("idleResumeSeconds")]

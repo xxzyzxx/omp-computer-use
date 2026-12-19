@@ -157,7 +157,7 @@ public sealed class KillChordDetector
 {
     public const uint VK_CANCEL = 0x03, VK_PAUSE = 0x13, VK_SCROLL = 0x91;
 
-    private const uint ModifierMask = Native.MOD_ALT | Native.MOD_CONTROL | Native.MOD_SHIFT | Native.MOD_WIN;
+    public const uint ModifierMask = Native.MOD_ALT | Native.MOD_CONTROL | Native.MOD_SHIFT | Native.MOD_WIN;
 
     /// <summary>Every virtual key that is a modifier, generic and left/right forms, with its MOD_ class.</summary>
     private static readonly (uint Vk, uint Mod)[] ModifierKeys =
@@ -187,6 +187,16 @@ public sealed class KillChordDetector
     /// </summary>
     public static bool HasBreakAlias(uint modifiers, uint virtualKey)
         => (modifiers & Native.MOD_CONTROL) != 0 && virtualKey is VK_PAUSE or VK_SCROLL;
+
+    /// <summary>MOD_ flag of a modifier virtual key (generic, left or right form); 0 for every other key.</summary>
+    public static uint ModifierOf(uint vk)
+    {
+        foreach (var (key, mod) in ModifierKeys)
+        {
+            if (key == vk) return mod;
+        }
+        return 0;
+    }
 
     /// <summary>True for the chord's own key (or its Break form).</summary>
     public bool IsChordKey(uint vk) => vk == _vk || (_breakAlias && vk == VK_CANCEL);

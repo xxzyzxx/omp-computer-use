@@ -159,6 +159,37 @@ public class M7_InjectorTests
     }
 
     [Fact]
+    public async Task Key_RefusesTheKillSwitchChord_BeforeSendingAnything()
+    {
+        var handle = _f.WinFormsHandle;
+        var hotkey = _f.FunctionalConfig.KillSwitchHotkey;
+
+        var alone = await _f.Call("windows_key", new Dictionary<string, object?> { ["window"] = handle, ["keys"] = hotkey });
+        Assert.True(alone.IsError, alone.RawText);
+        Assert.Equal("kill_switch_chord", alone.Header!["code"]?.ToString());
+
+        // In a sequence the refusal comes before the first chord: no half-sent sequence.
+        await SelectTabAsync(handle, "Forms");
+        try
+        {
+            var name = TestAppFixture.FindRef(_f.TakeSnapshot(handle), "Name", "textbox");
+            Assert.NotNull(name);
+            Assert.False((await _f.Call("windows_fill", new Dictionary<string, object?> { ["ref"] = name, ["value"] = "kept" })).IsError);
+            var sequence = await _f.Call("windows_key", new Dictionary<string, object?>
+            {
+                ["ref"] = name, ["keys"] = new[] { "ctrl+a", "delete", hotkey }
+            });
+            Assert.True(sequence.IsError, sequence.RawText);
+            Assert.Equal("kill_switch_chord", sequence.Header!["code"]?.ToString());
+            Assert.Equal("kept", (await ReadAsync(name!)).Trim());
+        }
+        finally
+        {
+            await SelectTabAsync(handle, "Buttons");
+        }
+    }
+
+    [Fact]
     public async Task RefClick_AfterUserInput_SaysSoOnce()
     {
         var handle = _f.WinFormsHandle;

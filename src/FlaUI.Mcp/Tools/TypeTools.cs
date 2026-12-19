@@ -157,7 +157,7 @@ internal static class TextTyper
                 }
                 else
                 {
-                    foreach (var unit in element) Injector.TypeWithKeys(unit);
+                    foreach (var unit in element) Injector.TypeWithKeys(unit, ctx.Config.IsKillChord);
                 }
                 typed += element.Length;
                 if (delayMs > 0) await Task.Delay(delayMs, ctx.Cancel);

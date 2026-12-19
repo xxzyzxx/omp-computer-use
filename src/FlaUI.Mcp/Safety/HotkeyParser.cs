@@ -4,7 +4,7 @@ namespace PlaywrightWindows.Mcp.Safety;
 
 /// <summary>
 /// Parses the config.killSwitchHotkey string into RegisterHotKey arguments.
-/// Syntax: "+"-separated tokens, e.g. "ctrl+alt+pause". Modifiers: ctrl/control, alt, shift, win/meta.
+/// Syntax: "+"-separated tokens, e.g. "ctrl+shift+s". Modifiers: ctrl/control, alt, shift, win/meta.
 /// </summary>
 public static class HotkeyParser
 {
@@ -13,7 +13,7 @@ public static class HotkeyParser
     {
         if (string.IsNullOrWhiteSpace(hotkey))
         {
-            throw new ArgumentException("Hotkey is empty. Set killSwitchHotkey in config.json, e.g. \"ctrl+alt+pause\".");
+            throw new ArgumentException("Hotkey is empty. Set killSwitchHotkey in config.json, e.g. \"ctrl+shift+s\".");
         }
 
         uint mods = Native.MOD_NOREPEAT;
@@ -23,7 +23,7 @@ public static class HotkeyParser
             var token = raw.Trim();
             if (token.Length == 0)
             {
-                throw new ArgumentException($"Hotkey \"{hotkey}\" contains an empty token. Use tokens like ctrl+alt+pause.");
+                throw new ArgumentException($"Hotkey \"{hotkey}\" contains an empty token. Use tokens like ctrl+shift+s.");
             }
             if (TryModifier(token, out var m))
             {
@@ -32,7 +32,7 @@ public static class HotkeyParser
             }
             if (vk != null)
             {
-                throw new ArgumentException($"Hotkey \"{hotkey}\" has more than one key (\"{token}\"). Use modifier tokens plus one key, e.g. ctrl+alt+pause.");
+                throw new ArgumentException($"Hotkey \"{hotkey}\" has more than one key (\"{token}\"). Use modifier tokens plus one key, e.g. ctrl+shift+s.");
             }
             vk = Key(token) ?? throw new ArgumentException(
                 $"Unknown hotkey key \"{token}\" in \"{hotkey}\". Supported keys: pause/break, scrolllock, printscreen, f1-f24, esc, home, end, insert, delete, pageup, pagedown, space, letters a-z, digits 0-9.");
@@ -40,7 +40,7 @@ public static class HotkeyParser
 
         if (vk == null)
         {
-            throw new ArgumentException($"Hotkey \"{hotkey}\" has no key token. Add one, e.g. ctrl+alt+pause.");
+            throw new ArgumentException($"Hotkey \"{hotkey}\" has no key token. Add one, e.g. ctrl+shift+s.");
         }
         return (mods, vk.Value);
     }

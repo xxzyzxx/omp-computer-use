@@ -8,7 +8,7 @@ description: Operate native Windows desktop apps through the windows_* MCP tools
 These tools drive native Windows applications through UI Automation, the same way
 Playwright drives browsers: you get an accessibility tree with stable refs like `w1e5`,
 click by ref, and verify by diffing the next snapshot. The server sits between you and
-the desktop with a safety layer: access grants, a kill switch (Ctrl+Alt+Pause), a
+the desktop with a safety layer: access grants, a kill switch (Ctrl+Shift+S), a
 user-input yield, and confirmation dialogs the human answers — you cannot.
 
 ## 1. Route first: GUI control is the last resort
@@ -149,9 +149,13 @@ The safety layer talks to you through result statuses:
   confirm; do not retry in a loop.
 - `user_active` — real mouse/keyboard input was detected; the server paused to let
   the user win. Wait and retry; never fight the user for the machine.
-- `aborted` — the kill switch fired (Ctrl+Alt+Pause by default). Stop the whole task
+- `aborted` — the kill switch fired (Ctrl+Shift+S by default). Stop the whole task
   and report; control grants were revoked and held input released. Every running
   server instance reacts to the chord; `windows_status` shows `killSwitchArmed`.
+- `kill_switch_chord` — you tried to press the kill-switch chord yourself
+  (`killSwitchHotkey` in `windows_status`; by default Ctrl+Shift+S, which is Save As
+  in many apps). Nothing was sent: the keystroke would stop your run and never reach
+  the app. Use the app's menu (File → Save as) or another shortcut.
 - `blocked_app` — the app is on the blocklist (password managers, Windows Security,
   banking titles, and the terminal that launched the server). Do not try to work
   around it; only the user can change `blockedApps`/`allowBlockedApps` in config.
