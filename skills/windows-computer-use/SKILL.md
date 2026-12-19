@@ -119,10 +119,13 @@ pass `monitor: "all"`.
 Coordinates expire. An `x,y` click, hover, drag or wheel scroll returns `stale_image`
 and sends nothing when its image is out of date: the user touched the mouse or
 keyboard after the capture, the window moved or was resized, or the pixels around the
-target changed (`data.reason`). Take a new `windows_screenshot` and use the new
-coordinates; do not retry the old ones. In a `windows_batch` every step is checked on
-its own, so after a step that changes the screen put a `screenshot` step before the
-next `x,y` step. Refs and marks do not expire this way: prefer them when they exist.
+target changed (`data.reason`). A small change right at the target counts too
+(`pixels_changed_at_target`): a control that changed state, or a hover highlight or
+focus rectangle that appeared there after the screenshot. Take a new
+`windows_screenshot` and use the new coordinates; do not retry the old ones. In a
+`windows_batch` every step is checked on its own, so after a step that changes the
+screen put a `screenshot` step before the next `x,y` step. Refs and marks do not
+expire this way: prefer them when they exist.
 An `x,y` from a window screenshot acts on that window (the server brings it forward;
 `occluded` if something still covers the point); from a monitor or region screenshot
 it acts on whatever is on top there.

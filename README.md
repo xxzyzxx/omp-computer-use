@@ -112,7 +112,7 @@ substring, or a process name. Targeting order everywhere: `ref` → `mark` → `
 | `windows_list_access` | Current grants and control lock state. | — |
 | `windows_release` | Drop grants and the control lock when done. | — |
 | `windows_resume` | Clear the user-active pause once the user says go ahead. | — |
-| `windows_status` | Server/safety status: mode, kill switch (`hotkeyRegistered`, `killChordHook`, `killSwitchArmed`), grants, audit dir. | — |
+| `windows_status` | Server/safety status: mode, kill switch (`hotkeyRegistered`, `killChordHook`, `killSwitchArmed`), held-input watchdog (`inputWatchdog`), grants, audit dir. | — |
 
 ## Game mode
 
@@ -212,7 +212,15 @@ returns `stale_image` (take a fresh `windows_screenshot`) when:
 3. **the screen changed.** Every image keeps a 64×40 grayscale thumbnail of its
    source. The same area is captured again and compared: stale when the mean
    difference over the whole image is ≥ 12 (of 255), ≥ 24 over the 3×3 cells around
-   the target, or ≥ 80 in the target's own cell. A drag checks both endpoints.
+   the target, or ≥ 80 in the target's own cell (`pixels_changed`). On a large
+   capture one thumbnail cell is bigger than a small control (60×54 pixels on a
+   3840×2160 monitor), so every image also keeps a quarter-scale brightness copy of
+   its physical pixels (one byte per 4×4 pixels, 518,400 bytes for 3840×2160), and a
+   square of 64 logical pixels around the target (64 px at 100 %, 192 px at 300 %)
+   is compared at that scale: stale when 5 % or more of its cells changed by 24 or
+   more (`pixels_changed_at_target`). A 24×24 control that changes at 100 % is 36 of
+   the 256 cells; a blinking 2×20 px text caret is at most 12, under the limit of 13.
+   A drag checks both endpoints.
 
 A window capture (`method: "printwindow"`) shows its window even while another one
 covers it, so an `x,y` on such an image belongs to that window: the server brings it
@@ -221,12 +229,20 @@ never clicks the window that happens to lie on top. On a monitor or region captu
 the image shows what is on top, and that is what receives the input.
 
 `data.reason` says which (`user_input`, `window_moved`, `window_closed`,
-`pixels_changed`, `not_capturable`). Refs and marks resolve to live elements and are
-never stale this way; game windows are exempt. Each `windows_batch` step is checked
-on its own, so put a screenshot step before `x,y` steps that follow screen changes.
-The pixel check cannot see a change smaller than its limits or one that happens
-after it ran, and unrelated motion on a monitor capture (a playing video) can trip
-the whole-image limit: capture the window instead of the monitor.
+`pixels_changed`, `pixels_changed_at_target`, `not_capturable`). Refs and marks
+resolve to live elements and are never stale this way; game windows are exempt. Each
+`windows_batch` step is checked on its own, so put a screenshot step before `x,y`
+steps that follow screen changes. The pixel checks cannot see a change smaller than
+their limits or one that happens after they ran, and unrelated motion on a monitor
+capture (a playing video) can trip the whole-image limit: capture the window instead
+of the monitor. A hover highlight or focus rectangle that appeared at the target
+after the screenshot (the pointer came to rest on the control, the focus moved to
+it) also counts as a change there: the `x,y` returns `stale_image` and costs a new
+screenshot. Measured on the development machine against the WinForms test app, the
+check before an `x,y` action took a median of 33 ms on a 2358×1779 window capture and
+57–66 ms on a 3840×2160 monitor capture, with and without the patch comparison
+(which itself took under 0.1 ms); keeping the copy adds about 9 ms to a 3840×2160
+screenshot.
 
 The first action result after the user touched the mouse or keyboard carries
 `userInputSinceObservation: true` (once, until the next snapshot, screenshot or
@@ -261,7 +277,8 @@ every event carries a fixed signature in `dwExtraInfo`.
   character to (with Shift/Ctrl/Alt as that mapping requires). It is not paced and
   is the fallback for an application that ignores Unicode packets.
 - **Held input** (chords, drags, clicks) is a stack: the kill switch, a timeout or
-  an aborted move releases it in reverse press order.
+  an aborted move releases it in reverse press order. When the server process dies
+  with input held, the held-input watchdog releases it (see the safety model).
 
 ## Settling and change reports
 
@@ -346,6 +363,7 @@ CLI flags and environment variables override the file.
 | `userActiveWaitMs` | `8000` | How long an action waits for idle before returning `user_active`. | — |
 | `staleImageOnUserInput` | `true` | `x,y` actions return `stale_image` when the user touched mouse/keyboard after the screenshot. `false` keeps only the window-moved and pixel checks. | — |
 | `settleMaxMs` | `1000` | Longest time an action waits for its window to stop changing (no pixel motion for 200 ms) before it returns with `screen`. `0` turns settling, and the `screen` report, off for every action. | — |
+| `inputWatchdog` | `true` | The first time input is held, start the held-input watchdog process, which releases held keys and buttons when the server dies (see the safety model). `windows_status` reports `inputWatchdog`: `off`, `not_started`, `running` or `failed`. | — |
 | `overlay` | `true` | "Agent is driving" topmost overlay while control is held. | `--no-overlay` / `WINDOWS_MCP_NO_OVERLAY` |
 | `prompts` | `"dialog"` | Approval surface: `"dialog"` (topmost window) or `"deny"` (headless: all requests refused). | `--prompts dialog\|deny` / `WINDOWS_MCP_PROMPTS` |
 | `promptTimeoutSeconds` | `60` | Human answer window for dialogs. | — |
@@ -410,6 +428,26 @@ use an isolated account or machine when that distinction matters.
   OS scheduling can add latency) and release input before yielding.
 - **Stale coordinates.** `x,y` actions are refused (`stale_image`) when the image
   they came from is out of date; see the freshness gate above.
+- **Held-input watchdog.** Held keys and buttons are tracked inside the server, and
+  a server ended by `TerminateProcess` (how hosts and scripts usually stop it) or a
+  crash runs no cleanup, so a drag or a game key could stay down for the whole
+  desktop. The first time input is about to be held (a chord, a click, a drag,
+  `hold_ms`, game keys and buttons), the server starts a copy of its own executable
+  with a hidden argument, before the down event goes out; a server that never holds
+  input never starts one. After every change of the held set the server writes the
+  complete set to the watchdog's stdin as one line. When that pipe ends, the server
+  is gone: the watchdog releases every item of the last set that Windows still
+  reports down, with the same kind of event it was pressed with and the server's
+  signature, and exits. On a clean shutdown the server releases its input itself
+  and the watchdog sends nothing. If the watchdog cannot be started or its pipe
+  breaks, the server logs one line to stderr, sends the input anyway and starts it
+  again at the next hold (`inputWatchdog` in `windows_status`; config
+  `inputWatchdog`). Measured on the development machine: starting it adds about
+  2 ms to the first hold, a state line costs about 4 µs, and its working set is
+  about 23 MB. Limits: nothing is released when the watchdog is killed together
+  with the server (a kill by image name, a process-tree kill, a job object that
+  kills its children); a server that hangs without dying is not covered; and a key
+  the user is physically holding at that moment is released logically.
 - **Overlay.** A topmost "agent is driving" frame while the control lock is held; it
   is excluded from captures.
 - **Untrusted screen text.** Content is delimited with `<untrusted_screen_text>`;
@@ -511,7 +549,7 @@ audit log, and the overlay (disable the overlay separately with `--no-overlay`).
 | `window_minimized` from `windows_wait` | `stable=true` cannot sample a minimized window and fails at once. Restore it with `windows_focus`, then wait again. |
 | Right-click menu missing from the snapshot | Classic menus the window does not own are separate windows: the snapshot header lists them under `popup_menus`; `windows_list_windows` shows them as `(popup menu)`. Snapshot that handle. |
 | `bad_coordinates` | Your `x,y` lies outside the image it refers to; take a new screenshot (or pass the right `image_id`). |
-| `stale_image` | The image your `x,y` came from is out of date (`data.reason`); take a new `windows_screenshot` and use its coordinates, or act by ref/mark. If the user is working on the same machine and every `x,y` action is refused for `user_input`, set `staleImageOnUserInput: false`. |
+| `stale_image` | The image your `x,y` came from is out of date (`data.reason`); take a new `windows_screenshot` and use its coordinates, or act by ref/mark. If the user is working on the same machine and every `x,y` action is refused for `user_input`, set `staleImageOnUserInput: false`. `pixels_changed_at_target` right after the pointer came to rest on the target is usually its hover highlight: the new screenshot shows it, and the click then goes through. |
 | `focus_changed` | Keyboard focus moved to another element while typing. `data.typed` characters were sent; snapshot, then continue with the rest or refocus the intended field. |
 | Typed text arrives garbled or incomplete | The application resolves Unicode input too late or ignores it; retry with `mode: "keys"`, or use `windows_fill` / a clipboard paste. |
 | `user_active` loops | The human is typing/moving the mouse; wait, or ask them to stop touching the machine. |
@@ -540,9 +578,13 @@ dotnet test tests/FlaUI.Mcp.IntegrationTests  # needs an interactive desktop ses
 
 Desktop scenarios cover Calculator refs, Notepad File → Save as, the Settings
 snapshot budget, screenshot-coordinate hits, Settings/Electron marks, Explorer's
-create/rename/clipboard/drag batch, safety refusal/cancellation paths; (M7) the
-injector: x,y click speed and accuracy, `stale_image` per batch step, Unicode and
-key-mode typing, `focus_changed`, and the kill chord reaching two hook instances;
+create/rename/clipboard/drag batch, safety refusal/cancellation paths and (M6) the
+held-input watchdog against the built server executable: killed while holding a
+key or in the middle of a drag, the watchdog releases the input within 2 s and
+exits, and a clean shutdown releases nothing; (M7) the injector: x,y click speed
+and accuracy, `stale_image` per batch step and for a small control that changed at
+the target, Unicode and key-mode typing, `focus_changed`, and the kill chord
+reaching two hook instances;
 and (M8) settling: `windows_wait stable` on a static and on a minimized window, the
 wait timeout message, `screen` reports for ref, `x,y` and batch clicks and for a
 window that opens, `settle: false`, the element an `x,y` click hit, and the

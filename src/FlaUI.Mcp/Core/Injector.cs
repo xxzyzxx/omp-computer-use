@@ -172,21 +172,33 @@ public static class Injector
         else Send(MouseEvent(flag, data: data));
     }
 
-    private static (uint Flag, uint Data) ButtonFlag(MouseButton button, bool down)
+    private static (uint Flag, uint Data) ButtonFlag(MouseButton button, bool down) => Physical(button) switch
     {
-        if (button is MouseButton.Left or MouseButton.Right && Native.GetSystemMetrics(SM_SWAPBUTTON) != 0)
-        {
-            button = button == MouseButton.Left ? MouseButton.Right : MouseButton.Left;
-        }
-        return button switch
-        {
-            MouseButton.Right => (down ? Native.MOUSEEVENTF_RIGHTDOWN : Native.MOUSEEVENTF_RIGHTUP, 0u),
-            MouseButton.Middle => (down ? Native.MOUSEEVENTF_MIDDLEDOWN : Native.MOUSEEVENTF_MIDDLEUP, 0u),
-            MouseButton.XButton1 => (down ? Native.MOUSEEVENTF_XDOWN : Native.MOUSEEVENTF_XUP, 1u),
-            MouseButton.XButton2 => (down ? Native.MOUSEEVENTF_XDOWN : Native.MOUSEEVENTF_XUP, 2u),
-            _ => (down ? Native.MOUSEEVENTF_LEFTDOWN : Native.MOUSEEVENTF_LEFTUP, 0u)
-        };
-    }
+        MouseButton.Right => (down ? Native.MOUSEEVENTF_RIGHTDOWN : Native.MOUSEEVENTF_RIGHTUP, 0u),
+        MouseButton.Middle => (down ? Native.MOUSEEVENTF_MIDDLEDOWN : Native.MOUSEEVENTF_MIDDLEUP, 0u),
+        MouseButton.XButton1 => (down ? Native.MOUSEEVENTF_XDOWN : Native.MOUSEEVENTF_XUP, Native.XBUTTON1),
+        MouseButton.XButton2 => (down ? Native.MOUSEEVENTF_XDOWN : Native.MOUSEEVENTF_XUP, Native.XBUTTON2),
+        _ => (down ? Native.MOUSEEVENTF_LEFTDOWN : Native.MOUSEEVENTF_LEFTUP, 0u)
+    };
+
+    /// <summary>The physical button whose events a logical button sends: Left and Right trade places when the user swapped them.</summary>
+    private static MouseButton Physical(MouseButton button)
+        => button is MouseButton.Left or MouseButton.Right && Native.GetSystemMetrics(SM_SWAPBUTTON) != 0
+            ? (button == MouseButton.Left ? MouseButton.Right : MouseButton.Left)
+            : button;
+
+    /// <summary>A held virtual-key press as the input watchdog must release it: same key, same extended flag.</summary>
+    internal static HeldItem HeldKey(VirtualKeyShort key) => new(HeldKind.Key, (ushort)key, IsExtendedKey((ushort)key));
+
+    /// <summary>A held button as the input watchdog must release it: the physical button its down event pressed.</summary>
+    internal static HeldItem HeldButton(MouseButton button) => new(HeldKind.Button, Physical(button) switch
+    {
+        MouseButton.Right => Native.VK_RBUTTON,
+        MouseButton.Middle => Native.VK_MBUTTON,
+        MouseButton.XButton1 => Native.VK_XBUTTON1,
+        MouseButton.XButton2 => Native.VK_XBUTTON2,
+        _ => Native.VK_LBUTTON
+    });
 
     /// <summary>
     /// Clicks <paramref name="count"/> times at a physical point. Each press and release is tracked by

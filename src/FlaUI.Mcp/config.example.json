@@ -39,6 +39,11 @@
   // window to stop changing (no pixel motion for 200 ms) and report what changed in the result's "screen".
   // 0 = actions never settle; per call: settle=false.
   "settleMaxMs": 1000,
+  // The first time input is held (a chord, a click, a drag, game keys), start a small watchdog process (this
+  // executable with a hidden argument) that releases whatever is still held when the server dies, even by
+  // TerminateProcess. Nothing is released when the watchdog is killed together with the server (kill by image
+  // name, a process-tree kill, a job object that kills its children).
+  "inputWatchdog": true,
 
   // Always-on-top click-through "agent is driving" frame + badge while the control lock is held. Also: --no-overlay.
   "overlay": true,

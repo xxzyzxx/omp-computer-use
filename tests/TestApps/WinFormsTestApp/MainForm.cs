@@ -138,6 +138,49 @@ namespace WinFormsTestApp
             radioLayout.Controls.Add(radio3);
             layout.Controls.Add(radioGroup);
 
+            // Freshness gate (M7): a 16x16 swatch, small next to one thumbnail cell of a monitor capture, that
+            // the checkbox darkens without the pointer going near it. Clicking the swatch counts.
+            var swatchClicks = 0;
+            var swatchLabel = new Label
+            {
+                Text = "Swatch clicks: 0",
+                Name = "SwatchClicksLabel",
+                AutoSize = true
+            };
+            var swatch = new Panel
+            {
+                Name = "Swatch",
+                AccessibleName = "Swatch",
+                Size = new Size(LogicalToDeviceUnits(16), LogicalToDeviceUnits(16)),
+                BackColor = Color.FromArgb(200, 200, 200)
+            };
+            swatch.Click += (s, e) =>
+            {
+                swatchClicks++;
+                swatchLabel.Text = $"Swatch clicks: {swatchClicks}";
+            };
+            var darkenCheckbox = new CheckBox
+            {
+                Text = "Darken swatch",
+                Name = "DarkenSwatchCheckbox",
+                AutoSize = true
+            };
+            darkenCheckbox.CheckedChanged += (s, e) =>
+            {
+                swatch.BackColor = darkenCheckbox.Checked ? Color.FromArgb(110, 110, 110) : Color.FromArgb(200, 200, 200);
+            };
+            var swatchRow = new FlowLayoutPanel
+            {
+                Name = "SwatchRow",
+                FlowDirection = FlowDirection.LeftToRight,
+                WrapContents = false,
+                AutoSize = true
+            };
+            swatchRow.Controls.Add(swatch);
+            swatchRow.Controls.Add(swatchLabel);
+            swatchRow.Controls.Add(darkenCheckbox);
+            layout.Controls.Add(swatchRow);
+
             return tab;
         }
 

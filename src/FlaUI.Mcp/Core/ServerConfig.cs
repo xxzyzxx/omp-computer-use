@@ -110,6 +110,14 @@ public sealed class ServerConfig
     [JsonPropertyName("settleMaxMs")]
     public int SettleMaxMs { get; set; } = 1000;
 
+    /// <summary>
+    /// The first time input is about to be held (a chord, a click, a drag, game keys), start a small watchdog
+    /// process that releases whatever is still held when the server dies: the server's own cleanup cannot run
+    /// when the process is terminated, and the keys would stay down for the whole desktop.
+    /// </summary>
+    [JsonPropertyName("inputWatchdog")]
+    public bool InputWatchdog { get; set; } = true;
+
     /// <summary>Show the always-on-top "agent is driving" overlay while a control lock is held.</summary>
     [JsonPropertyName("overlay")]
     public bool Overlay { get; set; } = true;

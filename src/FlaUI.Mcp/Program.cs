@@ -3,12 +3,23 @@ using PlaywrightWindows.Mcp.Core;
 using PlaywrightWindows.Mcp.Safety;
 using PlaywrightWindows.Mcp.Tools;
 
+// The held-input watchdog is this executable too; it must start fast, so it branches off before any setup.
+if (args is [InputWatchdog.Argument])
+{
+    Environment.ExitCode = InputWatchdogProcess.Run();
+    return;
+}
+
 var startup = ConfigLoader.Load(args);
 var config = startup.Config;
 foreach (var note in startup.Notes)
 {
     Console.Error.WriteLine($"[config] {note}");
 }
+
+// Attached here and not by HeldInput, so the in-process test graphs (whose process is the test host) never start one.
+var watchdog = config.InputWatchdog && Environment.ProcessPath is { } executable ? new InputWatchdog(executable) : null;
+InputWatchdog.Current = watchdog;
 
 using var audit = new AuditLog(config.AuditDir);
 using var ui = new UiThread();
@@ -65,5 +76,9 @@ try
 }
 finally
 {
+    // Release held input here (a hold still running when stdin closed), then close the watchdog's pipe: its
+    // last line is then empty and it exits without sending anything.
+    HeldInput.ReleaseAll();
+    watchdog?.Dispose();
     audit.Event("server_stop", null);
 }

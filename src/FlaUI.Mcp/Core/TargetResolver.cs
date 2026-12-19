@@ -37,6 +37,26 @@ public static class TargetResolver
     /// <summary>Difference of the target's own cell from which it counts as changed.</summary>
     public const int CellChangeLimit = 80;
 
+    // The thumbnail limits above miss a small control that changed at the target: on a 3840x2160 capture one
+    // thumbnail cell covers 60x54 pixels, so a 24x24 control flipping from light to dark moves its cell by
+    // about 40, under CellChangeLimit. The patch check compares a square around each target at quarter scale
+    // (4x4 physical pixels per cell, see ImageFrame.Luma) instead. At 100 % the patch is 16x16 = 256 cells
+    // and that 24x24 control covers 36 of them (14 %), so it is caught. A blinking text caret must not be:
+    // a 2x20 px caret covers 5 cells when it sits on the cell grid, but up to 12 when it straddles a cell
+    // border (6 rows of 2 columns, every one changed by 32 or more). The changed share is therefore 5 %, not
+    // the 3 % (8 cells) first planned, which the straddling caret exceeded: 5 % is 13 cells at 100 %, 20 at
+    // 125 % (caret up to 14), 29 at 150 % (up to 16) and 115 at 300 %, where the patch is 48x48 cells and a
+    // 6x60 px caret covers 30 to 48 while the 24x24 control covers 324.
+
+    /// <summary>Side of the square compared around an x,y target, in logical pixels; times the frame's monitor DPI scale.</summary>
+    public const int PatchLogicalSize = 64;
+
+    /// <summary>Difference (0-255) from which one quarter-scale cell of the patch counts as changed.</summary>
+    public const int PatchCellChangeLimit = 24;
+
+    /// <summary>Share of the patch's cells that must change for the target to be stale (see the reasoning above).</summary>
+    public const double PatchChangedShare = 0.05;
+
     /// <summary>Resolves ref/mark to a live element; null when neither argument is present. Both given → bad_request.</summary>
     public static ResolvedElement? ResolveRefMark(ElementRegistry elements, JsonElement? args)
     {
@@ -122,8 +142,9 @@ public static class TargetResolver
     /// <summary>
     /// The freshness gate for pointer actions on x,y targets, run right before input goes out (after any wait
     /// for the user to go idle): frame age against the user-input clock, the captured window's rectangle, then
-    /// a recapture of the frame's scope compared cell by cell. One recapture per frame covers every target on
-    /// it, so a drag checks both of its endpoints. Ref and mark targets pass through untouched.
+    /// a recapture of the frame's scope compared cell by cell, first as thumbnails, then in a patch around each
+    /// target at quarter scale. One recapture per frame covers every target on it, so a drag checks both of
+    /// its endpoints. Ref and mark targets pass through untouched.
     /// </summary>
     public static void EnsureFresh(Services services, params ResolvedTarget[] targets)
     {
@@ -135,14 +156,89 @@ public static class TargetResolver
             EnsureNoUserInputSince(frame, services.State);
             var window = EnsureWindowUnmoved(services, frame);
             if (frame.Thumbnail == null) continue;
-            var now = Recapture(frame, window);
-            var reason = PixelChange(frame.Thumbnail, now, frame.SourcePhysical, group.Select(t => t.Physical!.Value));
+            var points = group.Select(t => t.Physical!.Value).ToList();
+            using var now = Recapture(frame, window);
+            var reason = PixelChange(frame.Thumbnail, ImageOps.Thumbnail(now), frame.SourcePhysical, points);
             if (reason != null)
             {
                 throw Stale(frame, "pixels_changed", $"the screen no longer matches it ({reason})");
             }
+            if (frame.Luma is not { } luma) continue;
+            foreach (var point in points)
+            {
+                var scale = DpiScaleOf(frame, point);
+                var cells = PatchCells(frame.SourcePhysical, point, scale, luma.Columns, luma.Rows);
+                var patch = PatchChange(luma, cells, ImageOps.QuarterLuma(now, cells), point, scale);
+                if (patch != null)
+                {
+                    throw Stale(frame, "pixels_changed_at_target", $"the screen no longer matches it at the target ({patch})");
+                }
+            }
         }
     }
+
+    /// <summary>Patch side in physical pixels: 64 at 100 %, 96 at 150 %, 192 at 300 %.</summary>
+    public static int PatchSidePixels(double dpiScale) => Math.Max(1, (int)Math.Round(PatchLogicalSize * dpiScale));
+
+    /// <summary>Patch side in quarter-scale cells: 16 at 100 %, 24 at 150 %, 48 at 300 %.</summary>
+    public static int PatchSideCells(double dpiScale)
+        => (PatchSidePixels(dpiScale) + ImageOps.LumaCellSize - 1) / ImageOps.LumaCellSize;
+
+    /// <summary>
+    /// Changed cells from which a target is stale: <see cref="PatchChangedShare"/> of the whole patch, also when
+    /// the frame's edge clips the patch, so a caret near an edge or inside a small zoom is judged like any other.
+    /// </summary>
+    public static int PatchChangeLimit(double dpiScale)
+    {
+        var side = PatchSideCells(dpiScale);
+        return Math.Max(1, (int)Math.Round(side * side * PatchChangedShare, MidpointRounding.AwayFromZero));
+    }
+
+    /// <summary>
+    /// The quarter-scale cells of the patch centred on <paramref name="target"/> (physical) in a frame whose
+    /// source is <paramref name="source"/>, clamped to the frame's grid of <paramref name="columns"/> x
+    /// <paramref name="rows"/> cells. Pure; unit-tested.
+    /// </summary>
+    public static Rectangle PatchCells(Rectangle source, Point target, double dpiScale, int columns, int rows)
+    {
+        var side = PatchSideCells(dpiScale);
+        var cx = (int)Math.Floor((target.X - source.X) / (double)ImageOps.LumaCellSize);
+        var cy = (int)Math.Floor((target.Y - source.Y) / (double)ImageOps.LumaCellSize);
+        return Rectangle.Intersect(new Rectangle(cx - side / 2, cy - side / 2, side, side), new Rectangle(0, 0, columns, rows));
+    }
+
+    /// <summary>
+    /// Null when the patch <paramref name="cells"/> of the frame's quarter-scale copy still matches
+    /// <paramref name="after"/> (the same cells of the recapture, row-major); otherwise how many cells changed
+    /// against <see cref="PatchChangeLimit"/>. Pure; unit-tested.
+    /// </summary>
+    public static string? PatchChange(LumaGrid before, Rectangle cells, byte[] after, Point target, double dpiScale)
+    {
+        var changed = ChangedCells(before, cells, after);
+        var limit = PatchChangeLimit(dpiScale);
+        return changed < limit
+            ? null
+            : $"{changed} of {cells.Width * cells.Height} cells changed around physical ({target.X},{target.Y}), limit {limit}";
+    }
+
+    /// <summary>Cells of the patch whose luminance differs by <see cref="PatchCellChangeLimit"/> or more. Pure; unit-tested.</summary>
+    public static int ChangedCells(LumaGrid before, Rectangle cells, byte[] after)
+    {
+        var changed = 0;
+        for (var y = 0; y < cells.Height; y++)
+        {
+            var row = (cells.Y + y) * before.Columns + cells.X;
+            for (var x = 0; x < cells.Width; x++)
+            {
+                if (Math.Abs(before.Cells[row + x] - after[y * cells.Width + x]) >= PatchCellChangeLimit) changed++;
+            }
+        }
+        return changed;
+    }
+
+    /// <summary>DPI scale of the monitor the frame came from; the target's monitor for a capture of all monitors.</summary>
+    private static double DpiScaleOf(ImageFrame frame, Point target)
+        => (frame.MonitorId > 0 ? Monitors.ById(frame.MonitorId) : null)?.Scale ?? Monitors.For(target)?.Scale ?? 1.0;
 
     /// <summary>
     /// Null when a recapture still matches the frame; otherwise which limit was reached: the whole frame, the
@@ -203,33 +299,30 @@ public static class TargetResolver
         return window;
     }
 
-    /// <summary>The frame's scope captured again the way it was captured the first time, as a thumbnail.</summary>
-    private static byte[] Recapture(ImageFrame frame, WindowInfo? window)
+    /// <summary>
+    /// The frame's scope captured again the way it was captured the first time: a bitmap of exactly
+    /// <see cref="ImageFrame.SourcePhysical"/>, which the caller disposes.
+    /// </summary>
+    private static Bitmap Recapture(ImageFrame frame, WindowInfo? window)
     {
         try
         {
-            if (window == null)
-            {
-                var screen = ScreenCapture.Region(frame.SourcePhysical);
-                using (screen.Bitmap) return ImageOps.Thumbnail(screen.Bitmap);
-            }
+            if (window == null) return ScreenCapture.Region(frame.SourcePhysical).Bitmap;
             var whole = ScreenCapture.Window(window);
+            if (whole.Physical == frame.SourcePhysical) return whole.Bitmap;
             using (whole.Bitmap)
             {
-                if (whole.Physical == frame.SourcePhysical) return ImageOps.Thumbnail(whole.Bitmap);
                 if (frame.Kind != "zoom")
                 {
                     throw Stale(frame, "window_moved", $"window {frame.WindowHandle} no longer covers the captured area");
                 }
                 var crop = ScreenCapture.Crop(whole, frame.SourcePhysical);
-                using (crop.Bitmap)
+                if (crop.Physical != frame.SourcePhysical)
                 {
-                    if (crop.Physical != frame.SourcePhysical)
-                    {
-                        throw Stale(frame, "window_moved", $"window {frame.WindowHandle} no longer covers the captured area");
-                    }
-                    return ImageOps.Thumbnail(crop.Bitmap);
+                    crop.Bitmap.Dispose();
+                    throw Stale(frame, "window_moved", $"window {frame.WindowHandle} no longer covers the captured area");
                 }
+                return crop.Bitmap;
             }
         }
         catch (ToolException ex) when (ex.Code != "stale_image")
