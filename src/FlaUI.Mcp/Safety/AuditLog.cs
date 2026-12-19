@@ -1,3 +1,5 @@
+using System.Buffers;
+using System.Security.AccessControl;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using PlaywrightWindows.Mcp.Core;
@@ -7,6 +9,8 @@ namespace PlaywrightWindows.Mcp.Safety;
 /// <summary>
 /// Append-only JSONL audit log, one file per day: timestamp, tool, target app, arguments with typed text
 /// redacted, result summary and the SHA-256 of any screenshot returned. <c>scripts/replay-audit.ps1</c> renders it.
+/// Every running server instance appends to the same file, so a record is written whole or not at all: see
+/// <see cref="OpenForAppend"/>.
 /// </summary>
 public sealed class AuditLog : IDisposable
 {
@@ -14,12 +18,15 @@ public sealed class AuditLog : IDisposable
     private readonly string? _dir;
     private readonly object _lock = new();
     private readonly string _sessionId = Guid.NewGuid().ToString("N")[..12];
-    private StreamWriter? _writer;
-    private string? _writerDate;
+    private readonly ArrayBufferWriter<byte> _line = new(1024);
+    private readonly Utf8JsonWriter _json;
+    private FileStream? _file;
+    private string? _fileDate;
 
     public AuditLog(string? directory)
     {
         _dir = string.IsNullOrWhiteSpace(directory) ? null : directory;
+        _json = new Utf8JsonWriter(_line);
     }
 
     public bool Enabled => _dir != null;
@@ -129,25 +136,42 @@ public sealed class AuditLog : IDisposable
         lock (_lock)
         {
             var date = DateTime.UtcNow.ToString("yyyy-MM-dd");
-            if (_writer == null || _writerDate != date)
+            if (_file == null || _fileDate != date)
             {
-                _writer?.Dispose();
+                _file?.Dispose();
                 System.IO.Directory.CreateDirectory(_dir);
-                var path = Path.Combine(_dir, $"audit-{date}.jsonl");
-                var stream = new FileStream(path, FileMode.Append, FileAccess.Write, FileShare.ReadWrite);
-                _writer = new StreamWriter(stream, new System.Text.UTF8Encoding(false)) { AutoFlush = true };
-                _writerDate = date;
+                _file = OpenForAppend(Path.Combine(_dir, $"audit-{date}.jsonl"));
+                _fileDate = date;
             }
-            _writer.WriteLine(entry.ToJsonString());
+            // The whole record, line break included, goes to the file in one write.
+            _line.ResetWrittenCount();
+            _json.Reset(_line);
+            entry.WriteTo(_json);
+            _json.Flush();
+            _line.Write("\r\n"u8);
+            _file.Write(_line.WrittenSpan);
         }
     }
+
+    /// <summary>
+    /// Opens the log with the right to append and nothing else. For such a handle Windows ignores the
+    /// position a write asks for and puts the data at the end of the file as it is at that moment, as one
+    /// step, so writers in other processes can neither overwrite a record nor land inside one. (A handle
+    /// opened for ordinary writing keeps its own position: two instances then write over each other.) The
+    /// stream is unbuffered (buffer size 1), which makes every <see cref="Stream.Write(ReadOnlySpan{byte})"/>
+    /// one such write.
+    /// Holds for local files; a network share does not promise it.
+    /// </summary>
+    private static FileStream OpenForAppend(string path)
+        => new FileInfo(path).Create(FileMode.Append, FileSystemRights.AppendData, FileShare.ReadWrite,
+            bufferSize: 1, FileOptions.None, fileSecurity: null);
 
     public void Dispose()
     {
         lock (_lock)
         {
-            _writer?.Dispose();
-            _writer = null;
+            _file?.Dispose();
+            _file = null;
         }
     }
 }
