@@ -68,8 +68,9 @@ public class M7_InjectorTests
         var before = ClickCount(_f.TakeSnapshot(handle));
         var (x, y, imageId, cx, cy) = await ShootAsync(handle, "Click Me", "button");
 
+        // settle=false: the bound is about the pointer move, not the wait for the window to settle afterwards.
         var sw = Stopwatch.StartNew();
-        var click = await _f.Call("windows_click", new Dictionary<string, object?> { ["x"] = x, ["y"] = y, ["image_id"] = imageId });
+        var click = await _f.Call("windows_click", new Dictionary<string, object?> { ["x"] = x, ["y"] = y, ["image_id"] = imageId, ["settle"] = false });
         sw.Stop();
         Assert.False(click.IsError, click.RawText);
         Assert.Equal("mouse", click.Header!["method"]?.ToString());

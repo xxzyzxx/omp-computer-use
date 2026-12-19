@@ -12,7 +12,9 @@ namespace PlaywrightWindows.Mcp.Tools;
 /// Clicks a ref, mark or image coordinate. Refs with left/1/no modifiers try UIA patterns first
 /// (Invoke → Toggle → SelectionItem → ExpandCollapse) and fall back to a real mouse click; everything
 /// else is synthetic mouse input at the physical point: an eased, interruptible pointer move, then the
-/// press. x,y targets pass the freshness gate first. Runs the risky-control confirmation gate.
+/// press. x,y targets pass the freshness gate first and report the element they hit. Runs the risky-control
+/// confirmation gate, then settles: waits for the window to stop changing (no pixel motion for 200 ms) and
+/// reports what changed.
 /// </summary>
 public sealed class ClickTool : ToolBase
 {
@@ -35,7 +37,8 @@ public sealed class ClickTool : ToolBase
         "for real). For a plain ref click, UIA patterns (Invoke/Toggle/Select/ExpandCollapse) are used when the " +
         "element supports them, otherwise a real mouse click at the element's clickable point; x,y always clicks " +
         "for real at that physical point. Returns method (invoke|toggle|selection_item|expand_collapse|mouse|hover), " +
-        "the physical point used, and for refs the element role/name. Risky controls (pay, delete permanently, …) " +
+        "the physical point used, and the element role/name (for x,y: the element under the point, when UI " +
+        "Automation names one). " + ActionArgs.ScreenDescription + " Risky controls (pay, delete permanently, …) " +
         "require human confirmation first. x,y fails with stale_image when the image is out of date (the user " +
         "used the mouse/keyboard after it, its window moved, or the screen changed at the target): take a new " +
         "windows_screenshot. Refs and marks are never stale this way.";
@@ -53,7 +56,8 @@ public sealed class ClickTool : ToolBase
             button = new { type = "string", @enum = new[] { "left", "right", "middle" }, description = "Mouse button (default left)" },
             count = new { type = "integer", @enum = new[] { 0, 1, 2, 3 }, description = "Clicks: 1 single, 2 double, 3 triple, 0 hover only (default 1)" },
             modifiers = new { type = "array", items = new { type = "string", @enum = new[] { "ctrl", "shift", "alt", "win" } }, description = "Held during a mouse click" },
-            force_mouse = new { type = "boolean", description = "Always use real mouse input, even for refs (default false)" }
+            force_mouse = new { type = "boolean", description = "Always use real mouse input, even for refs (default false)" },
+            settle = ActionArgs.SettleProperty
         }
     };
 
@@ -72,16 +76,21 @@ public sealed class ClickTool : ToolBase
         TargetResolver.EnsureFresh(_s, target);
 
         var elementName = target.Element?.Meta.Name;
+        (string Role, string? Name)? hit = null;
         if (!patternPath)
         {
             var gatePoint = target.Physical ?? TargetResolver.PointOfElement(_s, target.Element!);
             if (target.Physical != null)
             {
                 // An x,y on a window capture can point at a spot another window covers right now: bring the
-                // captured window forward first, so the name looked up for the confirmation gate is its own.
+                // captured window forward first, so the element looked up for the confirmation gate is its own.
                 ctx.Gate.EnsurePointerTarget(target.Window, gatePoint);
             }
-            elementName ??= TargetResolver.TryNameAtPoint(_s, target.Window, gatePoint);
+            if (elementName == null)
+            {
+                hit = TargetResolver.TryElementAtPoint(_s, target.Window, gatePoint);
+                elementName = hit?.Name;
+            }
         }
         if (count > 0)
         {
@@ -89,6 +98,14 @@ public sealed class ClickTool : ToolBase
         }
         ctx.ThrowIfCancelled();
 
+        Point? mousePoint = null;
+        if (!patternPath)
+        {
+            mousePoint = target.Physical ?? TargetResolver.PointOfElement(_s, target.Element!);
+            ctx.Gate.EnsurePointerTarget(target.Window, mousePoint.Value);
+        }
+
+        using var probe = ActionArgs.WantSettle(arguments, ctx, _s, target.Window) ? SettleProbe.Begin(_s, target.Window) : null;
         string? method = null;
         Point point;
         if (patternPath)
@@ -107,11 +124,12 @@ public sealed class ClickTool : ToolBase
         }
         else
         {
-            point = target.Physical ?? TargetResolver.PointOfElement(_s, target.Element!);
-            ctx.Gate.EnsurePointerTarget(target.Window, point);
+            point = mousePoint!.Value;
             method = MouseClick(point, button, count, modifiers, ctx);
         }
-        if (method.StartsWith("mouse", StringComparison.Ordinal))
+
+        var screen = probe == null ? null : await probe.WaitAsync(ctx.Config.SettleMaxMs, ctx.Cancel);
+        if (probe == null && method.StartsWith("mouse", StringComparison.Ordinal))
         {
             // The click is still in the target's input queue; give it a moment before the caller looks again.
             await Task.Delay(SettleMs, ctx.Cancel);
@@ -126,13 +144,12 @@ public sealed class ClickTool : ToolBase
             window = target.Window.Handle,
             button = ActionArgs.ButtonName(arguments),
             count,
-            element = target.Element == null
-                ? null
-                : new
-                {
-                    role = target.Element.Meta.Role,
-                    name = TargetResolver.Truncate(target.Element.Meta.Name, 64)
-                }
+            element = target.Element != null
+                ? new { role = target.Element.Meta.Role, name = TargetResolver.Truncate(target.Element.Meta.Name, 64) }
+                : hit is { } h
+                    ? new { role = h.Role, name = TargetResolver.Truncate(h.Name, 64) }
+                    : null,
+            screen = screen?.ToJson()
         });
     }
 
@@ -198,7 +215,10 @@ public sealed class ClickTool : ToolBase
         return null;
     }
 
-    /// <summary>Pause after a click or wheel event, a best-effort grace like the one after keystrokes.</summary>
+    /// <summary>
+    /// Pause after a click or wheel event when the action does not settle, a best-effort grace like the one
+    /// after keystrokes.
+    /// </summary>
     internal const int SettleMs = 30;
 
     private static string MouseClick(Point point, MouseButton button, int count, VirtualKeyShort[] modifiers, ToolContext ctx)

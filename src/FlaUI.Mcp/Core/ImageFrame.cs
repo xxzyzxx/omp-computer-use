@@ -202,13 +202,14 @@ public static class ImageOps
     public const int ThumbnailWidth = 64, ThumbnailHeight = 40;
 
     /// <summary>
-    /// A 64x40 grayscale thumbnail, one byte per cell, rows top to bottom. Each cell is the mean luminance of
+    /// A grayscale thumbnail of <paramref name="columns"/> x <paramref name="rows"/> cells (64x40 by default:
+    /// the freshness gate's grid), one byte per cell, rows top to bottom. Each cell is the mean luminance of
     /// every pixel it covers, so a change anywhere in the cell moves it; alpha is ignored (PrintWindow output
     /// has none).
     /// </summary>
-    public static byte[] Thumbnail(Bitmap bitmap)
+    public static byte[] Thumbnail(Bitmap bitmap, int columns = ThumbnailWidth, int rows = ThumbnailHeight)
     {
-        var thumbnail = new byte[ThumbnailWidth * ThumbnailHeight];
+        var thumbnail = new byte[columns * rows];
         int w = bitmap.Width, h = bitmap.Height;
         if (w <= 0 || h <= 0) return thumbnail;
         var data = bitmap.LockBits(new Rectangle(0, 0, w, h), ImageLockMode.ReadOnly, PixelFormat.Format32bppArgb);
@@ -216,15 +217,15 @@ public static class ImageOps
         {
             unsafe
             {
-                for (var cy = 0; cy < ThumbnailHeight; cy++)
+                for (var cy = 0; cy < rows; cy++)
                 {
-                    var y0 = cy * h / ThumbnailHeight;
-                    var y1 = Math.Min(h, Math.Max(y0 + 1, (cy + 1) * h / ThumbnailHeight));
+                    var y0 = cy * h / rows;
+                    var y1 = Math.Min(h, Math.Max(y0 + 1, (cy + 1) * h / rows));
                     y0 = Math.Min(y0, h - 1);
-                    for (var cx = 0; cx < ThumbnailWidth; cx++)
+                    for (var cx = 0; cx < columns; cx++)
                     {
-                        var x0 = cx * w / ThumbnailWidth;
-                        var x1 = Math.Min(w, Math.Max(x0 + 1, (cx + 1) * w / ThumbnailWidth));
+                        var x0 = cx * w / columns;
+                        var x1 = Math.Min(w, Math.Max(x0 + 1, (cx + 1) * w / columns));
                         x0 = Math.Min(x0, w - 1);
                         long sum = 0;
                         for (var y = y0; y < y1; y++)
@@ -236,7 +237,7 @@ public static class ImageOps
                             }
                         }
                         var count = (long)Math.Max(1, y1 - y0) * Math.Max(1, x1 - x0);
-                        thumbnail[cy * ThumbnailWidth + cx] = (byte)(sum / (count * 256));
+                        thumbnail[cy * columns + cx] = (byte)(sum / (count * 256));
                     }
                 }
             }
@@ -285,39 +286,5 @@ public static class ImageOps
         }
         var center = cellY * ThumbnailWidth + cellX;
         return ((double)sum / count, Math.Abs(before[center] - after[center]));
-    }
-
-    /// <summary>Fraction of sampled pixels that differ by more than a small threshold (0..1). Images must match in size.</summary>
-    public static double DifferenceRatio(Bitmap a, Bitmap b, int threshold = 24)
-    {
-        if (a.Width != b.Width || a.Height != b.Height) return 1.0;
-        var rect = new Rectangle(0, 0, a.Width, a.Height);
-        var da = a.LockBits(rect, ImageLockMode.ReadOnly, PixelFormat.Format32bppArgb);
-        var db = b.LockBits(rect, ImageLockMode.ReadOnly, PixelFormat.Format32bppArgb);
-        try
-        {
-            long differing = 0, total = 0;
-            unsafe
-            {
-                for (var y = 0; y < a.Height; y++)
-                {
-                    var pa = (byte*)da.Scan0 + y * da.Stride;
-                    var pb = (byte*)db.Scan0 + y * db.Stride;
-                    for (var x = 0; x < a.Width; x++)
-                    {
-                        var i = x * 4;
-                        var d = Math.Abs(pa[i] - pb[i]) + Math.Abs(pa[i + 1] - pb[i + 1]) + Math.Abs(pa[i + 2] - pb[i + 2]);
-                        if (d > threshold) differing++;
-                        total++;
-                    }
-                }
-            }
-            return total == 0 ? 0 : (double)differing / total;
-        }
-        finally
-        {
-            a.UnlockBits(da);
-            b.UnlockBits(db);
-        }
     }
 }

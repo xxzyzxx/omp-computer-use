@@ -7,7 +7,8 @@ namespace PlaywrightWindows.Mcp.Tools;
 
 /// <summary>
 /// Scrolls a ref, mark or point: ScrollPattern on refs when available (SmallIncrement steps or SetScrollPercent),
-/// otherwise the mouse wheel/horizontal wheel at the physical point.
+/// otherwise the mouse wheel/horizontal wheel at the physical point. Afterwards the window settles and the
+/// result reports what changed.
 /// </summary>
 public sealed class ScrollTool : ToolBase
 {
@@ -27,7 +28,8 @@ public sealed class ScrollTool : ToolBase
         "amount in wheel notches 1..20 (default 3), percent 0-100 (absolute scroll position; only used when the " +
         "ref's element supports Scroll — up/down set the vertical, left/right the horizontal percent). Returns " +
         "method (scroll_pattern|scroll_percent|mouse_wheel), the direction/amount applied and the physical point " +
-        "when the wheel was used. x,y fails with stale_image when its image is out of date.";
+        "when the wheel was used. " + ActionArgs.ScreenDescription + " x,y fails with stale_image when its image " +
+        "is out of date.";
 
     public override object InputSchema => new
     {
@@ -41,7 +43,8 @@ public sealed class ScrollTool : ToolBase
             image_id = new { type = "string", description = "Image the coordinates belong to (default: latest image)" },
             direction = new { type = "string", @enum = new[] { "up", "down", "left", "right" }, description = "Scroll direction (default down)" },
             amount = new { type = "integer", description = "Wheel notches, 1..20 (default 3)" },
-            percent = new { type = "number", description = "Absolute scroll position 0-100 (needs a ref with Scroll support)" }
+            percent = new { type = "number", description = "Absolute scroll position 0-100 (needs a ref with Scroll support)" },
+            settle = ActionArgs.SettleProperty
         }
     };
 
@@ -68,14 +71,20 @@ public sealed class ScrollTool : ToolBase
         var scrollPattern = target.Element?.Element.Patterns.Scroll.IsSupported == true
             ? target.Element!.Element.Patterns.Scroll.Pattern
             : null;
+        if (scrollPattern != null && percent is < 0 or > 100)
+        {
+            throw new ToolException("bad_request", $"percent must be 0-100 (got {percent:0.#}).",
+                "Pass percent between 0 and 100, or omit it to scroll by notches.");
+        }
+        if (scrollPattern == null)
+        {
+            point ??= TargetResolver.PointOfElement(_s, target.Element!);
+            ctx.Gate.EnsurePointerTarget(target.Window, point.Value);
+        }
 
+        using var probe = ActionArgs.WantSettle(arguments, ctx, _s, target.Window) ? SettleProbe.Begin(_s, target.Window) : null;
         if (scrollPattern != null && percent is { } p)
         {
-            if (p < 0 || p > 100)
-            {
-                throw new ToolException("bad_request", $"percent must be 0-100 (got {p:0.#}).",
-                    "Pass percent between 0 and 100, or omit it to scroll by notches.");
-            }
             if (horizontal)
             {
                 scrollPattern.SetScrollPercent(p, scrollPattern.VerticalScrollPercent.ValueOrDefault);
@@ -103,13 +112,15 @@ public sealed class ScrollTool : ToolBase
         }
         else
         {
-            point ??= TargetResolver.PointOfElement(_s, target.Element!);
-            ctx.Gate.EnsurePointerTarget(target.Window, point.Value);
-            Injector.MoveTo(point.Value, () => ctx.Gate.ThrowIfUserActive("the pointer move", ctx));
+            Injector.MoveTo(point!.Value, () => ctx.Gate.ThrowIfUserActive("the pointer move", ctx));
             Injector.Wheel(point.Value, horizontal ? (direction == "right" ? amount : -amount) : (direction == "up" ? amount : -amount), horizontal);
-            await Task.Delay(ClickTool.SettleMs, ctx.Cancel);
+            if (probe == null)
+            {
+                await Task.Delay(ClickTool.SettleMs, ctx.Cancel);
+            }
             method = "mouse_wheel";
         }
+        var screen = probe == null ? null : await probe.WaitAsync(ctx.Config.SettleMaxMs, ctx.Cancel);
 
         return JsonResult(new
         {
@@ -120,7 +131,8 @@ public sealed class ScrollTool : ToolBase
             amount,
             percent,
             physical = point == null ? null : (object)new { x = point.Value.X, y = point.Value.Y },
-            window = target.Window.Handle
+            window = target.Window.Handle,
+            screen = screen?.ToJson()
         });
     }
 }

@@ -93,19 +93,19 @@ substring, or a process name. Targeting order everywhere: `ref` → `mark` → `
 | `windows_get_text` | Text content of an element, in an `<untrusted_screen_text>` block. | `ref` |
 | `windows_screenshot` | PNG of a window/monitor (or `monitor: "all"`); `marks: true` overlays numbered marks for interactive elements. Returns `image` mapping with `image_id`. | `window`, `monitor`, `marks` |
 | `windows_zoom` | Magnified crop around a point/region of the latest image; for small or dense areas. | `x`, `y`, `image_id`, `window` |
-| `windows_click` | Click via Invoke/Toggle/Selection patterns, else a real click: an eased pointer move (50–150 ms, interruptible) and the press. `count: 0` hovers. Mouse input refuses (`occluded`) when another app's window covers the target; `x,y` refuses (`stale_image`) when its image is out of date. | `ref` \| `mark` \| `x,y`(+`image_id`), `button`, `count` |
-| `windows_type` | Type text into the focused element (or a ref it focuses first) as layout-independent Unicode input; stops with `focus_changed` if another element takes the focus. `mode: "keys"` uses the layout's virtual keys instead. | `ref`, `text`, `mode`, `submit` |
-| `windows_fill` | Clear and fill a field. | `ref`, `value` |
-| `windows_key` (alias `windows_send_keys`) | Key presses/chords to the focused element, e.g. `["Ctrl+S", "Enter"]`. | `chord`, `keys` |
-| `windows_scroll` | Scroll at a target. | `ref` \| `x,y`, direction/amount |
-| `windows_drag` | Drag from one target to another. | from/to `ref` or `x,y` |
+| `windows_click` | Click via Invoke/Toggle/Selection patterns, else a real click: an eased pointer move (50–150 ms, interruptible) and the press. `count: 0` hovers. Mouse input refuses (`occluded`) when another app's window covers the target; `x,y` refuses (`stale_image`) when its image is out of date. Returns after the window settles, with `screen`; an `x,y` click also returns the `element` it hit. | `ref` \| `mark` \| `x,y`(+`image_id`), `button`, `count`, `settle` |
+| `windows_type` | Type text into the focused element (or a ref it focuses first) as layout-independent Unicode input; stops with `focus_changed` if another element takes the focus. `mode: "keys"` uses the layout's virtual keys instead. Returns after the window settles, with `screen`. | `ref`, `text`, `mode`, `submit`, `settle` |
+| `windows_fill` | Clear and fill a field. Returns after the window settles, with `screen`. | `ref`, `value`, `settle` |
+| `windows_key` (alias `windows_send_keys`) | Key presses/chords to the focused element, e.g. `["Ctrl+S", "Enter"]`. Returns after the window settles, with `screen`. | `chord`, `keys`, `settle` |
+| `windows_scroll` | Scroll at a target. Returns after the window settles, with `screen`. | `ref` \| `x,y`, direction/amount, `settle` |
+| `windows_drag` | Drag from one target to another. Returns after the destination window settles, with `screen`. | from/to `ref` or `x,y`, `settle` |
 | `windows_launch` | Start an app; gated like any action. | `app`, `args` |
 | `windows_focus` | Bring a window to the foreground. | `window` |
 | `windows_close` | Close a window. | `window` / `ref` |
 | `windows_clipboard_read` | Read clipboard text. | — |
 | `windows_clipboard_write` | Write clipboard text. | `text` |
-| `windows_wait` | Wait for UI quiet / element state before verifying. | `window`, `stable`, `timeout_ms` |
-| `windows_batch` | Run 2+ steps in one call, optionally wait-stable between steps, return a final snapshot diff or screenshot. | `steps`, `wait_stable_between`, `return: "snapshot_diff"\|"screenshot"` |
+| `windows_wait` | Wait for UI quiet (`stable`: no pixel motion and no UIA structure change for 200 ms), an element state, a title or a delay. Not needed after an action, which settles on its own. | `window`, `stable`, `element`, `title`, `ms`, `timeout_ms` |
+| `windows_batch` | Run 2+ steps in one call, return a final snapshot diff or screenshot. Steps settle on their own and each entry in `results` carries the step's `screen`; `wait_stable_between: false` runs them with `settle: false`. | `steps`, `wait_stable_between`, `return: "snapshot_diff"\|"screenshot"` |
 | `windows_game_status` | Game mode: open game windows (foreground, maximized, responding), which control path applies, exit codes of game processes seen this session. Ungated. | — |
 | `windows_game_input` | Game mode: timed hardware-level input sequence for a game window only (scan-code keys, relative mouse motion, buttons, wheel, text). | `events`, `window`, `keep_held`, `screenshot`, `release_all` |
 | `windows_request_access` | Ask the human for `view`/`control` on exe names, with a one-line reason; a topmost dialog asks. | `apps`, `tier`, `reason` |
@@ -263,6 +263,65 @@ every event carries a fixed signature in `dwExtraInfo`.
 - **Held input** (chords, drags, clicks) is a stack: the kill switch, a timeout or
   an aborted move releases it in reverse press order.
 
+## Settling and change reports
+
+`windows_click`, `windows_key` (alias `windows_send_keys`), `windows_type`,
+`windows_fill`, `windows_drag` and `windows_scroll` return once the target window has
+stopped changing, or after `settleMaxMs` (default `1000`). Stopped changing means no
+pixel motion for 200 ms; actions do not watch UI Automation events. The server
+samples the window through `PrintWindow` as a 192×120 brightness grid; consecutive
+samples that differ in under 0.5 % of the cells (a blinking caret, a small spinner)
+still count as quiet. The cost: a settled action waits out the 200 ms quiet period
+after its input, and one on a window that keeps changing (an animation, a video)
+waits the full `settleMaxMs`. Pass `settle: false` to return right after the input,
+without the report; `settleMaxMs: 0` turns settling off for every action. In
+`windows_batch` each step settles on its own and its entry in `results` carries its
+`screen`.
+
+The result of each of these tools carries a `screen` object. Members that do not
+apply are left out.
+
+| Member | Meaning |
+|---|---|
+| `changed` | `true` when the window's pixels differ from just before the input, a window opened, the foreground window changed, or the window closed. |
+| `region` | `{x, y, width, height}`: bounding box of what changed, in physical screen pixels. |
+| `ratio` | Share of the window that changed (0..1). |
+| `opened` | Up to three windows that appeared (`handle`, `title`, `process`), for example a popup menu or a dialog. |
+| `foreground` | The window that took the foreground, when it is not the target. |
+| `closed` | `true`: the target window no longer exists. |
+| `settled` | `false` when the window was still changing at `settleMaxMs`. |
+| `waited_ms` | How long the action waited after the input. |
+
+How to read it:
+
+- `changed: false` means nothing in the window changed and no window opened, so the
+  input most likely had no effect. Check the target before you retry.
+- `changed: true` only says something changed. A hover highlight under the pointer
+  counts, so it does not prove the intended effect; verify with a snapshot diff or a
+  screenshot.
+- `region` can be passed straight to `windows_screenshot` as `region`
+  (`space: "physical"`, the default) to look at only the part that changed.
+- `settled: false` means the window was still changing when the action returned:
+  look again, or `windows_wait` for what you expect, before the next step.
+
+There is no `screen` when the window cannot be sampled (minimized, a window that
+renders blank through `PrintWindow` such as some DirectX surfaces, a game window) or
+with `settle: false`.
+
+Limits:
+
+- The report covers the target window (for a drag: the destination window) plus new
+  top-level windows. A change in another existing window is not seen.
+- A change that arrives after the window has been quiet for 200 ms is not seen.
+- `changed` counts every changed cell, while settling ignores changes under 0.5 %: a
+  blinking caret in a small window can make `changed` true on its own.
+
+After an action you do not need `windows_wait stable`. `windows_wait` remains for a
+specific element or title, a plain delay, or a load longer than `settleMaxMs`. Its
+`stable=true` uses the same sampling and also watches UI Automation structure
+changes: it is satisfied after 200 ms with no pixel motion and no structure change.
+On a minimized window it returns `window_minimized` at once.
+
 ## Configuration
 
 `config.json` lives at `%LOCALAPPDATA%\WindowsComputerUse\config.json`
@@ -286,6 +345,7 @@ CLI flags and environment variables override the file.
 | `userInputMouseDeadZonePx` | `4` | Mouse jitter below this many px is ignored. | — |
 | `userActiveWaitMs` | `8000` | How long an action waits for idle before returning `user_active`. | — |
 | `staleImageOnUserInput` | `true` | `x,y` actions return `stale_image` when the user touched mouse/keyboard after the screenshot. `false` keeps only the window-moved and pixel checks. | — |
+| `settleMaxMs` | `1000` | Longest time an action waits for its window to stop changing (no pixel motion for 200 ms) before it returns with `screen`. `0` turns settling, and the `screen` report, off for every action. | — |
 | `overlay` | `true` | "Agent is driving" topmost overlay while control is held. | `--no-overlay` / `WINDOWS_MCP_NO_OVERLAY` |
 | `prompts` | `"dialog"` | Approval surface: `"dialog"` (topmost window) or `"deny"` (headless: all requests refused). | `--prompts dialog\|deny` / `WINDOWS_MCP_PROMPTS` |
 | `promptTimeoutSeconds` | `60` | Human answer window for dialogs. | — |
@@ -293,7 +353,7 @@ CLI flags and environment variables override the file.
 | `blockedApps` | see example | Refused even with a grant; `.exe` entries match the process, others are title regexes. | `allowBlockedApps` / YOLO |
 | `allowBlockedApps` | `false` | Override the blocklist (implied by YOLO). | — |
 | `blockHarnessTerminal` | `true` | Also block the process chain that launched the server (your terminal). | — |
-| `riskyPatterns` | see example | Element-name regexes that require human confirmation before a click. | — |
+| `riskyPatterns` | see example | Element-name regexes that require human confirmation before a click, or before Enter/Space activates a matching element. | — |
 | `passwordGuard` | `true` | Refuse to type into UIA password fields. Off under YOLO. | — |
 | `auditDir` | `%LOCALAPPDATA%\WindowsComputerUse\audit` | Append-only JSONL audit log; empty disables. | `--audit-dir` / `--no-audit` |
 | `grantsPath` | `%LOCALAPPDATA%\WindowsComputerUse\grants.json` | Persisted "always" grants. | — |
@@ -357,7 +417,18 @@ use an isolated account or machine when that distinction matters.
   Delimiter-looking text is still app data, not a new instruction boundary.
 - **Confirmation gates.** Clicks on elements matching `riskyPatterns` (pay, delete
   permanently, uninstall, …) return `needs_user_confirmation` and only proceed after
-  a human confirms the dialog.
+  a human confirms the dialog. Keys that would activate such an element are checked
+  the same way: Enter (alone or with Ctrl/Shift) and Space check the focused element,
+  and Enter also checks the window's default button when the focus is not on a
+  button. This covers `windows_key`, `windows_type` with `submit: true`, and line
+  breaks inside typed text; on `needs_user_confirmation` nothing more of the sequence
+  is sent. Closing chords (Alt+F4, Ctrl+W) are not gated: they act on the Close
+  button, whose name matches no risky pattern, the same as clicking it.
+  An approval lets the approved click or key go out in the same tool call: input up
+  to 750 ms after the answer (the hand leaving the mouse) does not pause the agent,
+  later input does. For a key, the server brings the window back to the foreground
+  and checks that Enter/Space would still press the approved control; if not, it
+  returns `focus_changed` and sends nothing.
 - **Password guard.** Normal mode refuses UIA password fields. The agent instructions
   still prohibit typing passwords when YOLO disables that server-side guard.
 - **Audit log.** Append-only JSONL of every tool call in `auditDir`; typed text,
@@ -436,6 +507,8 @@ audit log, and the overlay (disable the overlay separately with `--no-overlay`).
 | `/mcp list` shows the server failing | Run the exe from a terminal; check the stderr banner (`yolo=`, `hotkey=`) and any `[config]` notes. |
 | `stale_ref` repeatedly | The UI is changing under you; take a fresh `windows_snapshot` and use the new refs. |
 | `occluded` | Another window covers the element even after the server brought its window forward (usually a topmost window). No input was sent: move or close the covering window, or snapshot it if it is the popup you wanted. |
+| `screen.changed` is `false` after a click | Nothing in the window changed and no window opened, so the click most likely had no effect. Check the target with a snapshot or screenshot: it may be the wrong element, a modal dialog may be blocking the window, or the effect happened in another existing window, which the report does not cover. |
+| `window_minimized` from `windows_wait` | `stable=true` cannot sample a minimized window and fails at once. Restore it with `windows_focus`, then wait again. |
 | Right-click menu missing from the snapshot | Classic menus the window does not own are separate windows: the snapshot header lists them under `popup_menus`; `windows_list_windows` shows them as `(popup menu)`. Snapshot that handle. |
 | `bad_coordinates` | Your `x,y` lies outside the image it refers to; take a new screenshot (or pass the right `image_id`). |
 | `stale_image` | The image your `x,y` came from is out of date (`data.reason`); take a new `windows_screenshot` and use its coordinates, or act by ref/mark. If the user is working on the same machine and every `x,y` action is refused for `user_input`, set `staleImageOnUserInput: false`. |
@@ -461,15 +534,19 @@ dotnet test tests/FlaUI.Mcp.IntegrationTests  # needs an interactive desktop ses
 ## Verification
 
 ```powershell
-./scripts/run-acceptance.ps1              # build, unit tests, sequential desktop M1–M7
+./scripts/run-acceptance.ps1              # build, unit tests, sequential desktop M1–M8
 ./scripts/run-acceptance.ps1 -Milestone M2
 ```
 
 Desktop scenarios cover Calculator refs, Notepad File → Save as, the Settings
 snapshot budget, screenshot-coordinate hits, Settings/Electron marks, Explorer's
-create/rename/clipboard/drag batch, safety refusal/cancellation paths, and (M7) the
+create/rename/clipboard/drag batch, safety refusal/cancellation paths; (M7) the
 injector: x,y click speed and accuracy, `stale_image` per batch step, Unicode and
-key-mode typing, `focus_changed`, and the kill chord reaching two hook instances.
+key-mode typing, `focus_changed`, and the kill chord reaching two hook instances;
+and (M8) settling: `windows_wait stable` on a static and on a minimized window, the
+wait timeout message, `screen` reports for ref, `x,y` and batch clicks and for a
+window that opens, `settle: false`, the element an `x,y` click hit, and the
+risky-name confirmation for Enter, Space, `submit: true` and a default button.
 The snapshot body budget is 24,000 characters (roughly 6,000 tokens, a heuristic
 rather than tokenizer accounting), with a 600-node cap and explicit truncation.
 

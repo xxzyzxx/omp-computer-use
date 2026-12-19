@@ -35,6 +35,10 @@
   // x,y actions return stale_image when the user touched mouse/keyboard after the screenshot the coordinates
   // came from. Applies in YOLO mode too. false keeps only the window-moved and pixel-changed checks.
   "staleImageOnUserInput": true,
+  // After an input action (click, key, type, fill, drag, scroll), wait up to this many ms (0..10000) for the
+  // window to stop changing (no pixel motion for 200 ms) and report what changed in the result's "screen".
+  // 0 = actions never settle; per call: settle=false.
+  "settleMaxMs": 1000,
 
   // Always-on-top click-through "agent is driving" frame + badge while the control lock is held. Also: --no-overlay.
   "overlay": true,

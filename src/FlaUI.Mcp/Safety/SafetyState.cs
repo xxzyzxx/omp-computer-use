@@ -327,6 +327,28 @@ public sealed class SafetyState
         Interlocked.Exchange(ref _resumeAfterTicks, Environment.TickCount64);
     }
 
+    /// <summary>How long after an approval user input still counts as the human answering the confirmation.</summary>
+    public const int ApprovalGraceMs = 750;
+
+    /// <summary>
+    /// The human allowed a risky action in this server's confirmation dialog: input up to
+    /// <see cref="ApprovalGraceMs"/> from now does not make <see cref="IsUserActive"/> true. The input that
+    /// answered the dialog, and the hand leaving the mouse right after it, is the human answering this server,
+    /// not taking the desktop back; without this the approved action would yield to its own approval. Input
+    /// later than that counts as usual. userInputSinceObservation is not affected.
+    /// </summary>
+    public void ResumeAfterApproval()
+    {
+        var until = Environment.TickCount64 + ApprovalGraceMs;
+        long current;
+        do
+        {
+            current = Interlocked.Read(ref _resumeAfterTicks);
+            if (current >= until) return;
+        }
+        while (Interlocked.CompareExchange(ref _resumeAfterTicks, until, current) != current);
+    }
+
     public object ToJson() => new
     {
         yolo = _config.Yolo,
