@@ -92,7 +92,7 @@ public record McpServerInfo
     public string Name { get; init; } = "windows-computer-use";
 
     [JsonPropertyName("version")]
-    public string Version { get; init; } = "0.3.0";
+    public string Version { get; init; } = "0.4.0";
 }
 
 public record McpCapabilities
