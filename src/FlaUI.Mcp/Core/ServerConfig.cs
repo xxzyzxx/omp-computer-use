@@ -46,11 +46,13 @@ public sealed class ServerConfig
     public int SnapshotMaxNodes { get; set; } = 600;
 
     /// <summary>
-    /// Kill switch hotkey (RegisterHotKey syntax: modifiers + key, e.g. "ctrl+shift+s"). While a server
-    /// instance runs, Windows hands this keystroke to the kill switch and not to the focused application.
+    /// Kill switch hotkey (RegisterHotKey syntax: modifiers + key, e.g. "ctrl+alt+esc"). While a server
+    /// instance runs, Windows hands this keystroke to the kill switch and not to the focused application,
+    /// so it must be a chord nothing else needs: no application shortcut, and no Ctrl+Alt+letter, which is
+    /// AltGr+letter and types a character on many keyboard layouts.
     /// </summary>
     [JsonPropertyName("killSwitchHotkey")]
-    public string KillSwitchHotkey { get; set; } = "ctrl+shift+s";
+    public string KillSwitchHotkey { get; set; } = "ctrl+alt+esc";
 
     private (string Source, uint Modifiers, uint Key)? _killChord;
 

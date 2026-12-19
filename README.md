@@ -281,7 +281,7 @@ CLI flags and environment variables override the file.
 | `maxScreenshotEdge` | `1568` | Screenshot long-edge downscale target. | `--max-edge N` |
 | `snapshotMaxChars` | `24000` | Snapshot output cap (~4 chars/token). | — |
 | `snapshotMaxNodes` | `600` | Snapshot node cap after pruning. | — |
-| `killSwitchHotkey` | `ctrl+shift+s` | Kill-switch chord (modifiers + one key). Watched by every instance's keyboard hook and registered as a system hotkey by the first. While a server runs, this keystroke no longer reaches applications. | `--hotkey` |
+| `killSwitchHotkey` | `ctrl+alt+esc` | Kill-switch chord (modifiers + one key). Watched by every instance's keyboard hook and registered as a system hotkey by the first. While a server runs, this keystroke no longer reaches applications. | `--hotkey` |
 | `idleResumeSeconds` | `3.0` | Idle seconds after user input before actions may resume. | — |
 | `userInputMouseDeadZonePx` | `4` | Mouse jitter below this many px is ignored. | — |
 | `userActiveWaitMs` | `8000` | How long an action waits for idle before returning `user_active`. | — |
@@ -309,7 +309,7 @@ use an isolated account or machine when that distinction matters.
 - **Access grants.** Action tools refuse un-granted apps; `windows_request_access`
   shows a topmost dialog with your reason; a human approves. Grants are per-app and
   per-tier; `windows_release` drops the active-control lock and overlay, not grants.
-- **Kill switch.** `Ctrl+Shift+S` (configurable): aborts running tools and batches,
+- **Kill switch.** `Ctrl+Alt+Esc` (configurable): aborts running tools and batches,
   releases tracked mouse/keyboard input, revokes control grants, and notifies the host
   (`notifications/windows/kill_switch`). The bundled OMP extension turns that into
   `ctx.abort()` — the current agent turn stops — plus a user warning and a next-turn
@@ -329,14 +329,18 @@ use an isolated account or machine when that distinction matters.
   both forms are accepted for chords such as `ctrl+alt+pause`.
 
   The chord is taken from every application for as long as a server instance runs:
-  Windows delivers a registered hotkey to its owner and to nobody else. With the
-  default that is **Save As** in most programs, for you and for the agent. Use the
-  application's menu instead, or pick a chord nothing else uses (for example
-  `ctrl+alt+shift+k`, or `ctrl+alt+pause` on a keyboard that has the key). The
-  server refuses to send its own kill chord (`kill_switch_chord`) from
-  `windows_key` and `windows_game_input`, because the keystroke would stop the run
-  and never arrive; `windows_type` in `mode: "keys"` sends such a character as
-  Unicode instead.
+  Windows delivers a registered hotkey to its owner and to nobody else. Choose a
+  chord nothing else needs:
+  - not an application shortcut (`ctrl+shift+s` would take Save As from every
+    program, `ctrl+alt+s` the Settings shortcut of JetBrains IDEs);
+  - not `Ctrl+Alt+<letter>`, which is `AltGr+<letter>` and types a character on many
+    layouts (Polish `ś`, US-International `ß`): typing it would stop the agent and
+    the character would not arrive.
+
+  The default has no letter in it and exists on every keyboard. The server refuses
+  to send its own kill chord (`kill_switch_chord`) from `windows_key` and
+  `windows_game_input`, because the keystroke would stop the run and never arrive;
+  `windows_type` in `mode: "keys"` sends such a character as Unicode instead.
 - **User input wins.** The user's mouse/keyboard activity pauses injection until
   the user has been idle `idleResumeSeconds`. An event is the server's own only when
   Windows flags it injected **and** it carries the server's signature; injected input
@@ -439,8 +443,8 @@ audit log, and the overlay (disable the overlay separately with `--no-overlay`).
 | Typed text arrives garbled or incomplete | The application resolves Unicode input too late or ignores it; retry with `mode: "keys"`, or use `windows_fill` / a clipboard paste. |
 | `user_active` loops | The human is typing/moving the mouse; wait, or ask them to stop touching the machine. |
 | `needs_user_confirmation` never resolves | A topmost dialog is waiting on the desktop; tell the user to answer it. |
-| `kill_switch_chord` | The agent tried to press the kill-switch chord itself (by default `Ctrl+Shift+S`, Save As in many applications). Nothing was sent: use the application's menu, or set another `killSwitchHotkey`. |
-| `Ctrl+Shift+S` does nothing in my applications | It is the kill switch while a server instance runs, and Windows does not pass a registered hotkey on. Use the menu, or change `killSwitchHotkey` / `--hotkey`. |
+| `kill_switch_chord` | The agent tried to press the kill-switch chord itself (`killSwitchHotkey`, by default `Ctrl+Alt+Esc`). Nothing was sent: reach the command through the application's menu, or set another `killSwitchHotkey`. |
+| A shortcut does nothing in my applications while the server runs | It is your `killSwitchHotkey`, and Windows does not pass a registered hotkey on. Change `killSwitchHotkey` / `--hotkey` to a chord nothing else uses. |
 | `hotkeyRegistered: false` | Another process, usually an earlier instance of this server, owns the system hotkey. The keyboard-hook path still stops this instance (`killChordHook: "active"`, `killSwitchArmed: true`). Only if `killSwitchArmed` is false is there no kill switch: check `killSwitchHotkey` and the stderr banner. |
 | Blank screenshots | The app renders via DirectX/hardware overlay; try `windows_snapshot` instead, or focus the window first. |
 | Filename looks changed but Save uses its old name | Some common-dialog providers display a UIA-set value without committing it. Focus the filename ref, use `windows_key` Ctrl+A and `windows_type`, then confirm and verify the resulting file. |
