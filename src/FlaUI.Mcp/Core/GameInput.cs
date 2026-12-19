@@ -8,7 +8,8 @@ namespace PlaywrightWindows.Mcp.Core;
 /// every event carries the server's signature). It is separate from the virtual-key path used for ordinary
 /// applications and is only reached through windows_game_input.
 ///
-/// Everything pressed here is tracked so the kill switch, a tool timeout and the watchdog can release it.
+/// Everything pressed here is tracked so the kill switch, a tool timeout and the watchdog can release it, and
+/// reported to the <see cref="InputWatchdog"/> process, which releases it when the server dies holding it.
 /// The watchdog releases held input when the guarded game window stops being the foreground window or when
 /// input has been held longer than <see cref="MaxHeldMs"/>, so a crashed or closed game can never leave a
 /// key stuck down in whatever window comes next.
@@ -71,7 +72,7 @@ public static class GameInput
         {
             cancel.ThrowIfCancellationRequested();
             NoteHeld();
-            HeldKeys[key] = key.Name;
+            if (HeldKeys.TryAdd(key, key.Name)) ReportLocked();
             Send(KeyInput(key, up: false));
         }
     }
@@ -83,7 +84,7 @@ public static class GameInput
             // Always send the up event: releasing a key that is not down is harmless, and it lets the model
             // clear a key that the game still believes is held.
             Send(KeyInput(key, up: true));
-            HeldKeys.Remove(key);
+            if (HeldKeys.Remove(key)) ReportLocked();
         }
     }
 
@@ -93,7 +94,7 @@ public static class GameInput
         {
             cancel.ThrowIfCancellationRequested();
             NoteHeld();
-            HeldButtons.Add(button);
+            if (HeldButtons.Add(button)) ReportLocked();
             Send(MouseInput(ButtonFlag(button, down: true)));
         }
     }
@@ -103,7 +104,7 @@ public static class GameInput
         lock (Lock)
         {
             Send(MouseInput(ButtonFlag(button, down: false)));
-            HeldButtons.Remove(button);
+            if (HeldButtons.Remove(button)) ReportLocked();
         }
     }
 
@@ -173,8 +174,28 @@ public static class GameInput
         {
             try { Send(KeyInput(key, up: true)); } catch { /* best effort */ }
         }
+        if (HeldButtons.Count == 0 && HeldKeys.Count == 0) return;
         HeldButtons.Clear();
         HeldKeys.Clear();
+        ReportLocked();
+    }
+
+    /// <summary>Sends the current set to the watchdog; the caller holds <see cref="Lock"/>.</summary>
+    private static void ReportLocked()
+    {
+        if (InputWatchdog.Current is not { } watchdog) return;
+        var items = new List<HeldItem>(HeldKeys.Count + HeldButtons.Count);
+        foreach (var key in HeldKeys.Keys) items.Add(new HeldItem(HeldKind.ScanKey, key.Code, key.Extended));
+        foreach (var button in HeldButtons)
+        {
+            items.Add(new HeldItem(HeldKind.Button, button switch
+            {
+                GameButton.Right => Native.VK_RBUTTON,
+                GameButton.Middle => Native.VK_MBUTTON,
+                _ => Native.VK_LBUTTON
+            }));
+        }
+        watchdog.Update(HeldSource.Game, items);
     }
 
     private static void NoteHeld()

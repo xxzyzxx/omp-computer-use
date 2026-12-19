@@ -192,6 +192,7 @@ public sealed class ScreenshotTool : ToolBase
         Rectangle? windowRect = null;
         var game = false;
         byte[] thumbnail;
+        LumaGrid? luma = null;
         ScreenCapture.Captured captured;
         if (windowSpec != null)
         {
@@ -208,6 +209,7 @@ public sealed class ScreenshotTool : ToolBase
             game = _s.Config.MatchGame(window) != null;
             windowRect = TargetResolver.WindowRect(window.Hwnd);
             thumbnail = ImageOps.Thumbnail(captured.Bitmap);
+            if (!game) luma = ImageOps.QuarterLuma(captured.Bitmap);
             if (captured.Method is ("bitblt-fallback" or GameCapture.Method) && !_s.Config.IsBlockedAppsAllowed)
             {
                 // PrintWindow failed, so the pixels are a screen copy that may show overlapping blocked apps.
@@ -264,6 +266,7 @@ public sealed class ScreenshotTool : ToolBase
 
             // Before redaction, so the freshness gate compares like with like when it recaptures.
             thumbnail = ImageOps.Thumbnail(captured.Bitmap);
+            luma = ImageOps.QuarterLuma(captured.Bitmap);
             if (!_s.Config.IsBlockedAppsAllowed)
             {
                 redacted = ScreenshotTools.RedactBlocked(_s, captured.Bitmap, physical);
@@ -285,7 +288,7 @@ public sealed class ScreenshotTool : ToolBase
         var frame = new ImageFrame(_s.Frames.NextId("screenshot"), "screenshot", physical, image.Width, image.Height,
             scale, monitorId, frameWindow, DateTime.UtcNow)
         {
-            CreatedTick = capturedTick, WindowRect = windowRect, Thumbnail = thumbnail, Game = game,
+            CreatedTick = capturedTick, WindowRect = windowRect, Thumbnail = thumbnail, Luma = luma, Game = game,
             RenderedByWindow = captured.Method == ScreenCapture.WindowMethod
         };
         try
@@ -492,7 +495,9 @@ public sealed class ZoomTool : ToolBase
 
         List<object> redacted = new();
         var capturedTick = Environment.TickCount64;
+        var game = sourceWindow != null && _s.Config.MatchGame(sourceWindow) != null;
         byte[] thumbnail;
+        LumaGrid? luma = null;
         ScreenCapture.Captured captured;
         if (sourceWindow != null)
         {
@@ -505,7 +510,9 @@ public sealed class ZoomTool : ToolBase
             {
                 whole.Bitmap.Dispose();
             }
+            // The crop covers exactly the zoom frame's physical rectangle, so its copy is that rectangle's.
             thumbnail = ImageOps.Thumbnail(captured.Bitmap);
+            if (!game) luma = ImageOps.QuarterLuma(captured.Bitmap);
             if (captured.Method is ("bitblt-fallback" or GameCapture.Method) && !_s.Config.IsBlockedAppsAllowed)
             {
                 // PrintWindow failed, so the pixels are a screen copy that may show overlapping blocked apps.
@@ -516,6 +523,7 @@ public sealed class ZoomTool : ToolBase
         {
             captured = ScreenCapture.Region(physical);
             thumbnail = ImageOps.Thumbnail(captured.Bitmap);
+            luma = ImageOps.QuarterLuma(captured.Bitmap);
             if (!_s.Config.IsBlockedAppsAllowed)
             {
                 ScreenshotTools.RedactBlocked(_s, captured.Bitmap, physical);
@@ -551,7 +559,8 @@ public sealed class ZoomTool : ToolBase
             CreatedTick = capturedTick,
             WindowRect = sourceWindow == null ? null : TargetResolver.WindowRect(sourceWindow.Hwnd),
             Thumbnail = thumbnail,
-            Game = sourceWindow != null && _s.Config.MatchGame(sourceWindow) != null,
+            Luma = luma,
+            Game = game,
             RenderedByWindow = captured.Method == ScreenCapture.WindowMethod
         };
         try

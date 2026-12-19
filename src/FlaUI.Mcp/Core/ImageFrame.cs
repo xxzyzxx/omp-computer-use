@@ -33,6 +33,15 @@ public sealed record ImageFrame(
     /// </summary>
     public byte[]? Thumbnail { get; init; }
 
+    /// <summary>
+    /// <see cref="ImageOps.QuarterLuma(Bitmap)"/> of the physical capture, taken with <see cref="Thumbnail"/>
+    /// from the same pixels (before redaction and marks). On a large capture a thumbnail cell is far bigger
+    /// than a small control, so the freshness gate also compares a patch around each target at this
+    /// resolution. Never returned by a tool; null disables the patch check (game frames, which the gate
+    /// exempts anyway).
+    /// </summary>
+    public LumaGrid? Luma { get; init; }
+
     /// <summary>Captured from a game window (config gameProfiles): the freshness gate does not apply.</summary>
     public bool Game { get; init; }
 
@@ -81,6 +90,12 @@ public sealed record ImageFrame(
         coordinates = "x,y you pass to actions are pixels of this image; physical = origin + xy/scale"
     };
 }
+
+/// <summary>
+/// Quarter-scale luminance of a capture: one byte per <see cref="ImageOps.LumaCellSize"/>-pixel square
+/// block, rows top to bottom; blocks cut by the right or bottom edge average the pixels they cover.
+/// </summary>
+public sealed record LumaGrid(int Columns, int Rows, byte[] Cells);
 
 /// <summary>Remembers recent frames so actions can resolve image coordinates.</summary>
 public sealed class FrameStore
@@ -247,6 +262,78 @@ public static class ImageOps
             bitmap.UnlockBits(data);
         }
         return thumbnail;
+    }
+
+    /// <summary>Physical pixels per side of one <see cref="LumaGrid"/> cell.</summary>
+    public const int LumaCellSize = 4;
+
+    /// <summary>
+    /// The whole bitmap at quarter scale: each cell is the mean luminance (weights as in <see cref="Thumbnail"/>)
+    /// of the 4x4 pixels it covers. A 3840x2160 capture becomes 960x540 bytes.
+    /// </summary>
+    public static LumaGrid QuarterLuma(Bitmap bitmap)
+    {
+        var columns = (bitmap.Width + LumaCellSize - 1) / LumaCellSize;
+        var rows = (bitmap.Height + LumaCellSize - 1) / LumaCellSize;
+        return new LumaGrid(columns, rows, QuarterLuma(bitmap, new Rectangle(0, 0, columns, rows)));
+    }
+
+    /// <summary>
+    /// Only the given cells of the bitmap's quarter-scale grid, row-major with <c>cells.Width</c> per row, so a
+    /// check that needs a small patch reads that patch and not the whole capture. Cells must lie inside the grid.
+    /// </summary>
+    public static byte[] QuarterLuma(Bitmap bitmap, Rectangle cells)
+    {
+        var result = new byte[cells.Width * cells.Height];
+        if (result.Length == 0) return result;
+        var x0 = cells.X * LumaCellSize;
+        var y0 = cells.Y * LumaCellSize;
+        var pixels = Rectangle.Intersect(
+            new Rectangle(x0, y0, cells.Width * LumaCellSize, cells.Height * LumaCellSize),
+            new Rectangle(0, 0, bitmap.Width, bitmap.Height));
+        var data = bitmap.LockBits(pixels, ImageLockMode.ReadOnly, PixelFormat.Format32bppArgb);
+        var fullColumns = pixels.Width / LumaCellSize;
+        var sumsArray = new long[cells.Width];
+        try
+        {
+            unsafe
+            {
+                fixed (long* sums = sumsArray)
+                {
+                    for (var cy = 0; cy < cells.Height; cy++)
+                    {
+                        new Span<long>(sums, cells.Width).Clear();
+                        var top = cy * LumaCellSize;
+                        var bottom = Math.Min(pixels.Height, top + LumaCellSize);
+                        for (var y = top; y < bottom; y++)
+                        {
+                            // Four BGRA pixels per cell and row; a cell cut by the right edge takes what is left.
+                            var p = (byte*)data.Scan0 + (long)y * data.Stride;
+                            for (var cx = 0; cx < fullColumns; cx++, p += 4 * LumaCellSize)
+                            {
+                                sums[cx] += p[0] * 29 + p[1] * 150 + p[2] * 77 + p[4] * 29 + p[5] * 150 + p[6] * 77
+                                    + p[8] * 29 + p[9] * 150 + p[10] * 77 + p[12] * 29 + p[13] * 150 + p[14] * 77;
+                            }
+                            for (var x = fullColumns * LumaCellSize; x < pixels.Width; x++, p += 4)
+                            {
+                                sums[fullColumns] += p[0] * 29 + p[1] * 150 + p[2] * 77;
+                            }
+                        }
+                        var height = bottom - top;
+                        for (var cx = 0; cx < cells.Width; cx++)
+                        {
+                            var width = Math.Min(LumaCellSize, pixels.Width - cx * LumaCellSize);
+                            result[cy * cells.Width + cx] = (byte)(sums[cx] / ((long)Math.Max(1, width * height) * 256));
+                        }
+                    }
+                }
+            }
+        }
+        finally
+        {
+            bitmap.UnlockBits(data);
+        }
+        return result;
     }
 
     /// <summary>The thumbnail cell that covers a physical point of the frame's source rectangle.</summary>

@@ -47,6 +47,7 @@ public sealed class StatusTool : ToolBase
                 idleResumeSeconds = _s.Config.IdleResumeSeconds,
                 maxScreenshotEdge = _s.Config.MaxScreenshotEdge,
                 auditDir = _s.Audit.Enabled ? _s.Audit.Directory : null,
+                inputWatchdog = InputWatchdog.Current?.Status ?? "off",
                 harnessPids = _s.Gate.Policy.HarnessPids
             },
             state = _s.State.ToJson(),

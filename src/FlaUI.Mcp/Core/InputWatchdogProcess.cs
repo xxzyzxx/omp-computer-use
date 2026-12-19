@@ -1,0 +1,100 @@
+using System.Text;
+
+namespace PlaywrightWindows.Mcp.Core;
+
+/// <summary>
+/// The watchdog process (<see cref="InputWatchdog.Argument"/>; Program.cs runs it before config, UI
+/// Automation, WinForms or MCP setup, so it starts fast and stays small). It reads the server's held-set lines
+/// and remembers the last one. End of input means the server is gone (clean exit, crash or TerminateProcess):
+/// it then releases, newest first, every item of that last set Windows still reports down, with the same kind
+/// of event it was pressed with and the server's signature (so other server instances do not count the
+/// releases as the user), and exits. Its exit code is the number of items it released.
+/// </summary>
+public static class InputWatchdogProcess
+{
+    private const uint MAPVK_VK_TO_VSC = 0, MAPVK_VSC_TO_VK_EX = 3;
+
+    public static int Run()
+    {
+        using var input = new StreamReader(Console.OpenStandardInput(), Encoding.ASCII);
+        return Watch(input, IsDown, item => Injector.Send(ReleaseInput(item)));
+    }
+
+    /// <summary>Reads to the end of <paramref name="input"/>, then releases what the last line still holds. Returns how many items were released.</summary>
+    public static int Watch(TextReader input, Func<HeldItem, bool> isDown, Action<HeldItem> release)
+    {
+        var last = "";
+        try
+        {
+            for (var line = input.ReadLine(); line != null; line = input.ReadLine()) last = line;
+        }
+        catch (IOException)
+        {
+            // A broken pipe is the end of input too: the server is gone either way.
+        }
+        var plan = ReleasePlan(last, isDown);
+        foreach (var item in plan)
+        {
+            try { release(item); } catch (Exception) { /* release the rest regardless */ }
+        }
+        return plan.Count;
+    }
+
+    /// <summary>The items of <paramref name="lastLine"/> that <paramref name="isDown"/> reports down, newest first. Pure; unit-tested.</summary>
+    public static IReadOnlyList<HeldItem> ReleasePlan(string? lastLine, Func<HeldItem, bool> isDown)
+    {
+        var items = HeldLine.Parse(lastLine);
+        var plan = new List<HeldItem>(items.Count);
+        for (var i = items.Count - 1; i >= 0; i--)
+        {
+            if (isDown(items[i])) plan.Add(items[i]);
+        }
+        return plan;
+    }
+
+    /// <summary>
+    /// The virtual key GetAsyncKeyState is asked about: the key itself, the physical button, or what the active
+    /// layout maps a scan code to. 0 when a scan code maps to nothing.
+    /// </summary>
+    internal static int ProbeKey(HeldItem item) => item.Kind == HeldKind.ScanKey
+        ? (int)Native.MapVirtualKeyW(item.Extended ? 0xE000u | item.Code : item.Code, MAPVK_VSC_TO_VK_EX)
+        : item.Code;
+
+    /// <summary>A scan code with no virtual key cannot be asked about and is released anyway: an extra up is harmless.</summary>
+    private static bool IsDown(HeldItem item)
+    {
+        var vk = ProbeKey(item);
+        return vk == 0 || (Native.GetAsyncKeyState(vk) & 0x8000) != 0;
+    }
+
+    /// <summary>The up event that mirrors the item's down event (unsigned; <see cref="Injector.Send"/> signs it). Pure; unit-tested.</summary>
+    internal static Native.INPUT ReleaseInput(HeldItem item)
+    {
+        var extended = item.Extended ? Native.KEYEVENTF_EXTENDEDKEY : 0u;
+        return item.Kind switch
+        {
+            HeldKind.Key => Keyboard(item.Code, (ushort)Native.MapVirtualKeyW(item.Code, MAPVK_VK_TO_VSC), Native.KEYEVENTF_KEYUP | extended),
+            HeldKind.ScanKey => Keyboard(0, item.Code, Native.KEYEVENTF_SCANCODE | Native.KEYEVENTF_KEYUP | extended),
+            _ => item.Code switch
+            {
+                Native.VK_RBUTTON => Mouse(Native.MOUSEEVENTF_RIGHTUP),
+                Native.VK_MBUTTON => Mouse(Native.MOUSEEVENTF_MIDDLEUP),
+                Native.VK_XBUTTON1 => Mouse(Native.MOUSEEVENTF_XUP, Native.XBUTTON1),
+                Native.VK_XBUTTON2 => Mouse(Native.MOUSEEVENTF_XUP, Native.XBUTTON2),
+                _ => Mouse(Native.MOUSEEVENTF_LEFTUP)
+            }
+        };
+    }
+
+    private static Native.INPUT Keyboard(ushort vk, ushort scan, uint flags) => new()
+    {
+        type = Native.INPUT_KEYBOARD,
+        U = new Native.InputUnion { ki = new Native.KEYBDINPUT { wVk = vk, wScan = scan, dwFlags = flags } }
+    };
+
+    private static Native.INPUT Mouse(uint flags, uint data = 0) => new()
+    {
+        type = Native.INPUT_MOUSE,
+        U = new Native.InputUnion { mi = new Native.MOUSEINPUT { mouseData = data, dwFlags = flags } }
+    };
+}

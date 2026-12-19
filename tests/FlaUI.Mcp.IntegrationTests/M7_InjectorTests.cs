@@ -1,6 +1,7 @@
 using System.Diagnostics;
 using System.Runtime.InteropServices;
 using System.Text.RegularExpressions;
+using FlaUI.Core.AutomationElements;
 using FlaUI.Core.Definitions;
 using FlaUI.Core.WindowsAPI;
 using PlaywrightWindows.Mcp.Core;
@@ -98,6 +99,65 @@ public class M7_InjectorTests
         Assert.False(again.IsError, again.RawText);
         Assert.Null(again.Header!["userInputSinceObservation"]);
         Assert.Equal(before + 2, ClickCount(_f.TakeSnapshot(handle)));
+    }
+
+    [Fact]
+    public async Task XyClick_AfterASmallControlAtTheTargetChanged_IsStale_AndGoesThroughWhenNothingChanged()
+    {
+        var handle = _f.WinFormsHandle;
+        Assert.False((await _f.Call("windows_focus", new { window = handle })).IsError);
+        var window = _f.GetWinFormsWindow()!;
+        var swatch = window.FindFirstDescendant(cf => cf.ByAutomationId("Swatch"));
+        var clicks = window.FindFirstDescendant(cf => cf.ByAutomationId("SwatchClicksLabel"));
+        var darken = window.FindFirstDescendant(cf => cf.ByAutomationId("DarkenSwatchCheckbox"))?.AsCheckBox();
+        Assert.True(swatch != null && clicks != null && darken != null, "The test app has no swatch row.");
+        var darkenRef = TestAppFixture.FindRef(_f.TakeSnapshot(handle), "Darken swatch", "checkbox");
+        Assert.NotNull(darkenRef);
+        if (darken!.IsChecked == true) darken.Toggle();
+        var bounds = swatch!.BoundingRectangle;
+        int cx = bounds.X + bounds.Width / 2, cy = bounds.Y + bounds.Height / 2;
+        int Clicks() => int.Parse(Regex.Match(clicks!.Name, @"\d+").Value);
+        var before = Clicks();
+
+        // A monitor capture (the foreground window's monitor): there the swatch is a fraction of one 64x40
+        // thumbnail cell, so only the patch around the target can see it change.
+        async Task<(double X, double Y, string ImageId)> ShootMonitorAsync()
+        {
+            var shot = await _f.Call("windows_screenshot", new { });
+            Assert.False(shot.IsError, shot.RawText);
+            var frame = _f.FunctionalServices.Frames.Last!;
+            var point = frame.FromPhysical(cx, cy);
+            return (point.X, point.Y, frame.Id);
+        }
+
+        try
+        {
+            var (x, y, imageId) = await ShootMonitorAsync();
+            // The checkbox darkens the swatch through a UI Automation pattern: the pointer stays where it was.
+            var toggle = await _f.Call("windows_click", new Dictionary<string, object?> { ["ref"] = darkenRef });
+            Assert.False(toggle.IsError, toggle.RawText);
+            Assert.Contains(toggle.Header!["method"]?.ToString(), new[] { "invoke", "toggle" });
+            Assert.Equal(true, darken.IsChecked);
+
+            var stale = await _f.Call("windows_click", new Dictionary<string, object?> { ["x"] = x, ["y"] = y, ["image_id"] = imageId });
+            Assert.True(stale.IsError, stale.RawText);
+            Assert.Equal("stale_image", stale.Header!["code"]?.ToString());
+            // The thumbnail checks run first and report pixels_changed: this reason means only the patch saw it.
+            Assert.Equal("pixels_changed_at_target", stale.Header["data"]?["reason"]?.ToString());
+            Assert.Contains("cells changed around physical", stale.Header["message"]!.ToString());
+            Assert.Equal(before, Clicks());
+
+            // Nothing changed since this screenshot: the same click goes through.
+            (x, y, imageId) = await ShootMonitorAsync();
+            var click = await _f.Call("windows_click", new Dictionary<string, object?> { ["x"] = x, ["y"] = y, ["image_id"] = imageId });
+            Assert.False(click.IsError, click.RawText);
+            Assert.Equal("mouse", click.Header!["method"]?.ToString());
+            Assert.Equal(before + 1, Clicks());
+        }
+        finally
+        {
+            if (darken.IsChecked == true) darken.Toggle();
+        }
     }
 
     [StructLayout(LayoutKind.Sequential)]
