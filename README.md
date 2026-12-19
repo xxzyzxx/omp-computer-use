@@ -579,7 +579,7 @@ dotnet test tests/FlaUI.Mcp.IntegrationTests  # needs an interactive desktop ses
 ## Verification
 
 ```powershell
-./scripts/run-acceptance.ps1              # build, unit tests, sequential desktop M1–M8
+./scripts/run-acceptance.ps1              # build, unit tests, sequential desktop M1–M9
 ./scripts/run-acceptance.ps1 -Milestone M2
 ./scripts/run-acceptance.ps1 -ContinueOnFailure  # run every milestone, print a summary, exit 1 if any failed
 ```
@@ -595,10 +595,17 @@ exits, and a clean shutdown releases nothing; (M7) the injector: x,y click speed
 and accuracy, `stale_image` per batch step and for a small control that changed at
 the target, Unicode and key-mode typing, `focus_changed`, and the kill chord
 reaching two hook instances;
-and (M8) settling: `windows_wait stable` on a static and on a minimized window, the
+(M8) settling: `windows_wait stable` on a static and on a minimized window, the
 wait timeout message, `screen` reports for ref, `x,y` and batch clicks and for a
 window that opens, `settle: false`, the element an `x,y` click hit, and the
-risky-name confirmation for Enter, Space, `submit: true` and a default button.
+risky-name confirmation for Enter, Space, `submit: true` and a default button;
+and (M9) game mode against `tests/TestApps/GameTestApp`, an OpenGL window that reads
+input the way games do and reports what it received through shared memory:
+`windows_game_status`, scan-code keys held for the requested time, raw mouse deltas,
+`mouse_to` + `click` coordinates, wheel and text (refused while the cursor is off the
+game), `keep_held` / `release_all` / release on focus loss, `screenshot: true` and the
+`screen-client` capture checked against the frame number drawn into every frame,
+`game_exited`, and the watchdog releasing a game key after the server is killed.
 The snapshot body budget is 24,000 characters (roughly 6,000 tokens, a heuristic
 rather than tokenizer accounting), with a 600-node cap and explicit truncation.
 

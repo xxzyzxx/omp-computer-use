@@ -1,14 +1,16 @@
 # run-acceptance.ps1 — build the solution, run unit tests, then integration tests milestone by milestone.
 # Milestones: M1 (Calculator), M2 (Notepad, Settings), M3 (DPI), M4 (Marks), M5 (Explorer batch), M6 (Safety),
 # M7 (Injector: signed input, pointer speed, Unicode typing, freshness gate, kill chord),
-# M8 (Settle: windows_wait stable speed, screen change reports, x,y hit element, keyboard risky gate).
+# M8 (Settle: windows_wait stable speed, screen change reports, x,y hit element, keyboard risky gate),
+# M9 (Game mode against GameTestApp: status, scan-code keys, raw mouse motion, clicks, wheel, text, held keys,
+# client-area capture and its frame strip, game_exited, the watchdog after a kill).
 # Usage: ./scripts/run-acceptance.ps1 [-Milestone M3] [-ContinueOnFailure]
 # Without -ContinueOnFailure the run stops at the first failing milestone; with it every milestone runs, a
 # per-milestone summary is printed and the exit code is non-zero when any of them failed.
 
 param(
     [Parameter(Mandatory = $false)]
-    [ValidateSet("M1", "M2", "M3", "M4", "M5", "M6", "M7", "M8")]
+    [ValidateSet("M1", "M2", "M3", "M4", "M5", "M6", "M7", "M8", "M9")]
     [string]$Milestone = "",
 
     [Parameter(Mandatory = $false)]
@@ -68,7 +70,7 @@ Write-Host ($unit.Output -join [Environment]::NewLine)
 
 # 3. Integration tests.
 $integrationTestsCsproj = Join-Path $integrationTests "FlaUI.Mcp.IntegrationTests.csproj"
-$milestones = if ($Milestone) { @($Milestone) } else { @("M1", "M2", "M3", "M4", "M5", "M6", "M7", "M8") }
+$milestones = if ($Milestone) { @($Milestone) } else { @("M1", "M2", "M3", "M4", "M5", "M6", "M7", "M8", "M9") }
 $summary = @()
 foreach ($name in $milestones) {
     $run = Invoke-Dotnet test $integrationTestsCsproj --no-build --nologo --filter "FullyQualifiedName~${name}_"

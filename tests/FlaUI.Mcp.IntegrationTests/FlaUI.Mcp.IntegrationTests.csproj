@@ -7,6 +7,7 @@
     <UseWindowsForms>true</UseWindowsForms>
     <IsPackable>false</IsPackable>
     <IsTestProject>true</IsTestProject>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
   </PropertyGroup>
 
   <ItemGroup>
@@ -21,6 +22,12 @@
     <ProjectReference Include="..\..\src\FlaUI.Mcp\FlaUI.Mcp.csproj" />
     <ProjectReference Include="..\TestApps\WinFormsTestApp\WinFormsTestApp.csproj" ReferenceOutputAssembly="false" />
     <ProjectReference Include="..\TestApps\WpfTestApp\WpfTestApp.csproj" ReferenceOutputAssembly="false" />
+    <ProjectReference Include="..\TestApps\GameTestApp\GameTestApp.csproj" ReferenceOutputAssembly="false" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <!-- The game's strip layout and side-channel block, shared by source so both sides agree on every offset. -->
+    <Compile Include="..\TestApps\GameTestApp\Shared\*.cs" Link="GameTestApp\%(Filename)%(Extension)" />
   </ItemGroup>
 
   <ItemGroup>

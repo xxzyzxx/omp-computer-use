@@ -1,6 +1,7 @@
 using System.Diagnostics;
 using System.Text.Json;
 using PlaywrightWindows.Mcp.Core;
+using PlaywrightWindows.Mcp.Safety;
 
 namespace PlaywrightWindows.Mcp.Tools;
 
@@ -196,7 +197,9 @@ public sealed class GameInputTool : ToolBase
         "(tap); mouse_move {dx, dy, ms=0} (RELATIVE mouse counts — turns a mouse-look camera; +dx right, +dy down); " +
         "mouse_to {x, y, image_id?} (absolute, pixels of the latest screenshot — for menus and inventories where " +
         "the cursor is visible); button_down / button_up {button}; click {button=left, hold_ms=50}; scroll " +
-        "{amount} (wheel notches, + = up); text {text} (types into a focused in-game text box); wait {ms}. Keys " +
+        "{amount} (wheel notches, + = up); text {text} (types into a focused in-game text box); wait {ms}. Buttons " +
+        "and the wheel act at the cursor: they are refused (cursor_outside_game) while it is not over the game " +
+        "window, so mouse_to first when the game does not hold the cursor itself. Keys " +
         "are physical positions: a-z, 0-9, f1-f12, space, enter, esc, tab, shift, ctrl, alt, arrows, numpad0-9. " +
         "Up to 200 events / 30 s per call. Everything still held at the end is released unless keep_held=true " +
         "(then it stays down across calls, at most 60 s and only while the game stays in front). release_all=true " +
@@ -410,12 +413,14 @@ public sealed class GameInputTool : ToolBase
                 }
                 break;
             case GameEventKind.ButtonDown:
+                EnsureCursorOnGame(window);
                 GameInput.ButtonDown(ev.Button, ctx.Cancel);
                 break;
             case GameEventKind.ButtonUp:
                 GameInput.ButtonUp(ev.Button);
                 break;
             case GameEventKind.Click:
+                EnsureCursorOnGame(window);
                 GameInput.ButtonDown(ev.Button, ctx.Cancel);
                 try
                 {
@@ -438,6 +443,7 @@ public sealed class GameInputTool : ToolBase
                 for (var notch = 0; notch < Math.Abs(ev.Amount); notch++)
                 {
                     ctx.ThrowIfCancelled();
+                    EnsureCursorOnGame(window);
                     GameInput.ScrollNotch(up: ev.Amount > 0);
                     await Task.Delay(GameSequence.ScrollNotchMs, ctx.Cancel);
                 }
@@ -456,6 +462,24 @@ public sealed class GameInputTool : ToolBase
                 await HoldAsync(ev.Ms, "the wait", ctx);
                 break;
         }
+    }
+
+    /// <summary>
+    /// A button press or wheel notch goes to the window under the cursor, not to the window in front: with the
+    /// cursor elsewhere (another monitor, the taskbar, an app beside a windowed game) it would click or scroll
+    /// that app. Refused before anything is sent; button releases are never refused.
+    /// </summary>
+    private static void EnsureCursorOnGame(WindowInfo window)
+    {
+        if (!Native.GetCursorPos(out var cursor)) return;
+        var point = new System.Drawing.Point(cursor.X, cursor.Y);
+        if (SafetyGate.PointBelongsTo(window.Hwnd, point, out var hit)) return;
+        var over = hit == IntPtr.Zero
+            ? "no window"
+            : $"\"{Native.GetWindowText(hit)}\" ({Native.GetProcessExeName(Native.GetWindowProcessId(hit)) ?? "unknown process"})";
+        throw new ToolException("cursor_outside_game",
+            $"The cursor is at physical ({point.X},{point.Y}) over {over}, not over the game window {window.Handle}; a button or wheel event there would go to that window. It was not sent.",
+            $"Put the cursor on the game first: mouse_to x,y from a windows_screenshot of {window.Handle}, in the same events list, then the click or scroll.");
     }
 
     private static async Task MoveRelativeAsync(GameEvent ev, ToolContext ctx)

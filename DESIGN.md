@@ -149,15 +149,62 @@ being the foreground window or after 60 s — a game that crashes mid-hold must 
 leave W down in the launcher.
 
 Capture is a screen copy of the client area while the game is in front. `PrintWindow`
-returns blank or stale frames for OpenGL/DirectX surfaces, and its blank-detection
+can return blank or stale frames for OpenGL/DirectX surfaces (it did not for the WGL
+test target, see "Game test target"), and its blank-detection
 fallback cannot see "stale". The compositor's output is right for windowed, maximized
 and borderless games. It is not right for an occluded game or exclusive fullscreen;
 those need Windows.Graphics.Capture / Desktop Duplication, which is not implemented.
+
+Button presses and wheel notches act at the cursor, not at the window in front, so
+they are refused (`cursor_outside_game`) unless the cursor is over the game window:
+with the cursor beside a windowed game, a `click` would have clicked the app under it.
+Releases always go out.
 
 The user-input yield stays on, with one exception: while a sequence runs, mouse
 *movement* is not counted, because a cursor-grabbing game re-centres the pointer and
 that can read as the user moving the mouse. Keys, buttons and the kill switch still
 stop the agent.
+
+## Game test target
+
+Game mode had unit tests only. `tests/TestApps/GameTestApp` is a window that treats the
+server the way a game does, so M9 can check what actually arrives:
+
+- **A GPU surface.** A bare Win32 window with a WGL OpenGL context, drawn by its own
+  frame loop at a fixed rate (60 by default), vsync off. No UI framework: UI Automation
+  sees one window and nothing inside it, as with a game.
+- **Input as games read it.** Keys by the scan code in `WM_KEYDOWN` (with the extended
+  flag; auto-repeat ignored), mouse-look from Raw Input relative motion, never from the
+  cursor, plus buttons, wheel and `WM_CHAR`. The loop wakes on input, so a message is
+  stamped with QPC within a millisecond of its arrival rather than at the next frame.
+- **Pixels a test can read.** Every frame draws its number and its QPC time in
+  milliseconds as one row of black and white cells after a fixed marker, with a check
+  byte. Every length is a fraction of the client width, so a decoder needs no size
+  hint, and the cells are large enough to survive the server's downscale to 1568 px
+  and JPEG compression (checked down to 480 px at quality 30). A reaction square turns
+  green on the first frame after the reaction key goes down; that makes input-to-pixel
+  latency measurable.
+- **A side channel.** A named file mapping, written under a sequence lock after every
+  input message and every frame: frame counter and time, keys down with press and
+  release times, raw motion (in total and only from injected packets, which carry no
+  device handle, so a person moving the mouse does not break an exact sum), buttons,
+  clicks at client coordinates, wheel, typed text, foreground. Tests read state
+  without pixels and without UI Automation, which is the point: a check must not rest
+  on the mechanism under test.
+
+What `PrintWindow(PW_RENDERFULLCONTENT)` returns for it, measured on the development
+machine (Windows 11 Pro build 26300, NVIDIA GeForce RTX 5090): the current frame. The
+render was never blank, and its strip decoded to the frame the side channel reported,
+or the one before it, in 7 of 7 samples: 4 while the game did not have the foreground,
+3 after another window had been brought to the front. So "blank or stale" is not
+universal for OpenGL: a windowed WGL context presents through DWM's redirection
+surface, which `PrintWindow` copies. Flip-model DXGI swap chains, exclusive full screen
+and other drivers can still differ; game mode keeps its client-area screen copy, which
+is what the user sees by definition, and M9 checks it.
+
+M9 also showed that a screen copy taken in the first few hundred milliseconds after a
+window appears can catch DWM's open animation (the window faded and scaled over what
+was behind it); the tests wait until the strip reads back from the screen.
 
 ## `windows_list_windows` is ungated
 

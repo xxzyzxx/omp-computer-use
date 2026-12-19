@@ -82,6 +82,7 @@ public class TestAppFixture : IAsyncLifetime
             Prompts = "deny",
             UserActiveWaitMs = 500,
             IdleResumeSeconds = 5,
+            GameProfiles = { GameProfile() },
         };
         SafetyConfig = new ServerConfig
         {
@@ -93,6 +94,7 @@ public class TestAppFixture : IAsyncLifetime
             PromptTimeoutSeconds = 1,
             UserActiveWaitMs = 500,
             IdleResumeSeconds = 5,
+            GameProfiles = { GameProfile() },
         };
 
         Ui = new UiThread();
@@ -195,6 +197,14 @@ public class TestAppFixture : IAsyncLifetime
         SafetyTools.Register(tools, services);
         return (session, tools, services, gate, state, audit);
     }
+
+    /// <summary>The game profile of GameTestApp (M9): its process and its window class, client-area screen capture.</summary>
+    public static GameProfile GameProfile() => new()
+    {
+        Name = "gametestapp",
+        Process = "GameTestApp.exe",
+        WindowClass = "^" + GameTestApp.GameStateBlock.WindowClass + "$"
+    };
 
     public Window? GetWinFormsWindow() => SafetySession.GetWindow(WinFormsHandle);
     public Window? GetWpfWindow() => SafetySession.GetWindow(WpfHandle);
@@ -421,7 +431,7 @@ public class TestAppFixture : IAsyncLifetime
         }) ?? throw new Exception($"Could not launch {path}");
     }
 
-    private static string? FindTestAppPath(string appName)
+    internal static string? FindTestAppPath(string appName)
     {
         var exe = appName + ".exe";
         var baseDir = AppContext.BaseDirectory;

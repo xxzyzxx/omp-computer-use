@@ -145,7 +145,11 @@ public sealed class SafetyGate
             $"If the covering window is a popup or dialog you meant to use, windows_snapshot it and act on its refs; otherwise move or close it, or call windows_focus window={target.Handle}, then retry.");
     }
 
-    private static bool PointBelongsTo(IntPtr target, System.Drawing.Point physical, out IntPtr hit)
+    /// <summary>
+    /// True when the window under <paramref name="physical"/> is <paramref name="target"/> or a window it owns;
+    /// <paramref name="hit"/> is the top-level window found there.
+    /// </summary>
+    internal static bool PointBelongsTo(IntPtr target, System.Drawing.Point physical, out IntPtr hit)
     {
         var at = Native.WindowFromPoint(new Native.POINT { X = physical.X, Y = physical.Y });
         hit = at != IntPtr.Zero ? Native.GetAncestor(at, Native.GA_ROOT) : IntPtr.Zero;
