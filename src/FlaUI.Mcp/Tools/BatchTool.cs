@@ -48,8 +48,10 @@ public sealed class BatchTool : ToolBase
         "wait_stable_between (default true; windows_wait stable after each injecting step), return " +
         "none|snapshot_diff|screenshot|both (default snapshot_diff: a final windows_snapshot diffed against the " +
         "state before the batch), window (default foreground at batch start). Each step reports {i,tool,ok,ms," +
-        "status,code,summary}; the final call's image/untrusted blocks are returned after the header. The kill " +
-        "switch aborts within a step boundary and returns the partial results.";
+        "status,code,summary}; the final call's image/untrusted blocks are returned after the header. Every step " +
+        "runs its own checks, so an x,y step whose image went out of date during the batch stops it with " +
+        "stale_image; put a screenshot step before x,y steps that follow screen changes. The kill switch aborts " +
+        "within a step boundary and returns the partial results.";
 
     public override object InputSchema => new
     {
@@ -106,6 +108,7 @@ public sealed class BatchTool : ToolBase
 
         var results = new List<object>();
         var allOk = true;
+        bool? userInput = null;
         int? stoppedAt = null;
         for (var i = 0; i < steps.Count; i++)
         {
@@ -135,8 +138,9 @@ public sealed class BatchTool : ToolBase
             }
             stepSw.Stop();
 
-            var (ok, status, code, summary) = Inspect(result);
-            results.Add(new { i, tool, ok, ms = stepSw.ElapsedMilliseconds, status, code, summary });
+            var (ok, status, code, summary, stepUserInput) = Inspect(result);
+            userInput ??= stepUserInput;
+            results.Add(new { i, tool, ok, ms = stepSw.ElapsedMilliseconds, status, code, userInputSinceObservation = stepUserInput, summary });
             if (!ok)
             {
                 allOk = false;
@@ -189,6 +193,7 @@ public sealed class BatchTool : ToolBase
         var payload = new
         {
             ok = allOk,
+            userInputSinceObservation = userInput,
             steps_run = results.Count,
             stopped_at = stoppedAt,
             results,
@@ -250,7 +255,7 @@ public sealed class BatchTool : ToolBase
         };
     }
 
-    private static (bool ok, string? status, string? code, string summary) Inspect(McpToolResult result)
+    private static (bool ok, string? status, string? code, string summary, bool? userInput) Inspect(McpToolResult result)
     {
         var first = result.Content.FirstOrDefault(c => c.Type == "text");
         var text = first?.Text;
@@ -258,6 +263,7 @@ public sealed class BatchTool : ToolBase
         string? status = null;
         string? code = null;
         bool? innerOk = null;
+        bool? userInput = null;
         if (text != null && text.TrimStart().StartsWith('{'))
         {
             try
@@ -276,6 +282,10 @@ public sealed class BatchTool : ToolBase
                 {
                     code = cd.GetString();
                 }
+                if (doc.RootElement.TryGetProperty(ToolRegistry.UserInputFlag, out var ui) && ui.ValueKind == JsonValueKind.True)
+                {
+                    userInput = true;
+                }
             }
             catch (JsonException)
             {
@@ -289,7 +299,7 @@ public sealed class BatchTool : ToolBase
         var ok = result.IsError != true
             && innerOk != false
             && status is not ("user_active" or "needs_user_confirmation");
-        return (ok, status, code, summary);
+        return (ok, status, code, summary, userInput);
     }
 
     private static JsonElement Json(object value) => JsonSerializer.SerializeToElement(value, McpProtocol.JsonOptions);

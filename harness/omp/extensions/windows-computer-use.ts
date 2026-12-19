@@ -1,7 +1,7 @@
 // OMP extension for the Windows computer-use MCP server.
 // Install to ~/.omp/agent/extensions/windows-computer-use.ts (scripts/install-omp.ps1 does this).
 //
-// The server announces its kill switch (Ctrl+Alt+Pause by default) as the MCP notification
+// The server announces its kill switch (Ctrl+Alt+Esc by default) as the MCP notification
 // `notifications/windows/kill_switch` with params { reason, revokedGrants, at, message }.
 // OMP's default `tools.approvalMode` is `yolo`, so nothing else stops a run: this extension
 // aborts the current agent turn, warns the user, and leaves a next-turn note so the model

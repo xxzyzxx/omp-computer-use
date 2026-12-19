@@ -5,6 +5,16 @@ namespace PlaywrightWindows.Mcp.Safety;
 public sealed record AccessResult(bool Granted, PromptAnswer Answer, IReadOnlyList<string> Apps, AccessTier Tier, string Message);
 
 /// <summary>
+/// Both kill-switch paths as windows_status reports them: whether this instance owns the system hotkey, and
+/// whether its keyboard hook is watching for the chord ("active", or why not).
+/// </summary>
+public sealed record KillSwitchStatus(string Hotkey, bool HotkeyRegistered, string KillChordHook, int HookReinstalls)
+{
+    /// <summary>True when at least one path can stop the agent.</summary>
+    public bool Armed => HotkeyRegistered || KillChordHook == "active";
+}
+
+/// <summary>
 /// Every tool funnels its safety decisions through here: tiered access per target process, blocked apps,
 /// the user-input yield, the control lock/overlay, risky-click confirmation, the password guard, focus safety
 /// and the kill switch. YOLO mode short-circuits grants, confirmations, the yield and the password guard only.
@@ -40,6 +50,9 @@ public sealed class SafetyGate
 
     /// <summary>Server → client notification sink (kill switch, user activity). Set by Program.</summary>
     public Func<string, object?, Task>? Notify { get; set; }
+
+    /// <summary>Live state of the two kill-switch paths. Set by Program once the hotkey and the hooks exist.</summary>
+    public Func<KillSwitchStatus>? KillSwitchStatus { get; set; }
 
     // ----- perception -----
 

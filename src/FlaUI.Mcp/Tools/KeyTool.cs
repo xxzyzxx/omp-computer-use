@@ -30,7 +30,9 @@ public sealed class KeyTool : ToolBase
         "\"enter\", \"f5\", \"A\" or an array of chords for a sequence ([\"ctrl+a\",\"delete\"]; separators between " +
         "sequence items, 30 ms apart). Modifiers: ctrl, shift, alt, win. Options: hold_ms (hold the full chord " +
         "before release, default 0), ref/mark to focus an element first, window (focus-safety target; default " +
-        "foreground). The target window must be in the foreground or the keys are not sent (focus_lost). " +
+        "foreground). The target window must be in the foreground or the keys are not sent (focus_lost). The " +
+        "server's kill-switch chord (windows_status: killSwitchHotkey) is refused (kill_switch_chord): it would " +
+        "stop the run and never reach the application, so use the application's menu for that command. " +
         "Returns the chord count and target window; key text is redacted from the audit log.";
 
     public override object InputSchema => new
@@ -57,6 +59,11 @@ public sealed class KeyTool : ToolBase
     public override async Task<McpToolResult> ExecuteAsync(JsonElement? arguments, ToolContext ctx)
     {
         var chords = ParseChords(arguments);
+        if (chords.Any(chord => ctx.Config.IsKillChord(KeyChords.ModifierFlags(chord.Modifiers), (uint)chord.Key)))
+        {
+            // Refused before the first chord, so a sequence is never left half sent.
+            throw KeyChords.KillSwitchChord(ctx.Config.KillSwitchHotkey);
+        }
         var holdMs = ActionArgs.IntInRange(arguments, "hold_ms", 0, 0, 5000, "a chord hold of 0..5000 ms");
 
         var target = TargetResolver.ResolveOptional(_s, arguments);

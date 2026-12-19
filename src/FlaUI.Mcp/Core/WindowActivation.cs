@@ -45,8 +45,7 @@ public static class WindowActivation
         }
 
         // A synthetic key press makes this process the last input sender, which unlocks SetForegroundWindow.
-        FlaUI.Core.Input.Keyboard.Press(FlaUI.Core.WindowsAPI.VirtualKeyShort.ALT);
-        FlaUI.Core.Input.Keyboard.Release(FlaUI.Core.WindowsAPI.VirtualKeyShort.ALT);
+        Injector.Tap(FlaUI.Core.WindowsAPI.VirtualKeyShort.ALT);
         Native.SetForegroundWindow(hwnd);
         Native.BringWindowToTop(hwnd);
         if (WaitForeground(hwnd, 400))

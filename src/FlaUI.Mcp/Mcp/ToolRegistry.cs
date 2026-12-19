@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using System.Text.Json;
+using System.Text.Json.Nodes;
 using PlaywrightWindows.Mcp.Core;
 using PlaywrightWindows.Mcp.Safety;
 
@@ -239,6 +240,58 @@ public class ToolRegistry
 
     private async Task<McpToolResult> RunAsync(ToolBase tool, JsonElement? arguments, ToolContext ctx)
     {
+        var started = Environment.TickCount64;
+        var result = await RunCoreAsync(tool, arguments, ctx);
+        if (tool.ObservesScreen)
+        {
+            if (result.IsError != true) _gate.State.NoteObservation(started);
+        }
+        else if (tool.Kind == ToolKind.Action)
+        {
+            result = MarkUserInputSinceObservation(result, _gate.State);
+        }
+        return result;
+    }
+
+    /// <summary>
+    /// The first action result after the user used the mouse or keyboard carries userInputSinceObservation:
+    /// what the model last saw may no longer be on screen. A user_active result is still inside the episode
+    /// (the action only waits), so the flag is kept for the result that follows it.
+    /// </summary>
+    internal static McpToolResult MarkUserInputSinceObservation(McpToolResult result, SafetyState state)
+    {
+        var header = result.Content.FirstOrDefault();
+        if (header is not { Type: "text", Text: { } text } || !text.StartsWith('{')) return result;
+        JsonObject source;
+        try
+        {
+            if (JsonNode.Parse(text) is not JsonObject parsed) return result;
+            source = parsed;
+        }
+        catch (JsonException)
+        {
+            return result;
+        }
+        if (source["status"]?.GetValueKind() == JsonValueKind.String && source["status"]!.GetValue<string>() == "user_active") return result;
+        if (source.ContainsKey(UserInputFlag) || !state.ConsumeUserInputSinceObservation()) return result;
+
+        // Right after "ok", so it survives the 200-character step summaries of windows_batch.
+        var marked = new JsonObject();
+        foreach (var (name, value) in source.ToList())
+        {
+            source.Remove(name);
+            marked[name] = value;
+            if (name == "ok") marked[UserInputFlag] = true;
+        }
+        if (!marked.ContainsKey(UserInputFlag)) marked[UserInputFlag] = true;
+        result.Content[0] = header with { Text = marked.ToJsonString(McpProtocol.JsonOptions) };
+        return result;
+    }
+
+    public const string UserInputFlag = "userInputSinceObservation";
+
+    private async Task<McpToolResult> RunCoreAsync(ToolBase tool, JsonElement? arguments, ToolContext ctx)
+    {
         McpToolResult result;
         try
         {
@@ -292,6 +345,9 @@ public abstract class ToolBase
 
     /// <summary>Argument names whose values are redacted in the audit log (typed text, clipboard content).</summary>
     public virtual IReadOnlyList<string> RedactedArguments => Array.Empty<string>();
+
+    /// <summary>True for tools whose result shows the model the current screen (snapshot, screenshot, zoom).</summary>
+    public virtual bool ObservesScreen => false;
 
     public virtual McpToolAnnotations? Annotations => new()
     {

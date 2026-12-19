@@ -218,6 +218,16 @@ namespace WinFormsTestApp
             resultBox.AccessibleName = "Result";
             layout.Controls.Add(resultBox);
 
+            // Hands the focus to the Name box once five characters have arrived (windows_type focus_changed).
+            layout.Controls.Add(new Label { Text = "Jump:", AutoSize = true, Anchor = AnchorStyles.Left });
+            var jumpBox = new TextBox { Name = "JumpTextBox", Width = 200 };
+            jumpBox.AccessibleName = "Jump";
+            jumpBox.TextChanged += (_, _) =>
+            {
+                if (jumpBox.Text.Length >= 5) nameBox.Focus();
+            };
+            layout.Controls.Add(jumpBox);
+
             return tab;
         }
 

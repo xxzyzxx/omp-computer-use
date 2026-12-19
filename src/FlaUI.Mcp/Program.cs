@@ -32,7 +32,9 @@ var server = new McpServer(tools, () => AgentInstructions.Build(config));
 gate.Notify = server.NotifyAsync;
 
 using var killSwitch = new KillSwitch(ui, config.KillSwitchHotkey, () => gate.KillSwitch($"hotkey {config.KillSwitchHotkey}"));
-using var inputMonitor = new InputMonitor(ui, state, config);
+using var inputMonitor = new InputMonitor(ui, state, config, killSwitch);
+gate.KillSwitchStatus = () => new KillSwitchStatus(
+    config.KillSwitchHotkey, killSwitch.Registered, inputMonitor.KillChordStatus, inputMonitor.Reinstalls);
 
 audit.Event("server_start", new
 {
@@ -40,13 +42,15 @@ audit.Event("server_start", new
     yolo = config.Yolo,
     hotkey = config.KillSwitchHotkey,
     hotkeyRegistered = killSwitch.Registered,
+    killChordHook = inputMonitor.KillChordStatus,
     inputHooks = inputMonitor.Active,
     prompts = config.Prompts,
     notes = startup.Notes
 });
 Console.Error.WriteLine(
-    $"windows-computer-use ready: yolo={config.Yolo} hotkey={config.KillSwitchHotkey} (registered={killSwitch.Registered}) " +
-    $"inputHooks={inputMonitor.Active} prompts={config.Prompts} overlay={config.Overlay} audit={(audit.Enabled ? audit.Directory : "off")}");
+    $"windows-computer-use ready: yolo={config.Yolo} hotkey={config.KillSwitchHotkey} (registered={killSwitch.Registered}, " +
+    $"hook={inputMonitor.KillChordStatus}) inputHooks={inputMonitor.Active} prompts={config.Prompts} overlay={config.Overlay} " +
+    $"audit={(audit.Enabled ? audit.Directory : "off")}");
 
 using var cts = new CancellationTokenSource();
 Console.CancelKeyPress += (_, e) =>

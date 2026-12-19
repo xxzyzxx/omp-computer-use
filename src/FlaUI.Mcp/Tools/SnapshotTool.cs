@@ -282,6 +282,7 @@ public sealed class SnapshotTool : ToolBase
 
     public override string Name => "windows_snapshot";
     public override ToolKind Kind => ToolKind.Perception;
+    public override bool ObservesScreen => true;
 
     public override string Description =>
         "Accessibility snapshot of a window: one line per control with role, quoted name, [ref=wNeM], " +

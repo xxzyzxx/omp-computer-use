@@ -1,7 +1,6 @@
 using System.Text.Json;
 using System.Drawing;
 using FlaUI.Core.Definitions;
-using FlaUI.Core.Input;
 using PlaywrightWindows.Mcp.Core;
 
 namespace PlaywrightWindows.Mcp.Tools;
@@ -28,7 +27,7 @@ public sealed class ScrollTool : ToolBase
         "amount in wheel notches 1..20 (default 3), percent 0-100 (absolute scroll position; only used when the " +
         "ref's element supports Scroll — up/down set the vertical, left/right the horizontal percent). Returns " +
         "method (scroll_pattern|scroll_percent|mouse_wheel), the direction/amount applied and the physical point " +
-        "when the wheel was used.";
+        "when the wheel was used. x,y fails with stale_image when its image is out of date.";
 
     public override object InputSchema => new
     {
@@ -60,6 +59,7 @@ public sealed class ScrollTool : ToolBase
 
         await ctx.Gate.EnsureControlAsync(target.Window, ctx);
         ctx.ThrowIfCancelled();
+        TargetResolver.EnsureFresh(_s, target);
 
         var horizontal = direction is "left" or "right";
         string method;
@@ -105,15 +105,9 @@ public sealed class ScrollTool : ToolBase
         {
             point ??= TargetResolver.PointOfElement(_s, target.Element!);
             ctx.Gate.EnsurePointerTarget(target.Window, point.Value);
-            Mouse.MoveTo(point.Value);
-            if (horizontal)
-            {
-                Mouse.HorizontalScroll(direction == "right" ? amount : -amount);
-            }
-            else
-            {
-                Mouse.Scroll(direction == "up" ? amount : -amount);
-            }
+            Injector.MoveTo(point.Value, () => ctx.Gate.ThrowIfUserActive("the pointer move", ctx));
+            Injector.Wheel(point.Value, horizontal ? (direction == "right" ? amount : -amount) : (direction == "up" ? amount : -amount), horizontal);
+            await Task.Delay(ClickTool.SettleMs, ctx.Cancel);
             method = "mouse_wheel";
         }
 

@@ -253,6 +253,11 @@ public sealed class GameInputTool : ToolBase
         var (window, profile) = ResolveGame(GetStringArgument(arguments, "window"));
         _tracker.Observe(window, profile);
         var events = GameSequence.Parse(arguments);
+        if (GameSequence.FirstKillChord(events, GameInput.HeldScanKeys(), GameInput.VirtualKeyOf, ctx.Config.IsKillChord) >= 0)
+        {
+            // Refused whole and before the first event: a half-run sequence would leave the game mid-move.
+            throw KeyChords.KillSwitchChord(ctx.Config.KillSwitchHotkey);
+        }
         var keepHeld = GetBoolArgument(arguments, "keep_held");
         var wantScreenshot = GetBoolArgument(arguments, "screenshot");
 

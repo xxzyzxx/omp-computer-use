@@ -11,7 +11,8 @@ namespace PlaywrightWindows.Mcp.Tools;
 /// <summary>
 /// Clicks a ref, mark or image coordinate. Refs with left/1/no modifiers try UIA patterns first
 /// (Invoke → Toggle → SelectionItem → ExpandCollapse) and fall back to a real mouse click; everything
-/// else is synthetic mouse input at the physical point. Runs the risky-control confirmation gate.
+/// else is synthetic mouse input at the physical point: an eased, interruptible pointer move, then the
+/// press. x,y targets pass the freshness gate first. Runs the risky-control confirmation gate.
 /// </summary>
 public sealed class ClickTool : ToolBase
 {
@@ -35,7 +36,9 @@ public sealed class ClickTool : ToolBase
         "element supports them, otherwise a real mouse click at the element's clickable point; x,y always clicks " +
         "for real at that physical point. Returns method (invoke|toggle|selection_item|expand_collapse|mouse|hover), " +
         "the physical point used, and for refs the element role/name. Risky controls (pay, delete permanently, …) " +
-        "require human confirmation first.";
+        "require human confirmation first. x,y fails with stale_image when the image is out of date (the user " +
+        "used the mouse/keyboard after it, its window moved, or the screen changed at the target): take a new " +
+        "windows_screenshot. Refs and marks are never stale this way.";
 
     public override object InputSchema => new
     {
@@ -65,11 +68,19 @@ public sealed class ClickTool : ToolBase
                           modifiers.Length == 0 && !forceMouse;
 
         await ctx.Gate.EnsureControlAsync(target.Window, ctx);
+        // Before the confirmation dialog: answering it is user input and would age the image.
+        TargetResolver.EnsureFresh(_s, target);
 
         var elementName = target.Element?.Meta.Name;
         if (!patternPath)
         {
             var gatePoint = target.Physical ?? TargetResolver.PointOfElement(_s, target.Element!);
+            if (target.Physical != null)
+            {
+                // An x,y on a window capture can point at a spot another window covers right now: bring the
+                // captured window forward first, so the name looked up for the confirmation gate is its own.
+                ctx.Gate.EnsurePointerTarget(target.Window, gatePoint);
+            }
             elementName ??= TargetResolver.TryNameAtPoint(_s, target.Window, gatePoint);
         }
         if (count > 0)
@@ -87,7 +98,7 @@ public sealed class ClickTool : ToolBase
             {
                 point = TargetResolver.PointOfElement(_s, target.Element);
                 ctx.Gate.EnsurePointerTarget(target.Window, point);
-                method = MouseClick(point, button, count, modifiers, ctx.Cancel);
+                method = MouseClick(point, button, count, modifiers, ctx);
             }
             else
             {
@@ -98,7 +109,12 @@ public sealed class ClickTool : ToolBase
         {
             point = target.Physical ?? TargetResolver.PointOfElement(_s, target.Element!);
             ctx.Gate.EnsurePointerTarget(target.Window, point);
-            method = MouseClick(point, button, count, modifiers, ctx.Cancel);
+            method = MouseClick(point, button, count, modifiers, ctx);
+        }
+        if (method.StartsWith("mouse", StringComparison.Ordinal))
+        {
+            // The click is still in the target's input queue; give it a moment before the caller looks again.
+            await Task.Delay(SettleMs, ctx.Cancel);
         }
 
         return JsonResult(new
@@ -182,13 +198,17 @@ public sealed class ClickTool : ToolBase
         return null;
     }
 
-    private static string MouseClick(Point point, MouseButton button, int count, VirtualKeyShort[] modifiers, CancellationToken cancel)
+    /// <summary>Pause after a click or wheel event, a best-effort grace like the one after keystrokes.</summary>
+    internal const int SettleMs = 30;
+
+    private static string MouseClick(Point point, MouseButton button, int count, VirtualKeyShort[] modifiers, ToolContext ctx)
     {
-        Mouse.MoveTo(point);
+        Injector.MoveTo(point, () => ctx.Gate.ThrowIfUserActive("the pointer move", ctx));
         if (count == 0)
         {
             return "hover";
         }
+        var cancel = ctx.Cancel;
         try
         {
             foreach (var mod in modifiers)
@@ -196,22 +216,7 @@ public sealed class ClickTool : ToolBase
                 HeldInput.Press(mod, cancel);
             }
             cancel.ThrowIfCancellationRequested();
-            if (count == 2)
-            {
-                Mouse.DoubleClick(button);
-            }
-            else
-            {
-                for (var i = 0; i < count; i++)
-                {
-                    if (i > 0)
-                    {
-                        Thread.Sleep(40);
-                    }
-                    cancel.ThrowIfCancellationRequested();
-                    Mouse.Click(button);
-                }
-            }
+            Injector.Click(point, button, count, cancel);
         }
         finally
         {

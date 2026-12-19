@@ -1,10 +1,11 @@
 # run-acceptance.ps1 — build the solution, run unit tests, then integration tests milestone by milestone.
-# Milestones: M1 (Calculator), M2 (Notepad, Settings), M3 (DPI), M4 (Marks), M5 (Explorer batch), M6 (Safety).
+# Milestones: M1 (Calculator), M2 (Notepad, Settings), M3 (DPI), M4 (Marks), M5 (Explorer batch), M6 (Safety),
+# M7 (Injector: signed input, pointer speed, Unicode typing, freshness gate, kill chord).
 # Usage: ./scripts/run-acceptance.ps1 [-Milestone M3] [-ContinueOnFailure]
 
 param(
     [Parameter(Mandatory = $false)]
-    [ValidateSet("M1", "M2", "M3", "M4", "M5", "M6")]
+    [ValidateSet("M1", "M2", "M3", "M4", "M5", "M6", "M7")]
     [string]$Milestone = "",
 
     [Parameter(Mandatory = $false)]
@@ -45,7 +46,7 @@ Write-Host ($unitOut -join [Environment]::NewLine)
 
 # 3. Integration tests.
 $integrationTestsCsproj = Join-Path $integrationTests "FlaUI.Mcp.IntegrationTests.csproj"
-$milestones = if ($Milestone) { @($Milestone) } else { @("M1", "M2", "M3", "M4", "M5", "M6") }
+$milestones = if ($Milestone) { @($Milestone) } else { @("M1", "M2", "M3", "M4", "M5", "M6", "M7") }
 $failed = $false
 foreach ($name in $milestones) {
     $integrationOutput = dotnet test $integrationTestsCsproj --no-build --nologo --filter "FullyQualifiedName~${name}_" 2>&1
