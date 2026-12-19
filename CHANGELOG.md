@@ -14,8 +14,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - Game windows are captured as a client-area screen copy (`method: "screen-client"`) while in front, instead of `PrintWindow`.
   - Per-profile `overlay` and `ignoreMouseMoveYield` options.
 - `windows_focus` accepts `state: "maximized"`.
+- **Freshness gate for `x,y` targets.** A click, hover, drag or wheel scroll on image coordinates returns `stale_image` and sends nothing when the image is out of date: the user used the mouse or keyboard after the capture (`staleImageOnUserInput`, default `true`, also in YOLO mode), the captured window moved or was resized, or a 64×40 grayscale thumbnail of the same area differs (mean difference ≥ 12 over the image, ≥ 24 over the 3×3 cells around the target, ≥ 80 in the target's cell). Drags check both endpoints; every `windows_batch` step is checked on its own. `data.reason` names the cause.
+- `userInputSinceObservation: true` on the first action result after the user touched the mouse or keyboard, until the next snapshot, screenshot or zoom.
+- `windows_type`: `mode: "keys"` (virtual keys of the current layout), `focus_changed` when the focused element changes between chunks (names the new element, reports `data.typed`), and `typed`/`mode` in the result.
+- `windows_status` and the `server_start` audit event report the kill switch per path: `hotkeyRegistered`, `killChordHook`, plus `killSwitchArmed` and `hookReinstalls` in `windows_status`.
+- Acceptance milestone M7 (injector, freshness gate, typing, kill chord across two instances).
+
+### Changed
+- **All synthetic input goes through one signed `SendInput` wrapper** (`Core/Injector.cs`); every event carries a signature in `dwExtraInfo`. The input hooks treat an event as the server's own only when it is flagged injected and carries that signature. Injected input without it (remote-control tools, key remappers, other automation) now counts as user input: it pauses the agent and can fire the kill chord. It was ignored before.
+- **Pointer moves** follow an eased path of 50–150 ms with a step about every 8 ms, checked for cancellation and user activity before each step, instead of FlaUI's `Mouse.MoveTo` (median 1.8 s per mouse click and 7.9 s per drag in the audit log of the development machine). The press is sent in the same input batch as a final move. `windows_drag` keeps `steps`; its moves use the same pacing.
+- **`windows_type` sends Unicode input** (`KEYEVENTF_UNICODE`) by default, in chunks of whole text elements of at most 16 UTF-16 units, with `\n`/`\r\n` as Enter and `\t` as Tab. Packets go out one per `SendInput` call, 15 ms apart (about 65 characters a second): Windows 11 Notepad turns a burst of packets into repeats of the last character. `windows_type` and `windows_fill` have a 120 s timeout. The previous behaviour is `mode: "keys"`.
+- Held keys and buttons are released in reverse press order.
+- Game input is stamped with the same signature; game mode is otherwise unchanged.
 
 ### Fixed
+- **Kill switch with more than one server instance.** `RegisterHotKey` has a single owner system-wide, so only the instance that started first reacted to `Ctrl+Alt+Pause`; later instances logged `hotkeyRegistered: false` and could not be stopped by it. Every instance now detects the chord in its low-level keyboard hook. The system hotkey remains as a second path (it still fires while an elevated window has the keyboard); one press fires once per instance.
+- The default chord also matches Break: with Ctrl held, the Pause key reports `VK_CANCEL`, which a hotkey registered for `VK_PAUSE` does not receive.
+- Low-level hooks that Windows silently removed are reinstalled by a watchdog.
+- An `x,y` taken from a window capture clicked whatever window was on top at that screen point when the captured window was covered (a window capture also works while covered). The action now belongs to the captured window: it is brought forward first, and the result is `occluded` when the point stays covered.
 - `windows_game_status` no longer says no game is open when a window of a profiled process is running but fails a profile's title/class constraint (GT: New Horizons 2.9.0 is `javaw.exe` with class `SDL_app`, not `GLFW30`). It reports `detection: "candidate_unmatched"` and lists such windows under `candidates` with their actual Win32 class and the failed conditions; `windows_game_input` refuses them with `game_profile_mismatch`. Candidates are diagnostics only. Docs no longer present `GLFW30` as the class of every Minecraft window.
 
 ## [0.3.0] - 2026-11-13

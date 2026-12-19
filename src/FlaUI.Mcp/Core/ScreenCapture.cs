@@ -15,6 +15,9 @@ public static class ScreenCapture
 
     public sealed record Captured(Bitmap Bitmap, Rectangle Physical, string Method);
 
+    /// <summary>Capture method of pixels drawn by the window itself (PrintWindow): they show it even where it is covered.</summary>
+    public const string WindowMethod = "printwindow";
+
     public static Captured Region(Rectangle physical)
     {
         if (physical.Width <= 0 || physical.Height <= 0)
@@ -81,9 +84,9 @@ public static class ScreenCapture
                 {
                     var cropped = bmp.Clone(crop, PixelFormat.Format32bppArgb);
                     bmp.Dispose();
-                    return new Captured(cropped, new Rectangle(full.Left + crop.X, full.Top + crop.Y, crop.Width, crop.Height), "printwindow");
+                    return new Captured(cropped, new Rectangle(full.Left + crop.X, full.Top + crop.Y, crop.Width, crop.Height), WindowMethod);
                 }
-                return new Captured(bmp, full.ToRectangle(), "printwindow");
+                return new Captured(bmp, full.ToRectangle(), WindowMethod);
             }
             bmp.Dispose();
         }

@@ -61,6 +61,13 @@ public sealed class ServerConfig
     [JsonPropertyName("userActiveWaitMs")]
     public int UserActiveWaitMs { get; set; } = 8000;
 
+    /// <summary>
+    /// x,y actions refuse (stale_image) when the user touched the mouse or keyboard after the screenshot the
+    /// coordinates came from. Stays on in YOLO mode; the window-rectangle and pixel checks are not affected.
+    /// </summary>
+    [JsonPropertyName("staleImageOnUserInput")]
+    public bool StaleImageOnUserInput { get; set; } = true;
+
     /// <summary>Show the always-on-top "agent is driving" overlay while a control lock is held.</summary>
     [JsonPropertyName("overlay")]
     public bool Overlay { get; set; } = true;

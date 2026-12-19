@@ -1,14 +1,177 @@
+using System.Globalization;
 using System.Text.Json;
 using FlaUI.Core.AutomationElements;
-using FlaUI.Core.Input;
 using FlaUI.Core.WindowsAPI;
 using PlaywrightWindows.Mcp.Core;
 
 namespace PlaywrightWindows.Mcp.Tools;
 
 /// <summary>
+/// Remembers which element had keyboard focus when typing started and refuses to go on once it is another
+/// one (<c>focus_changed</c>): text must never continue into a field the model did not choose. Elements are
+/// compared by UIA RuntimeId. When nothing is focused or the provider exposes no RuntimeId at the start there
+/// is nothing to compare, and only the foreground-window check applies.
+/// </summary>
+internal sealed class FocusWatch
+{
+    private const int SettleMs = 150, PollMs = 15;
+
+    private readonly Services _s;
+    private readonly WindowInfo _window;
+    private int[]? _baseline;
+
+    /// <param name="expected">The element the tool just focused; focus is given a moment to arrive there.</param>
+    public FocusWatch(Services services, WindowInfo window, ResolvedElement? expected = null)
+    {
+        _s = services;
+        _window = window;
+        var wanted = expected == null ? null : RuntimeId(expected.Element);
+        if (wanted != null)
+        {
+            var until = Environment.TickCount64 + SettleMs;
+            while (Environment.TickCount64 < until && !(Focused()?.Id is { } id && id.AsSpan().SequenceEqual(wanted)))
+            {
+                Thread.Sleep(PollMs);
+            }
+        }
+        Rebase();
+    }
+
+    /// <summary>Takes the currently focused element as the new reference (after a Tab or Enter we sent ourselves).</summary>
+    public void Rebase() => _baseline = Focused()?.Id;
+
+    /// <summary>Throws focus_changed when another element has the focus. <paramref name="typed"/> = UTF-16 units already sent.</summary>
+    public void EnsureUnchanged(int typed)
+    {
+        if (_baseline == null) return;
+        (int[]? Id, string Description)? now;
+        try
+        {
+            now = Read();
+        }
+        catch
+        {
+            // The provider did not answer. That is not evidence of a focus change; the foreground check still runs.
+            return;
+        }
+        if (now?.Id is { } id && id.AsSpan().SequenceEqual(_baseline)) return;
+        var where = now == null ? "no element has keyboard focus" : $"keyboard focus is now on {now.Value.Description}";
+        throw new ToolException("focus_changed",
+            $"Keyboard focus moved while typing: {where}. {typed} character(s) were sent before that; nothing more was typed.",
+            "windows_snapshot the window. If the newly focused element is where the text belongs (some apps swap in " +
+            "an editor on the first keystroke), call windows_type again with the rest of the text; otherwise focus the intended field first.")
+        {
+            Payload = new { typed, focused = now?.Description }
+        };
+    }
+
+    private (int[]? Id, string Description)? Focused()
+    {
+        try
+        {
+            return Read();
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    private (int[]? Id, string Description)? Read()
+    {
+        var element = _s.Session.AutomationFor(_window).FocusedElement();
+        if (element == null) return null;
+        var role = element.Properties.ControlType.ValueOrDefault.ToString().ToLowerInvariant();
+        var name = TargetResolver.Truncate(element.Properties.Name.ValueOrDefault, 64);
+        return (RuntimeId(element), name.Length == 0 ? role : $"{role} \"{name}\"");
+    }
+
+    private static int[]? RuntimeId(AutomationElement element)
+    {
+        try
+        {
+            var id = element.Properties.RuntimeId.ValueOrDefault;
+            return id is { Length: > 0 } ? id : null;
+        }
+        catch
+        {
+            return null;
+        }
+    }
+}
+
+/// <summary>Text injection shared by windows_type and the windows_fill fallback.</summary>
+internal static class TextTyper
+{
+    public const string Unicode = "unicode", Keys = "keys";
+
+    /// <summary>Pause between chunks so the target drains its queue and a focus change it causes becomes visible.</summary>
+    private const int ChunkGapMs = 20;
+
+    public static string ParseMode(string? mode) => (mode ?? Unicode).ToLowerInvariant() switch
+    {
+        Unicode => Unicode,
+        Keys => Keys,
+        var other => throw new ToolException("bad_request", $"Unknown mode '{other}'.",
+            "Use mode \"unicode\" (default: layout-independent Unicode input) or \"keys\" (virtual keys of the current layout, for apps that ignore Unicode input).")
+    };
+
+    /// <summary>
+    /// Types <paramref name="text"/> chunk by chunk (at most 16 UTF-16 units, whole text elements). Before
+    /// every chunk: cancellation and kill switch, user activity, the foreground window, and the focused
+    /// element; between the text elements of a chunk everything but the focused element. Unicode input is
+    /// paced by the injector (about 65 characters a second). Returns the UTF-16 units sent.
+    /// </summary>
+    public static async Task<int> TypeAsync(ToolContext ctx, WindowInfo window, FocusWatch focus, string text, string mode, int delayMs, string what)
+    {
+        var typed = 0;
+        foreach (var chunk in TypingPlan.Chunks(text))
+        {
+            ctx.Gate.ThrowIfUserActive(what, ctx);
+            ctx.Gate.EnsureForeground(window);
+            focus.EnsureUnchanged(typed);
+            if (chunk.IsKey)
+            {
+                Injector.Tap(chunk.Key);
+                typed += chunk.SourceLength;
+                // Enter and Tab move the focus by design; whatever has it afterwards is the new reference.
+                await Task.Delay(Math.Max(delayMs, 30), ctx.Cancel);
+                focus.Rebase();
+                continue;
+            }
+            // Within a chunk the cheap checks run between text elements; an element itself is never interrupted.
+            var elements = StringInfo.GetTextElementEnumerator(chunk.Text!);
+            var first = true;
+            while (elements.MoveNext())
+            {
+                var element = elements.GetTextElement();
+                if (!first)
+                {
+                    ctx.Gate.ThrowIfUserActive(what, ctx);
+                    ctx.Gate.EnsureForeground(window);
+                }
+                first = false;
+                if (mode == Unicode)
+                {
+                    Injector.TypeUnicode(element);
+                }
+                else
+                {
+                    foreach (var unit in element) Injector.TypeWithKeys(unit);
+                }
+                typed += element.Length;
+                if (delayMs > 0) await Task.Delay(delayMs, ctx.Cancel);
+            }
+            await Task.Delay(ChunkGapMs, ctx.Cancel);
+        }
+        return typed;
+    }
+}
+
+/// <summary>
 /// Types text into the focused element (or a ref/mark target it focuses first). Password fields are
-/// refused; the window is brought forward and focus-checked right before the keystrokes.
+/// refused; the window is brought forward and focus-checked right before the keystrokes, and the focused
+/// element is re-checked before every chunk.
 /// </summary>
 public sealed class TypeTool : ToolBase
 {
@@ -23,14 +186,21 @@ public sealed class TypeTool : ToolBase
     public override ToolKind Kind => ToolKind.Action;
     public override IReadOnlyList<string> RedactedArguments => new[] { "text" };
 
+    /// <summary>Paced Unicode input needs about 15 ms per character: room for a few thousand of them.</summary>
+    public override TimeSpan? Timeout => TimeSpan.FromSeconds(120);
+
     public override string Description =>
         "Types text into the focused element of the target window. Optional ref/mark: the element is focused " +
         "first (and its window brought forward). Options: submit (press Enter afterwards, default false), " +
-        "delay_ms (per-character delay in ms, default 0). The characters are sent with synthetic keyboard input; " +
-        "text is not read back or verified. The target window must be in the foreground or focus is lost with an " +
-        "error. Password fields are refused in normal mode (YOLO bypasses the check) (password_field). " +
-        "Returns the number of characters sent. Coordinates are physical screen " +
-        "pixels; nothing here uses coordinates except ref/mark resolution.";
+        "delay_ms (extra per-character delay in ms, default 0), mode \"unicode\" (default: Unicode input that does " +
+        "not depend on the keyboard layout; emoji and accents arrive whole; about 65 characters a second) or " +
+        "\"keys\" (virtual keys of the current layout: much faster, and for the rare app that ignores Unicode " +
+        "input). For long text prefer windows_fill or a clipboard paste. Line breaks are sent as Enter and tabs as Tab. " +
+        "Text is not read back or verified. The target window must be in the foreground or focus is lost with an " +
+        "error (focus_lost); if the focused element changes while typing, typing stops with focus_changed, which " +
+        "names the newly focused element and reports how many characters were sent. Password fields are refused " +
+        "in normal mode (YOLO bypasses the check) (password_field). Returns the number of characters sent. " +
+        "Coordinates are physical screen pixels; nothing here uses coordinates except ref/mark resolution.";
 
     public override object InputSchema => new
     {
@@ -42,7 +212,8 @@ public sealed class TypeTool : ToolBase
             mark = new { type = "integer", description = "Mark number from the latest set-of-marks screenshot" },
             window = new { type = "string", description = "Window handle/title when no ref is given (default foreground)" },
             submit = new { type = "boolean", description = "Press Enter after the text (default false)" },
-            delay_ms = new { type = "integer", description = "Delay between characters in ms (default 0)" }
+            delay_ms = new { type = "integer", description = "Delay between characters in ms (default 0)" },
+            mode = new { type = "string", @enum = new[] { TextTyper.Unicode, TextTyper.Keys }, description = "unicode (default) or keys (layout virtual keys, for apps that ignore Unicode input)" }
         },
         required = new[] { "text" }
     };
@@ -53,6 +224,7 @@ public sealed class TypeTool : ToolBase
             "Pass the text to type as a string; use windows_key for chords like ctrl+s.");
         var submit = GetBoolArgument(arguments, "submit");
         var delayMs = ActionArgs.IntInRange(arguments, "delay_ms", 0, 0, 1000, "a per-character delay of 0..1000 ms");
+        var mode = TextTyper.ParseMode(GetStringArgument(arguments, "mode"));
 
         var target = TargetResolver.ResolveOptional(_s, arguments);
         var element = target?.Element;
@@ -73,24 +245,10 @@ public sealed class TypeTool : ToolBase
         ctx.Gate.EnsureForeground(window);
         ctx.ThrowIfCancelled();
 
-        // Send one character at a time so cancellation and real user activity interrupt between
-        // characters (bulk Keyboard.Type is uninterruptible for long text). No substring allocations;
-        // the per-char overload sends each char through FlaUI's keyboard mapping — this is not a
-        // guaranteed full-Unicode injection path (chars outside the keyboard layout's mapping may be
-        // sent as best-effort key events rather than injected as text).
+        var typed = 0;
         if (text.Length > 0)
         {
-            foreach (var c in text)
-            {
-                ctx.ThrowIfCancelled();
-                ctx.Gate.ThrowIfUserActive("the typing", ctx);
-                ctx.Gate.EnsureForeground(window);
-                Keyboard.Type(c);
-                if (delayMs > 0)
-                {
-                    await Task.Delay(delayMs, ctx.Cancel);
-                }
-            }
+            typed = await TextTyper.TypeAsync(ctx, window, new FocusWatch(_s, window, element), text, mode, delayMs, "the typing");
 
             // Give the injected keystrokes a moment to be consumed by the target before anything
             // else happens. The synthetic input sits in the thread/input queue while the next UIA
@@ -122,8 +280,9 @@ public sealed class TypeTool : ToolBase
         {
             ok = true,
             method = "type",
+            mode,
             target = target?.TargetDescription ?? "focused element",
-            typed = text.Length,
+            typed,
             submit,
             window = window.Handle
         });
@@ -168,6 +327,9 @@ public sealed class FillTool : ToolBase
     public override string Name => "windows_fill";
     public override ToolKind Kind => ToolKind.Action;
     public override IReadOnlyList<string> RedactedArguments => new[] { "value" };
+
+    /// <summary>The typing fallback is paced like windows_type.</summary>
+    public override TimeSpan? Timeout => TimeSpan.FromSeconds(120);
 
     public override string Description =>
         "Sets the value of an input element (ref or mark required). Prefers the UIA Value pattern (works even " +
@@ -239,18 +401,22 @@ public sealed class FillTool : ToolBase
             element.Element.Focus();
             ctx.Gate.EnsureForeground(window);
             ctx.ThrowIfCancelled();
-            Keyboard.TypeSimultaneously(VirtualKeyShort.CONTROL, VirtualKeyShort.KEY_A);
+            var focus = new FocusWatch(_s, window, element);
+            try
+            {
+                HeldInput.Press(VirtualKeyShort.CONTROL, ctx.Cancel);
+                HeldInput.Press(VirtualKeyShort.KEY_A, ctx.Cancel);
+                await Task.Delay(15, ctx.Cancel);
+            }
+            finally
+            {
+                HeldInput.Release(VirtualKeyShort.KEY_A);
+                HeldInput.Release(VirtualKeyShort.CONTROL);
+            }
             await Task.Delay(15, ctx.Cancel);
             if (value.Length > 0)
             {
-                // Same per-character interruptibility as windows_type (see there).
-                foreach (var c in value)
-                {
-                    ctx.ThrowIfCancelled();
-                    ctx.Gate.ThrowIfUserActive("the fill typing", ctx);
-                    ctx.Gate.EnsureForeground(window);
-                    Keyboard.Type(c);
-                }
+                await TextTyper.TypeAsync(ctx, window, focus, value, TextTyper.Unicode, 0, "the fill typing");
             }
             else
             {

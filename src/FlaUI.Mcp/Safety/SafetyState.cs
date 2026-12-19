@@ -39,6 +39,7 @@ public sealed class SafetyState
     private readonly object _abortLock = new();
     private CancellationTokenSource _abortCts = new();
     private long _lastUserInputTicks = long.MinValue;
+    private long _userInputSeenTicks = long.MinValue;
     private long _resumeAfterTicks = long.MinValue;
     private long _abortedAtTicks;
 
@@ -275,6 +276,36 @@ public sealed class SafetyState
             var t = Interlocked.Read(ref _lastUserInputTicks);
             return t == long.MinValue ? null : TimeSpan.FromMilliseconds(Environment.TickCount64 - t);
         }
+    }
+
+    /// <summary>Environment.TickCount64 of the last user input; long.MinValue when there has been none.</summary>
+    public long LastUserInputTick => Interlocked.Read(ref _lastUserInputTicks);
+
+    /// <summary>
+    /// A snapshot/screenshot that started at <paramref name="startedTick"/> has shown the model everything
+    /// the user did before it.
+    /// </summary>
+    public void NoteObservation(long startedTick)
+    {
+        long seen;
+        do
+        {
+            seen = Interlocked.Read(ref _userInputSeenTicks);
+            if (startedTick <= seen) return;
+        }
+        while (Interlocked.CompareExchange(ref _userInputSeenTicks, startedTick, seen) != seen);
+    }
+
+    /// <summary>
+    /// True once per user-activity episode: the user touched the mouse or keyboard after the model last
+    /// observed the screen and no action result has said so yet. The caller reports it on that result.
+    /// </summary>
+    public bool ConsumeUserInputSinceObservation()
+    {
+        var last = Interlocked.Read(ref _lastUserInputTicks);
+        if (last == long.MinValue || last < Interlocked.Read(ref _userInputSeenTicks)) return false;
+        Interlocked.Exchange(ref _userInputSeenTicks, Environment.TickCount64 + 1);
+        return true;
     }
 
     /// <summary>True while real user input happened less than idleResumeSeconds ago (and no explicit resume since).</summary>

@@ -4,8 +4,9 @@ namespace PlaywrightWindows.Mcp.Core;
 
 /// <summary>
 /// Hardware-level input for game windows: scan-code keyboard events, relative mouse motion (what Raw Input
-/// and mouse-look cameras read), mouse buttons and the wheel, all through SendInput. It is separate from the
-/// FlaUI virtual-key path used for ordinary applications and is only reached through windows_game_input.
+/// and mouse-look cameras read), mouse buttons and the wheel, all through <see cref="Injector.Send"/> (so
+/// every event carries the server's signature). It is separate from the virtual-key path used for ordinary
+/// applications and is only reached through windows_game_input.
 ///
 /// Everything pressed here is tracked so the kill switch, a tool timeout and the watchdog can release it.
 /// The watchdog releases held input when the guarded game window stops being the foreground window or when
@@ -16,50 +17,14 @@ public static class GameInput
 {
     public const int MaxHeldMs = 60000;
 
-    private const uint INPUT_MOUSE = 0, INPUT_KEYBOARD = 1;
-    private const uint KEYEVENTF_EXTENDEDKEY = 0x1, KEYEVENTF_KEYUP = 0x2, KEYEVENTF_UNICODE = 0x4, KEYEVENTF_SCANCODE = 0x8;
-    private const uint MOUSEEVENTF_MOVE = 0x1, MOUSEEVENTF_LEFTDOWN = 0x2, MOUSEEVENTF_LEFTUP = 0x4,
-        MOUSEEVENTF_RIGHTDOWN = 0x8, MOUSEEVENTF_RIGHTUP = 0x10, MOUSEEVENTF_MIDDLEDOWN = 0x20,
-        MOUSEEVENTF_MIDDLEUP = 0x40, MOUSEEVENTF_WHEEL = 0x800;
-    private const int WHEEL_DELTA = 120;
-
-    [StructLayout(LayoutKind.Sequential)]
-    private struct MOUSEINPUT
-    {
-        public int dx;
-        public int dy;
-        public uint mouseData;
-        public uint dwFlags;
-        public uint time;
-        public IntPtr dwExtraInfo;
-    }
-
-    [StructLayout(LayoutKind.Sequential)]
-    private struct KEYBDINPUT
-    {
-        public ushort wVk;
-        public ushort wScan;
-        public uint dwFlags;
-        public uint time;
-        public IntPtr dwExtraInfo;
-    }
-
-    [StructLayout(LayoutKind.Explicit)]
-    private struct InputUnion
-    {
-        [FieldOffset(0)] public MOUSEINPUT mi;
-        [FieldOffset(0)] public KEYBDINPUT ki;
-    }
-
-    [StructLayout(LayoutKind.Sequential)]
-    private struct INPUT
-    {
-        public uint type;
-        public InputUnion U;
-    }
-
-    [DllImport("user32.dll", SetLastError = true)]
-    private static extern uint SendInput(uint nInputs, INPUT[] pInputs, int cbSize);
+    private const uint INPUT_MOUSE = Native.INPUT_MOUSE, INPUT_KEYBOARD = Native.INPUT_KEYBOARD;
+    private const uint KEYEVENTF_EXTENDEDKEY = Native.KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP = Native.KEYEVENTF_KEYUP,
+        KEYEVENTF_UNICODE = Native.KEYEVENTF_UNICODE, KEYEVENTF_SCANCODE = Native.KEYEVENTF_SCANCODE;
+    private const uint MOUSEEVENTF_MOVE = Native.MOUSEEVENTF_MOVE, MOUSEEVENTF_LEFTDOWN = Native.MOUSEEVENTF_LEFTDOWN,
+        MOUSEEVENTF_LEFTUP = Native.MOUSEEVENTF_LEFTUP, MOUSEEVENTF_RIGHTDOWN = Native.MOUSEEVENTF_RIGHTDOWN,
+        MOUSEEVENTF_RIGHTUP = Native.MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_MIDDLEDOWN = Native.MOUSEEVENTF_MIDDLEDOWN,
+        MOUSEEVENTF_MIDDLEUP = Native.MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_WHEEL = Native.MOUSEEVENTF_WHEEL;
+    private const int WHEEL_DELTA = Native.WHEEL_DELTA;
 
     [DllImport("user32.dll")]
     private static extern IntPtr GetForegroundWindow();
@@ -162,8 +127,8 @@ public static class GameInput
     public static void TypeChar(char c)
     {
         Send(
-            new INPUT { type = INPUT_KEYBOARD, U = new InputUnion { ki = new KEYBDINPUT { wScan = c, dwFlags = KEYEVENTF_UNICODE } } },
-            new INPUT { type = INPUT_KEYBOARD, U = new InputUnion { ki = new KEYBDINPUT { wScan = c, dwFlags = KEYEVENTF_UNICODE | KEYEVENTF_KEYUP } } });
+            new Native.INPUT { type = INPUT_KEYBOARD, U = new Native.InputUnion { ki = new Native.KEYBDINPUT { wScan = c, dwFlags = KEYEVENTF_UNICODE } } },
+            new Native.INPUT { type = INPUT_KEYBOARD, U = new Native.InputUnion { ki = new Native.KEYBDINPUT { wScan = c, dwFlags = KEYEVENTF_UNICODE | KEYEVENTF_KEYUP } } });
     }
 
     public static (IReadOnlyList<string> Keys, IReadOnlyList<string> Buttons) Held()
@@ -235,16 +200,16 @@ public static class GameInput
         }
     }
 
-    private static INPUT KeyInput(ScanKey key, bool up)
+    private static Native.INPUT KeyInput(ScanKey key, bool up)
     {
         var flags = KEYEVENTF_SCANCODE;
         if (key.Extended) flags |= KEYEVENTF_EXTENDEDKEY;
         if (up) flags |= KEYEVENTF_KEYUP;
-        return new INPUT { type = INPUT_KEYBOARD, U = new InputUnion { ki = new KEYBDINPUT { wScan = key.Code, dwFlags = flags } } };
+        return new Native.INPUT { type = INPUT_KEYBOARD, U = new Native.InputUnion { ki = new Native.KEYBDINPUT { wScan = key.Code, dwFlags = flags } } };
     }
 
-    private static INPUT MouseInput(uint flags, int dx = 0, int dy = 0, uint data = 0)
-        => new() { type = INPUT_MOUSE, U = new InputUnion { mi = new MOUSEINPUT { dx = dx, dy = dy, mouseData = data, dwFlags = flags } } };
+    private static Native.INPUT MouseInput(uint flags, int dx = 0, int dy = 0, uint data = 0)
+        => new() { type = INPUT_MOUSE, U = new Native.InputUnion { mi = new Native.MOUSEINPUT { dx = dx, dy = dy, mouseData = data, dwFlags = flags } } };
 
     private static uint ButtonFlag(GameButton button, bool down) => button switch
     {
@@ -253,14 +218,5 @@ public static class GameInput
         _ => down ? MOUSEEVENTF_LEFTDOWN : MOUSEEVENTF_LEFTUP
     };
 
-    private static void Send(params INPUT[] inputs)
-    {
-        var sent = SendInput((uint)inputs.Length, inputs, Marshal.SizeOf<INPUT>());
-        if (sent != inputs.Length)
-        {
-            throw new ToolException("input_blocked",
-                $"Windows accepted {sent} of {inputs.Length} input events (error {Marshal.GetLastWin32Error()}).",
-                "Another process is blocking input or the game runs elevated; run the harness at the same integrity level as the game.");
-        }
-    }
+    private static void Send(params Native.INPUT[] inputs) => Injector.Send(inputs);
 }

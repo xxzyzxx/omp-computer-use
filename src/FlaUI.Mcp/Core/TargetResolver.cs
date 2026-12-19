@@ -1,6 +1,7 @@
 using System.Drawing;
 using System.Text.Json;
 using FlaUI.Core.AutomationElements;
+using PlaywrightWindows.Mcp.Safety;
 
 namespace PlaywrightWindows.Mcp.Core;
 
@@ -19,9 +20,23 @@ public sealed record ResolvedTarget(
 /// <summary>
 /// Shared target resolution for every action tool, in priority order: <c>ref</c> → <c>mark</c> →
 /// <c>x,y</c> (interpreted against <see cref="FrameStore.Require"/>'s frame, default the latest image).
+///
+/// Coordinates are only as good as the image they came from, so x,y targets pass a freshness gate
+/// (<c>stale_image</c>): the user must not have used the mouse or keyboard since the frame was captured, a
+/// captured window must still be where it was, and a recapture must still look the same at the target.
+/// Refs and marks resolve to live elements and need none of this; game windows are exempt.
 /// </summary>
 public static class TargetResolver
 {
+    /// <summary>Mean thumbnail difference (0-255) over the whole frame from which it counts as changed.</summary>
+    public const double GlobalChangeLimit = 12;
+
+    /// <summary>Mean difference over the 3x3 cells around the target from which it counts as changed.</summary>
+    public const double NeighborhoodChangeLimit = 24;
+
+    /// <summary>Difference of the target's own cell from which it counts as changed.</summary>
+    public const int CellChangeLimit = 80;
+
     /// <summary>Resolves ref/mark to a live element; null when neither argument is present. Both given → bad_request.</summary>
     public static ResolvedElement? ResolveRefMark(ElementRegistry elements, JsonElement? args)
     {
@@ -74,16 +89,21 @@ public static class TargetResolver
         }
 
         var (physical, frame) = ResolveImagePoint(services.Frames, OptString(args, "image_id"), x.Value, y.Value);
-        var targetWindow = WindowAt(services, physical);
+        var targetWindow = CapturedWindow(services, frame) ?? WindowAt(services, physical);
+        if (!IsGame(services, frame, targetWindow))
+        {
+            EnsureNoUserInputSince(frame, services.State);
+        }
         var description = $"x,y ({x:0.#},{y:0.#} in image {frame.Id} → physical ({physical.X},{physical.Y}))";
         return new ResolvedTarget(null, physical, targetWindow, description, frame);
     }
 
     /// <summary>
     /// Maps image coordinates to physical screen coordinates through the referenced frame and validates that
-    /// the point lies inside the image.
+    /// the point lies inside the image. With <paramref name="state"/>, a frame older than the user's last
+    /// input is refused as <c>stale_image</c> (game frames excepted).
     /// </summary>
-    public static (Point physical, ImageFrame frame) ResolveImagePoint(FrameStore frames, string? imageId, double x, double y)
+    public static (Point physical, ImageFrame frame) ResolveImagePoint(FrameStore frames, string? imageId, double x, double y, SafetyState? state = null)
     {
         var frame = frames.Require(imageId);
         if (!frame.ContainsImagePoint(x, y))
@@ -92,8 +112,159 @@ public static class TargetResolver
                 $"x,y ({x:0.#},{y:0.#}) is outside image {frame.Id} ({frame.Width}x{frame.Height} px).",
                 "Take a fresh windows_screenshot and use coordinates inside it, or pass the image_id the coordinates came from.");
         }
+        if (state != null && !frame.Game)
+        {
+            EnsureNoUserInputSince(frame, state);
+        }
         return (frame.ToPhysical(x, y), frame);
     }
+
+    /// <summary>
+    /// The freshness gate for pointer actions on x,y targets, run right before input goes out (after any wait
+    /// for the user to go idle): frame age against the user-input clock, the captured window's rectangle, then
+    /// a recapture of the frame's scope compared cell by cell. One recapture per frame covers every target on
+    /// it, so a drag checks both of its endpoints. Ref and mark targets pass through untouched.
+    /// </summary>
+    public static void EnsureFresh(Services services, params ResolvedTarget[] targets)
+    {
+        foreach (var group in targets
+                     .Where(t => t.Frame != null && t.Physical != null && !IsGame(services, t.Frame, t.Window))
+                     .GroupBy(t => t.Frame!.Id))
+        {
+            var frame = group.First().Frame!;
+            EnsureNoUserInputSince(frame, services.State);
+            var window = EnsureWindowUnmoved(services, frame);
+            if (frame.Thumbnail == null) continue;
+            var now = Recapture(frame, window);
+            var reason = PixelChange(frame.Thumbnail, now, frame.SourcePhysical, group.Select(t => t.Physical!.Value));
+            if (reason != null)
+            {
+                throw Stale(frame, "pixels_changed", $"the screen no longer matches it ({reason})");
+            }
+        }
+    }
+
+    /// <summary>
+    /// Null when a recapture still matches the frame; otherwise which limit was reached: the whole frame, the
+    /// 3x3 cells around a target, or a target's own cell. Pure; unit-tested.
+    /// </summary>
+    public static string? PixelChange(byte[] before, byte[] after, Rectangle source, IEnumerable<Point> targets)
+    {
+        if (before.Length != after.Length) return "the captured area changed size";
+        var global = ImageOps.ThumbnailMeanDifference(before, after);
+        if (global >= GlobalChangeLimit)
+        {
+            return $"mean change {global:0.#} of 255 across the image, limit {GlobalChangeLimit:0}";
+        }
+        foreach (var target in targets)
+        {
+            var (cx, cy) = ImageOps.ThumbnailCell(source, target);
+            var (neighborhood, cell) = ImageOps.ThumbnailDifferenceAt(before, after, cx, cy);
+            if (neighborhood >= NeighborhoodChangeLimit)
+            {
+                return $"mean change {neighborhood:0.#} around physical ({target.X},{target.Y}), limit {NeighborhoodChangeLimit:0}";
+            }
+            if (cell >= CellChangeLimit)
+            {
+                return $"change {cell} at physical ({target.X},{target.Y}), limit {CellChangeLimit}";
+            }
+        }
+        return null;
+    }
+
+    /// <summary>True when the user's last input is newer than the frame. Pure; unit-tested.</summary>
+    public static bool UserInputSince(long frameCreatedTick, long lastUserInputTick)
+        => lastUserInputTick != long.MinValue && lastUserInputTick > frameCreatedTick;
+
+    private static void EnsureNoUserInputSince(ImageFrame frame, SafetyState state)
+    {
+        if (!state.Config.StaleImageOnUserInput) return;
+        var last = state.LastUserInputTick;
+        if (!UserInputSince(frame.CreatedTick, last)) return;
+        throw Stale(frame, "user_input",
+            $"the user used the {state.LastUserInputKind ?? "mouse or keyboard"} {(last - frame.CreatedTick) / 1000.0:0.#} s after it was captured");
+    }
+
+    /// <summary>For a window frame: the window, still at the rectangle it had when captured. Null for screen frames.</summary>
+    private static WindowInfo? EnsureWindowUnmoved(Services services, ImageFrame frame)
+    {
+        if (string.IsNullOrEmpty(frame.WindowHandle)) return null;
+        var hwnd = services.Session.HwndForHandle(frame.WindowHandle);
+        var window = hwnd is { } h && Native.IsWindow(h) ? services.Session.TryGetWindowInfo(h) : null;
+        if (window == null)
+        {
+            throw Stale(frame, "window_closed", $"window {frame.WindowHandle} no longer exists");
+        }
+        if (frame.WindowRect is { } then && WindowRect(window.Hwnd) is { } now && now != then)
+        {
+            throw Stale(frame, "window_moved",
+                $"window {frame.WindowHandle} moved or was resized since it was captured ({then.X},{then.Y} {then.Width}x{then.Height} -> {now.X},{now.Y} {now.Width}x{now.Height})");
+        }
+        return window;
+    }
+
+    /// <summary>The frame's scope captured again the way it was captured the first time, as a thumbnail.</summary>
+    private static byte[] Recapture(ImageFrame frame, WindowInfo? window)
+    {
+        try
+        {
+            if (window == null)
+            {
+                var screen = ScreenCapture.Region(frame.SourcePhysical);
+                using (screen.Bitmap) return ImageOps.Thumbnail(screen.Bitmap);
+            }
+            var whole = ScreenCapture.Window(window);
+            using (whole.Bitmap)
+            {
+                if (whole.Physical == frame.SourcePhysical) return ImageOps.Thumbnail(whole.Bitmap);
+                if (frame.Kind != "zoom")
+                {
+                    throw Stale(frame, "window_moved", $"window {frame.WindowHandle} no longer covers the captured area");
+                }
+                var crop = ScreenCapture.Crop(whole, frame.SourcePhysical);
+                using (crop.Bitmap)
+                {
+                    if (crop.Physical != frame.SourcePhysical)
+                    {
+                        throw Stale(frame, "window_moved", $"window {frame.WindowHandle} no longer covers the captured area");
+                    }
+                    return ImageOps.Thumbnail(crop.Bitmap);
+                }
+            }
+        }
+        catch (ToolException ex) when (ex.Code != "stale_image")
+        {
+            throw Stale(frame, "not_capturable", $"its source can no longer be captured ({ex.Message})");
+        }
+    }
+
+    private static ToolException Stale(ImageFrame frame, string reason, string why) => new("stale_image",
+        $"Image {frame.Id} is out of date: {why}. No input was sent.",
+        "Take a fresh windows_screenshot and use x,y from that image, or act by ref/mark.")
+    {
+        Payload = new { image_id = frame.Id, reason }
+    };
+
+    private static bool IsGame(Services services, ImageFrame frame, WindowInfo window)
+        => frame.Game || services.Config.MatchGame(window) != null;
+
+    /// <summary>
+    /// The window an x,y on <paramref name="frame"/> is aimed at when the window drew the frame itself: the
+    /// image shows that window even while another one covers it, so the action belongs to it (the pointer
+    /// gate then brings it forward and refuses with <c>occluded</c> if the point stays covered) and never to
+    /// the window on top. Null for screen copies and when the window is gone.
+    /// </summary>
+    private static WindowInfo? CapturedWindow(Services services, ImageFrame frame)
+    {
+        if (!frame.RenderedByWindow || string.IsNullOrEmpty(frame.WindowHandle)) return null;
+        return services.Session.HwndForHandle(frame.WindowHandle) is { } hwnd && Native.IsWindow(hwnd)
+            ? services.Session.TryGetWindowInfo(hwnd)
+            : null;
+    }
+
+    /// <summary>GetWindowRect as a rectangle; null when the window is gone.</summary>
+    public static Rectangle? WindowRect(IntPtr hwnd)
+        => Native.GetWindowRect(hwnd, out var rect) ? rect.ToRectangle() : null;
 
     /// <summary>The top-level window under a physical point; the desktop shell counts as a window too.</summary>
     public static WindowInfo WindowAt(Services services, Point physical)

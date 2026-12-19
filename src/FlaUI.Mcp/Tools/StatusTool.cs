@@ -17,7 +17,8 @@ public sealed class StatusTool : ToolBase
     public override ToolKind Kind => ToolKind.Control;
 
     public override string Description =>
-        "Server status: yolo mode, kill-switch hotkey, current grants, whether the agent holds the control lock, " +
+        "Server status: yolo mode, kill switch (hotkey, whether this instance registered it, whether its keyboard " +
+        "hook watches for the chord), current grants, whether the agent holds the control lock, " +
         "whether the user is active, monitors (physical bounds, DPI scale) and the id of the latest image. Call it when a result is confusing.";
 
     public override object InputSchema => new { type = "object", properties = new { } };
@@ -28,6 +29,7 @@ public sealed class StatusTool : ToolBase
     {
         var last = _s.Frames.Last;
         var (marksWindow, marksImage, marks) = _s.Elements.CurrentMarks();
+        var kill = _s.Gate.KillSwitchStatus?.Invoke();
         return Task.FromResult(JsonResult(new
         {
             ok = true,
@@ -36,6 +38,10 @@ public sealed class StatusTool : ToolBase
                 version = new McpServerInfo().Version,
                 yolo = _s.Config.Yolo,
                 killSwitchHotkey = _s.Config.KillSwitchHotkey,
+                hotkeyRegistered = kill?.HotkeyRegistered,
+                killChordHook = kill?.KillChordHook,
+                killSwitchArmed = kill?.Armed,
+                hookReinstalls = kill?.HookReinstalls,
                 prompts = _s.Config.Prompts,
                 overlay = _s.Config.Overlay,
                 idleResumeSeconds = _s.Config.IdleResumeSeconds,

@@ -93,8 +93,8 @@ substring, or a process name. Targeting order everywhere: `ref` → `mark` → `
 | `windows_get_text` | Text content of an element, in an `<untrusted_screen_text>` block. | `ref` |
 | `windows_screenshot` | PNG of a window/monitor (or `monitor: "all"`); `marks: true` overlays numbered marks for interactive elements. Returns `image` mapping with `image_id`. | `window`, `monitor`, `marks` |
 | `windows_zoom` | Magnified crop around a point/region of the latest image; for small or dense areas. | `x`, `y`, `image_id`, `window` |
-| `windows_click` | Click via Invoke/Toggle/Selection patterns, else synthetic click at the clickable point. `count: 0` hovers. Mouse input refuses (`occluded`) when another app's window covers the target. | `ref` \| `mark` \| `x,y`(+`image_id`), `button`, `count` |
-| `windows_type` | Type text into an element (Value pattern / focus + keys). | `ref`, `text` |
+| `windows_click` | Click via Invoke/Toggle/Selection patterns, else a real click: an eased pointer move (50–150 ms, interruptible) and the press. `count: 0` hovers. Mouse input refuses (`occluded`) when another app's window covers the target; `x,y` refuses (`stale_image`) when its image is out of date. | `ref` \| `mark` \| `x,y`(+`image_id`), `button`, `count` |
+| `windows_type` | Type text into the focused element (or a ref it focuses first) as layout-independent Unicode input; stops with `focus_changed` if another element takes the focus. `mode: "keys"` uses the layout's virtual keys instead. | `ref`, `text`, `mode`, `submit` |
 | `windows_fill` | Clear and fill a field. | `ref`, `value` |
 | `windows_key` (alias `windows_send_keys`) | Key presses/chords to the focused element, e.g. `["Ctrl+S", "Enter"]`. | `chord`, `keys` |
 | `windows_scroll` | Scroll at a target. | `ref` \| `x,y`, direction/amount |
@@ -112,7 +112,7 @@ substring, or a process name. Targeting order everywhere: `ref` → `mark` → `
 | `windows_list_access` | Current grants and control lock state. | — |
 | `windows_release` | Drop grants and the control lock when done. | — |
 | `windows_resume` | Clear the user-active pause once the user says go ahead. | — |
-| `windows_status` | Server/safety status: mode, hotkey, grants, audit dir. | — |
+| `windows_status` | Server/safety status: mode, kill switch (`hotkeyRegistered`, `killChordHook`, `killSwitchArmed`), grants, audit dir. | — |
 
 ## Game mode
 
@@ -200,6 +200,69 @@ new screenshot" as the remedy. On multi-monitor setups (e.g. monitor 2 at negati
 y), windows carry their monitor id; screenshots never span monitors unless you ask
 for `monitor: "all"`.
 
+### Freshness gate (`stale_image`)
+
+An `x,y` is only as good as the image it came from. Before a click, hover, drag or
+wheel scroll on an `x,y` target sends anything, the server checks the image and
+returns `stale_image` (take a fresh `windows_screenshot`) when:
+
+1. **the user used the mouse or keyboard after the image was captured** (config
+   `staleImageOnUserInput`, on by default and also in YOLO mode);
+2. **the captured window moved or was resized** since the capture;
+3. **the screen changed.** Every image keeps a 64×40 grayscale thumbnail of its
+   source. The same area is captured again and compared: stale when the mean
+   difference over the whole image is ≥ 12 (of 255), ≥ 24 over the 3×3 cells around
+   the target, or ≥ 80 in the target's own cell. A drag checks both endpoints.
+
+A window capture (`method: "printwindow"`) shows its window even while another one
+covers it, so an `x,y` on such an image belongs to that window: the server brings it
+forward before sending input and returns `occluded` if the point stays covered. It
+never clicks the window that happens to lie on top. On a monitor or region capture
+the image shows what is on top, and that is what receives the input.
+
+`data.reason` says which (`user_input`, `window_moved`, `window_closed`,
+`pixels_changed`, `not_capturable`). Refs and marks resolve to live elements and are
+never stale this way; game windows are exempt. Each `windows_batch` step is checked
+on its own, so put a screenshot step before `x,y` steps that follow screen changes.
+The pixel check cannot see a change smaller than its limits or one that happens
+after it ran, and unrelated motion on a monitor capture (a playing video) can trip
+the whole-image limit: capture the window instead of the monitor.
+
+The first action result after the user touched the mouse or keyboard carries
+`userInputSinceObservation: true` (once, until the next snapshot, screenshot or
+zoom): what the model last saw may no longer be on screen.
+
+## Input
+
+All synthetic input goes through one `SendInput` wrapper (`Core/Injector.cs`), and
+every event carries a fixed signature in `dwExtraInfo`.
+
+- **Pointer.** Moves follow a cubic ease-in-out path, 50–150 ms depending on the
+  distance in DPI-independent pixels, one absolute move about every 8 ms.
+  Cancellation, the kill switch and user activity are checked before every step; a
+  drag's `steps` moves are paced the same way. The press travels in the same input
+  batch as a final move, so a click lands on its point even while the mouse is being
+  moved. (The FlaUI pointer move this replaced took a median of 1.8 s per mouse
+  click and 7.9 s per drag in this machine's audit log.)
+- **Typing.** `windows_type` sends Unicode packets (`KEYEVENTF_UNICODE`), so text
+  does not depend on the keyboard layout or an input method: no AltGr combinations
+  that fire shortcuts, emoji and combining marks intact. Text goes out in chunks of
+  whole text elements, at most 16 UTF-16 units; `\n`/`\r\n` are sent as Enter and
+  `\t` as Tab. Before every chunk the server checks cancellation, user activity, the
+  foreground window and that the focused element (UIA RuntimeId) is still the same;
+  if not it stops with `focus_changed`, which names the newly focused element and
+  reports `data.typed`. After an Enter or Tab it sent itself, the element that then
+  has the focus becomes the reference.
+  Unicode packets are sent one per `SendInput` call, 15 ms apart (about 65
+  characters a second). A burst is not safe: Windows 11 Notepad resolves a packet's
+  character late and turns `hello from mcp` into `hello pppppppp`. For long text use
+  `windows_fill` or a clipboard paste.
+- **`mode: "keys"`** types through the virtual keys the current layout maps each
+  character to (with Shift/Ctrl/Alt as that mapping requires). It is not paced and
+  is the fallback for an application that ignores Unicode packets.
+- **Held input** (chords, drags, clicks) is a stack: the kill switch, a timeout or
+  an aborted move releases it in reverse press order.
+
 ## Configuration
 
 `config.json` lives at `%LOCALAPPDATA%\WindowsComputerUse\config.json`
@@ -218,10 +281,11 @@ CLI flags and environment variables override the file.
 | `maxScreenshotEdge` | `1568` | Screenshot long-edge downscale target. | `--max-edge N` |
 | `snapshotMaxChars` | `24000` | Snapshot output cap (~4 chars/token). | — |
 | `snapshotMaxNodes` | `600` | Snapshot node cap after pruning. | — |
-| `killSwitchHotkey` | `ctrl+alt+pause` | Kill-switch hotkey (RegisterHotKey syntax). | `--hotkey` |
+| `killSwitchHotkey` | `ctrl+alt+pause` | Kill-switch chord (modifiers + one key). Watched by every instance's keyboard hook and registered as a system hotkey by the first. | `--hotkey` |
 | `idleResumeSeconds` | `3.0` | Idle seconds after user input before actions may resume. | — |
 | `userInputMouseDeadZonePx` | `4` | Mouse jitter below this many px is ignored. | — |
 | `userActiveWaitMs` | `8000` | How long an action waits for idle before returning `user_active`. | — |
+| `staleImageOnUserInput` | `true` | `x,y` actions return `stale_image` when the user touched mouse/keyboard after the screenshot. `false` keeps only the window-moved and pixel checks. | — |
 | `overlay` | `true` | "Agent is driving" topmost overlay while control is held. | `--no-overlay` / `WINDOWS_MCP_NO_OVERLAY` |
 | `prompts` | `"dialog"` | Approval surface: `"dialog"` (topmost window) or `"deny"` (headless: all requests refused). | `--prompts dialog\|deny` / `WINDOWS_MCP_PROMPTS` |
 | `promptTimeoutSeconds` | `60` | Human answer window for dialogs. | — |
@@ -251,10 +315,27 @@ use an isolated account or machine when that distinction matters.
   `ctx.abort()` — the current agent turn stops — plus a user warning and a next-turn
   note telling the model to stop. Configured allowlist control is downgraded to view
   for this server session; the config file itself is not rewritten.
-- **User input wins.** Non-injected mouse/keyboard activity pauses injection until
-  the user has been idle `idleResumeSeconds`. Typing checks between characters;
-  drag and chord holds use short polling intervals (up to 25 ms requested; OS
-  scheduling can add latency) and release input before yielding.
+  The chord has two paths, and one press fires once:
+  - **Keyboard hook (every instance).** Each server's low-level keyboard hook follows
+    the user's key state and fires when the chord's key goes down with its modifiers
+    held (extra modifiers do not prevent it). Hooks are not exclusive, so every
+    running instance reacts. `windows_status` reports `killChordHook: "active"`.
+  - **System hotkey (one instance).** `RegisterHotKey` has one owner system-wide, so
+    only the instance that started first holds it (`hotkeyRegistered`). It is kept
+    because a registered hotkey still fires while an elevated window has the
+    keyboard, where a non-elevated hook sees nothing.
+
+  With Ctrl held, the Pause and ScrollLock keys report as Break (`VK_CANCEL`), so
+  both forms are accepted for chords such as the default.
+- **User input wins.** The user's mouse/keyboard activity pauses injection until
+  the user has been idle `idleResumeSeconds`. An event is the server's own only when
+  Windows flags it injected **and** it carries the server's signature; injected input
+  without the signature (remote-control tools, key remappers, other automation)
+  counts as the user. Pointer moves check before every step, typing between text
+  elements; drag and chord holds use short polling intervals (up to 25 ms requested;
+  OS scheduling can add latency) and release input before yielding.
+- **Stale coordinates.** `x,y` actions are refused (`stale_image`) when the image
+  they came from is out of date; see the freshness gate above.
 - **Overlay.** A topmost "agent is driving" frame while the control lock is held; it
   is excluded from captures.
 - **Untrusted screen text.** Content is delimited with `<untrusted_screen_text>`;
@@ -278,8 +359,10 @@ use an isolated account or machine when that distinction matters.
 
 **What YOLO turns off:** access prompts (every app auto-granted `control`, blocked
 apps included), confirmation gates, the user-input pause, and the password-field
-guard. **What stays on:** the kill switch, focus safety, stale-ref checks, the audit
-log, and the overlay (disable the overlay separately with `--no-overlay`).
+guard. **What stays on:** the kill switch, focus safety (`focus_lost`,
+`focus_changed`), stale-ref checks, the `stale_image` gate including its user-input
+condition (turn only that condition off with `staleImageOnUserInput: false`), the
+audit log, and the overlay (disable the overlay separately with `--no-overlay`).
 
 ## Platform notes
 
@@ -308,9 +391,22 @@ log, and the overlay (disable the overlay separately with `--no-overlay`).
 - Windows Sandbox / separate-user isolation: scripts are provided under
   [`sandbox/`](sandbox/README.md) but are **not verified** on the development machine.
 - Integration tests need an interactive desktop session; CI runs unit tests only.
-- Physical human-input validation remains manual. Automated tests exercise the
-  user-active state transition; OS-injected mouse/keyboard events are intentionally
-  ignored by the low-level hooks, including inputs from some remote-control tools.
+- Physical human-input validation remains manual. Automated tests inject the kill
+  chord and other keys without the server's signature, which the hooks treat exactly
+  like hardware input; a physical press of `Ctrl+Alt+Pause` is not part of any test.
+- Low-level hooks of a non-elevated server see nothing while an elevated window has
+  the keyboard: user activity is not detected there, and the kill chord only reaches
+  the instance that owns the system hotkey. Windows also removes a hook whose thread
+  answered too slowly; a watchdog reinstalls hooks that stop seeing input
+  (`hookReinstalls` in `windows_status`).
+- Unicode typing is paced at 15 ms per character. That gap is what Windows 11 Notepad
+  (11.2609) needed here; an application that resolves input even later can still
+  garble text. Verify what arrived, and use `mode: "keys"`, `windows_fill` or the
+  clipboard when it matters.
+- `focus_changed` is detected between chunks of up to 16 characters, so the rest of
+  the chunk in flight reaches the newly focused element. Applications that swap in
+  an editor on the first keystroke (a spreadsheet cell) trigger it by design:
+  continue with the remaining text.
 - Shell surfaces are partial. The taskbar is listed, but an auto-hidden Windows 11
   taskbar exposed only two nodes on the development machine; use `windows_launch` /
   `windows_focus` instead of taskbar buttons, and a monitor screenshot with `x,y`
@@ -327,10 +423,13 @@ log, and the overlay (disable the overlay separately with `--no-overlay`).
 | `stale_ref` repeatedly | The UI is changing under you; take a fresh `windows_snapshot` and use the new refs. |
 | `occluded` | Another window covers the element even after the server brought its window forward (usually a topmost window). No input was sent: move or close the covering window, or snapshot it if it is the popup you wanted. |
 | Right-click menu missing from the snapshot | Classic menus the window does not own are separate windows: the snapshot header lists them under `popup_menus`; `windows_list_windows` shows them as `(popup menu)`. Snapshot that handle. |
-| `bad_coordinates` | Your `x,y` predates the latest image; take a new screenshot (or pass the right `image_id`). |
+| `bad_coordinates` | Your `x,y` lies outside the image it refers to; take a new screenshot (or pass the right `image_id`). |
+| `stale_image` | The image your `x,y` came from is out of date (`data.reason`); take a new `windows_screenshot` and use its coordinates, or act by ref/mark. If the user is working on the same machine and every `x,y` action is refused for `user_input`, set `staleImageOnUserInput: false`. |
+| `focus_changed` | Keyboard focus moved to another element while typing. `data.typed` characters were sent; snapshot, then continue with the rest or refocus the intended field. |
+| Typed text arrives garbled or incomplete | The application resolves Unicode input too late or ignores it; retry with `mode: "keys"`, or use `windows_fill` / a clipboard paste. |
 | `user_active` loops | The human is typing/moving the mouse; wait, or ask them to stop touching the machine. |
 | `needs_user_confirmation` never resolves | A topmost dialog is waiting on the desktop; tell the user to answer it. |
-| Kill switch does not register | The hotkey is taken (`registered=false` in the stderr banner and audit log); pick another with `--hotkey`. |
+| `hotkeyRegistered: false` | Another process, usually an earlier instance of this server, owns the system hotkey. The keyboard-hook path still stops this instance (`killChordHook: "active"`, `killSwitchArmed: true`). Only if `killSwitchArmed` is false is there no kill switch: check `killSwitchHotkey` and the stderr banner. |
 | Blank screenshots | The app renders via DirectX/hardware overlay; try `windows_snapshot` instead, or focus the window first. |
 | Filename looks changed but Save uses its old name | Some common-dialog providers display a UIA-set value without committing it. Focus the filename ref, use `windows_key` Ctrl+A and `windows_type`, then confirm and verify the resulting file. |
 | Server blocked from automating your terminal | That is `blockHarnessTerminal`; launch omp from a different terminal than the one you want automated, or set it to `false` deliberately. |
@@ -346,13 +445,15 @@ dotnet test tests/FlaUI.Mcp.IntegrationTests  # needs an interactive desktop ses
 ## Verification
 
 ```powershell
-./scripts/run-acceptance.ps1              # build, unit tests, sequential desktop M1–M6
+./scripts/run-acceptance.ps1              # build, unit tests, sequential desktop M1–M7
 ./scripts/run-acceptance.ps1 -Milestone M2
 ```
 
 Desktop scenarios cover Calculator refs, Notepad File → Save as, the Settings
 snapshot budget, screenshot-coordinate hits, Settings/Electron marks, Explorer's
-create/rename/clipboard/drag batch, and safety refusal/cancellation paths.
+create/rename/clipboard/drag batch, safety refusal/cancellation paths, and (M7) the
+injector: x,y click speed and accuracy, `stale_image` per batch step, Unicode and
+key-mode typing, `focus_changed`, and the kill chord reaching two hook instances.
 The snapshot body budget is 24,000 characters (roughly 6,000 tokens, a heuristic
 rather than tokenizer accounting), with a 600-node cap and explicit truncation.
 

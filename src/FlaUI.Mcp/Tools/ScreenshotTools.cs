@@ -128,6 +128,7 @@ public sealed class ScreenshotTool : ToolBase
 
     public override string Name => "windows_screenshot";
     public override ToolKind Kind => ToolKind.Perception;
+    public override bool ObservesScreen => true;
 
     public override string Description =>
         "Capture pixels and get a PNG plus a coordinate mapping (image_id): every later x,y you pass to action tools " +
@@ -186,6 +187,11 @@ public sealed class ScreenshotTool : ToolBase
         var monitorSpec = GetStringArgument(arguments, "monitor");
         var region = ParseRegion(arguments);
 
+        // Taken before the pixels are read: anything the user does from here on is newer than the frame.
+        var capturedTick = Environment.TickCount64;
+        Rectangle? windowRect = null;
+        var game = false;
+        byte[] thumbnail;
         ScreenCapture.Captured captured;
         if (windowSpec != null)
         {
@@ -199,6 +205,9 @@ public sealed class ScreenshotTool : ToolBase
             physical = captured.Physical;
             monitorId = Monitors.ForWindow(window.Hwnd)?.Id ?? 0;
             frameWindow = window.Handle;
+            game = _s.Config.MatchGame(window) != null;
+            windowRect = TargetResolver.WindowRect(window.Hwnd);
+            thumbnail = ImageOps.Thumbnail(captured.Bitmap);
             if (captured.Method is ("bitblt-fallback" or GameCapture.Method) && !_s.Config.IsBlockedAppsAllowed)
             {
                 // PrintWindow failed, so the pixels are a screen copy that may show overlapping blocked apps.
@@ -253,6 +262,8 @@ public sealed class ScreenshotTool : ToolBase
                 monitorId = monitor.Id;
             }
 
+            // Before redaction, so the freshness gate compares like with like when it recaptures.
+            thumbnail = ImageOps.Thumbnail(captured.Bitmap);
             if (!_s.Config.IsBlockedAppsAllowed)
             {
                 redacted = ScreenshotTools.RedactBlocked(_s, captured.Bitmap, physical);
@@ -272,7 +283,11 @@ public sealed class ScreenshotTool : ToolBase
 
         var (image, scale) = ImageOps.FitLongEdge(captured.Bitmap, maxEdge);
         var frame = new ImageFrame(_s.Frames.NextId("screenshot"), "screenshot", physical, image.Width, image.Height,
-            scale, monitorId, frameWindow, DateTime.UtcNow);
+            scale, monitorId, frameWindow, DateTime.UtcNow)
+        {
+            CreatedTick = capturedTick, WindowRect = windowRect, Thumbnail = thumbnail, Game = game,
+            RenderedByWindow = captured.Method == ScreenCapture.WindowMethod
+        };
         try
         {
             Dictionary<int, string>? map = null;
@@ -373,6 +388,7 @@ public sealed class ZoomTool : ToolBase
 
     public override string Name => "windows_zoom";
     public override ToolKind Kind => ToolKind.Perception;
+    public override bool ObservesScreen => true;
 
     public override string Description =>
         "Zoom into a previous image for a closer look and get fresh pixels: pass x,y,width,height in pixels of image_id " +
@@ -475,10 +491,21 @@ public sealed class ZoomTool : ToolBase
         }
 
         List<object> redacted = new();
+        var capturedTick = Environment.TickCount64;
+        byte[] thumbnail;
         ScreenCapture.Captured captured;
         if (sourceWindow != null)
         {
-            captured = ScreenCapture.Crop(GameCapture.TryClientArea(_s.Config, sourceWindow) ?? ScreenCapture.Window(sourceWindow), physical);
+            var whole = GameCapture.TryClientArea(_s.Config, sourceWindow) ?? ScreenCapture.Window(sourceWindow);
+            try
+            {
+                captured = ScreenCapture.Crop(whole, physical);
+            }
+            finally
+            {
+                whole.Bitmap.Dispose();
+            }
+            thumbnail = ImageOps.Thumbnail(captured.Bitmap);
             if (captured.Method is ("bitblt-fallback" or GameCapture.Method) && !_s.Config.IsBlockedAppsAllowed)
             {
                 // PrintWindow failed, so the pixels are a screen copy that may show overlapping blocked apps.
@@ -488,6 +515,7 @@ public sealed class ZoomTool : ToolBase
         else
         {
             captured = ScreenCapture.Region(physical);
+            thumbnail = ImageOps.Thumbnail(captured.Bitmap);
             if (!_s.Config.IsBlockedAppsAllowed)
             {
                 ScreenshotTools.RedactBlocked(_s, captured.Bitmap, physical);
@@ -518,7 +546,14 @@ public sealed class ZoomTool : ToolBase
         var (image, appliedScale) = ImageOps.ScaleTo(captured.Bitmap, scale);
         var zoomFrame = new ImageFrame(_s.Frames.NextId("zoom"), "zoom", captured.Physical, image.Width, image.Height,
             appliedScale, Monitors.For(captured.Physical)?.Id ?? 0,
-            refMeta?.WindowHandle ?? frame.WindowHandle, DateTime.UtcNow);
+            refMeta?.WindowHandle ?? frame.WindowHandle, DateTime.UtcNow)
+        {
+            CreatedTick = capturedTick,
+            WindowRect = sourceWindow == null ? null : TargetResolver.WindowRect(sourceWindow.Hwnd),
+            Thumbnail = thumbnail,
+            Game = sourceWindow != null && _s.Config.MatchGame(sourceWindow) != null,
+            RenderedByWindow = captured.Method == ScreenCapture.WindowMethod
+        };
         try
         {
             Dictionary<int, string>? map = null;

@@ -7,11 +7,14 @@ using PlaywrightWindows.Mcp.Core;
 namespace PlaywrightWindows.Mcp.Tools;
 
 /// <summary>
-/// Drag & drop between two targets (ref/mark/x,y each): mouse down, optional hold, interpolated moves with
-/// ~15 ms pacing, release. Held through HeldInput; releases the button on any failure or cancellation.
+/// Drag & drop between two targets (ref/mark/x,y each): eased move to the start, mouse down, optional hold,
+/// <c>steps</c> eased moves about 8 ms apart, a short dwell on the destination, release. Held through
+/// HeldInput; releases the button on any failure, cancellation or user activity.
 /// </summary>
 public sealed class DragTool : ToolBase
 {
+    private const int DropDwellMs = 40;
+
     private readonly Services _s;
 
     public DragTool(Services services)
@@ -29,7 +32,7 @@ public sealed class DragTool : ToolBase
         "mouse-down before moving, default 150 — Explorer needs it), modifiers [ctrl,shift,alt,win] (e.g. " +
         "[\"ctrl\"] to copy). Both endpoint windows need control access; the drag is refused before any input if " +
         "either is ungranted or blocked. The mouse button is released even when the drag fails or is cancelled. " +
-        "Returns the physical from/to points used.";
+        "x,y endpoints fail with stale_image when their image is out of date. Returns the physical from/to points used.";
 
     public override object InputSchema => new
     {
@@ -101,6 +104,7 @@ public sealed class DragTool : ToolBase
         ctx.ThrowIfCancelled();
         await ctx.Gate.EnsureControlAsync(toTarget.Window, ctx);
         ctx.ThrowIfCancelled();
+        TargetResolver.EnsureFresh(_s, fromTarget, toTarget);
 
         // Both endpoints must be the topmost window at their point; re-check the source without
         // activation in case bringing the destination forward covered it.
@@ -108,7 +112,7 @@ public sealed class DragTool : ToolBase
         ctx.Gate.EnsurePointerTarget(toTarget.Window, toPoint);
         ctx.Gate.EnsurePointerTarget(fromTarget.Window, fromPoint, activate: false);
 
-        Mouse.MoveTo(fromPoint);
+        Injector.MoveTo(fromPoint, () => ctx.Gate.ThrowIfUserActive("the pointer move", ctx));
         var down = false;
         try
         {
@@ -116,7 +120,7 @@ public sealed class DragTool : ToolBase
             {
                 HeldInput.Press(mod, ctx.Cancel);
             }
-            HeldInput.MouseDown(button, ctx.Cancel);
+            HeldInput.MouseDown(button, ctx.Cancel, fromPoint);
             down = true;
             // Poll during the hold and release before yielding. Use an elapsed-time deadline
             // rather than summing requested delays, which accumulate Windows timer drift.
@@ -128,21 +132,12 @@ public sealed class DragTool : ToolBase
                 await Task.Delay((int)Math.Min(25, remaining), ctx.Cancel);
                 ctx.Gate.ThrowIfUserActive("the drag hold", ctx);
             }
-            for (var i = 1; i <= steps; i++)
-            {
-                var t = (double)i / steps;
-                var pt = new Point(
-                    fromPoint.X + (int)Math.Round((toPoint.X - fromPoint.X) * t),
-                    fromPoint.Y + (int)Math.Round((toPoint.Y - fromPoint.Y) * t));
-                Mouse.MoveTo(pt);
-                if (i < steps)
-                {
-                    await Task.Delay(15, ctx.Cancel);
-                    ctx.Gate.ThrowIfUserActive("the drag move", ctx);
-                }
-                ctx.ThrowIfCancelled();
-            }
-            HeldInput.MouseUp(button);
+            Injector.MoveTo(toPoint, () => ctx.Gate.ThrowIfUserActive("the drag move", ctx), steps);
+            // Drop targets decide on the mouse-move they have processed, not on the button-up: let the
+            // destination see the pointer before it is released.
+            await Task.Delay(DropDwellMs, ctx.Cancel);
+            ctx.Gate.ThrowIfUserActive("the drag move", ctx);
+            HeldInput.MouseUp(button, toPoint);
             down = false;
         }
         catch
@@ -160,6 +155,8 @@ public sealed class DragTool : ToolBase
                 HeldInput.Release(modifiers[i]);
             }
         }
+
+        await Task.Delay(ClickTool.SettleMs, ctx.Cancel);
 
         return JsonResult(new
         {

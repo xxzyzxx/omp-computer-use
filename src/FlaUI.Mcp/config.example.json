@@ -22,7 +22,9 @@
   "snapshotMaxChars": 24000,
   "snapshotMaxNodes": 600,
 
-  // Kill switch (RegisterHotKey): aborts batches, releases held input, revokes control grants, halts the agent turn.
+  // Kill switch: aborts batches, releases held input, revokes control grants, halts the agent turn. Every
+  // server instance watches for the chord through its keyboard hook; the instance that started first also
+  // owns it as a system hotkey (RegisterHotKey), which keeps working while an elevated window has the keyboard.
   "killSwitchHotkey": "ctrl+alt+pause",
 
   // User input wins: after real mouse/keyboard input, actions pause until this many idle seconds pass.
@@ -30,6 +32,9 @@
   "userInputMouseDeadZonePx": 4,
   // How long an action waits for idle before returning status=user_active (ms).
   "userActiveWaitMs": 8000,
+  // x,y actions return stale_image when the user touched mouse/keyboard after the screenshot the coordinates
+  // came from. Applies in YOLO mode too. false keeps only the window-moved and pixel-changed checks.
+  "staleImageOnUserInput": true,
 
   // Always-on-top click-through "agent is driving" frame + badge while the control lock is held. Also: --no-overlay.
   "overlay": true,

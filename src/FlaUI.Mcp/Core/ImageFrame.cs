@@ -21,6 +21,28 @@ public sealed record ImageFrame(
     string? WindowHandle,
     DateTime CreatedAt)
 {
+    /// <summary>Environment.TickCount64 just before the pixels were read; compared with the user-input clock.</summary>
+    public long CreatedTick { get; init; } = Environment.TickCount64;
+
+    /// <summary>GetWindowRect of the captured window at capture time; null for monitor and region frames.</summary>
+    public Rectangle? WindowRect { get; init; }
+
+    /// <summary>
+    /// <see cref="ImageOps.Thumbnail"/> of <see cref="SourcePhysical"/> at capture time (before redaction and
+    /// marks). The freshness gate recaptures the same scope and compares; null disables the pixel check.
+    /// </summary>
+    public byte[]? Thumbnail { get; init; }
+
+    /// <summary>Captured from a game window (config gameProfiles): the freshness gate does not apply.</summary>
+    public bool Game { get; init; }
+
+    /// <summary>
+    /// The pixels were drawn by the window itself (PrintWindow), so the image shows <see cref="WindowHandle"/>
+    /// even where another window covers it on screen. An x,y on such a frame is aimed at that window, never
+    /// at whatever lies on top of it. False for screen copies, which show the top window anyway.
+    /// </summary>
+    public bool RenderedByWindow { get; init; }
+
     public Point ToPhysical(double x, double y)
     {
         var px = SourcePhysical.X + x / Scale;
@@ -176,6 +198,94 @@ public static class ImageOps
     }
 
     public static string Sha256Hex(byte[] data) => Convert.ToHexString(SHA256.HashData(data)).ToLowerInvariant();
+
+    public const int ThumbnailWidth = 64, ThumbnailHeight = 40;
+
+    /// <summary>
+    /// A 64x40 grayscale thumbnail, one byte per cell, rows top to bottom. Each cell is the mean luminance of
+    /// every pixel it covers, so a change anywhere in the cell moves it; alpha is ignored (PrintWindow output
+    /// has none).
+    /// </summary>
+    public static byte[] Thumbnail(Bitmap bitmap)
+    {
+        var thumbnail = new byte[ThumbnailWidth * ThumbnailHeight];
+        int w = bitmap.Width, h = bitmap.Height;
+        if (w <= 0 || h <= 0) return thumbnail;
+        var data = bitmap.LockBits(new Rectangle(0, 0, w, h), ImageLockMode.ReadOnly, PixelFormat.Format32bppArgb);
+        try
+        {
+            unsafe
+            {
+                for (var cy = 0; cy < ThumbnailHeight; cy++)
+                {
+                    var y0 = cy * h / ThumbnailHeight;
+                    var y1 = Math.Min(h, Math.Max(y0 + 1, (cy + 1) * h / ThumbnailHeight));
+                    y0 = Math.Min(y0, h - 1);
+                    for (var cx = 0; cx < ThumbnailWidth; cx++)
+                    {
+                        var x0 = cx * w / ThumbnailWidth;
+                        var x1 = Math.Min(w, Math.Max(x0 + 1, (cx + 1) * w / ThumbnailWidth));
+                        x0 = Math.Min(x0, w - 1);
+                        long sum = 0;
+                        for (var y = y0; y < y1; y++)
+                        {
+                            var p = (byte*)data.Scan0 + (long)y * data.Stride + x0 * 4;
+                            for (var x = x0; x < x1; x++, p += 4)
+                            {
+                                sum += p[0] * 29 + p[1] * 150 + p[2] * 77; // B, G, R
+                            }
+                        }
+                        var count = (long)Math.Max(1, y1 - y0) * Math.Max(1, x1 - x0);
+                        thumbnail[cy * ThumbnailWidth + cx] = (byte)(sum / (count * 256));
+                    }
+                }
+            }
+        }
+        finally
+        {
+            bitmap.UnlockBits(data);
+        }
+        return thumbnail;
+    }
+
+    /// <summary>The thumbnail cell that covers a physical point of the frame's source rectangle.</summary>
+    public static (int X, int Y) ThumbnailCell(Rectangle source, Point physical)
+    {
+        var x = source.Width <= 0 ? 0 : (int)((long)(physical.X - source.X) * ThumbnailWidth / source.Width);
+        var y = source.Height <= 0 ? 0 : (int)((long)(physical.Y - source.Y) * ThumbnailHeight / source.Height);
+        return (Math.Clamp(x, 0, ThumbnailWidth - 1), Math.Clamp(y, 0, ThumbnailHeight - 1));
+    }
+
+    /// <summary>Mean absolute difference of two thumbnails over every cell, on the 0-255 scale.</summary>
+    public static double ThumbnailMeanDifference(byte[] before, byte[] after)
+    {
+        long sum = 0;
+        for (var i = 0; i < before.Length; i++)
+        {
+            sum += Math.Abs(before[i] - after[i]);
+        }
+        return (double)sum / before.Length;
+    }
+
+    /// <summary>
+    /// Difference at one cell: the cell itself and the mean over its 3x3 neighbourhood (clipped at the edges).
+    /// </summary>
+    public static (double Neighborhood, int Cell) ThumbnailDifferenceAt(byte[] before, byte[] after, int cellX, int cellY)
+    {
+        long sum = 0;
+        var count = 0;
+        for (var y = Math.Max(0, cellY - 1); y <= Math.Min(ThumbnailHeight - 1, cellY + 1); y++)
+        {
+            for (var x = Math.Max(0, cellX - 1); x <= Math.Min(ThumbnailWidth - 1, cellX + 1); x++)
+            {
+                var i = y * ThumbnailWidth + x;
+                sum += Math.Abs(before[i] - after[i]);
+                count++;
+            }
+        }
+        var center = cellY * ThumbnailWidth + cellX;
+        return ((double)sum / count, Math.Abs(before[center] - after[center]));
+    }
 
     /// <summary>Fraction of sampled pixels that differ by more than a small threshold (0..1). Images must match in size.</summary>
     public static double DifferenceRatio(Bitmap a, Bitmap b, int threshold = 24)
