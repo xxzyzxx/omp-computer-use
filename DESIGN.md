@@ -1,4 +1,4 @@
-# Design notes — Windows computer-use MCP (0.3.0)
+# Design notes — Windows computer-use MCP (0.4.0)
 
 Decisions and deviations from the obvious implementation, with reasons. The tool
 surface and config keys are documented in the README; this file explains the *why*.
