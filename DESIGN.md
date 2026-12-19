@@ -201,6 +201,42 @@ Remote-session software (Parsec, RDP, cloud gaming overlays) injects its own inp
 and scaling layers; guaranteeing correct coordinates and hotkey delivery across them
 is out of scope. Works-with-your-luck, unsupported.
 
+## Two projects: the core library and the server
+
+`src/FlaUI.Mcp.Core` (assembly `FlaUI.Mcp.Core`) holds what a host without MCP and
+without UI Automation needs to see and drive a window safely: capture and pixels
+(`ScreenCapture`, `GameCapture`, `Monitors`, `ImageFrame.cs`, the pure settle logic
+`ScreenSettle`/`SettleTracker`/`ScreenChange`), input (`Injector`, `HeldInput`,
+`KeyChords`, `ScanCodes`, `GameInput`, `GameSequence`, `GameProfiles`,
+`GameProcessTracker`, `WindowActivation`), the safety primitives (`InputWatchdog`,
+`InputWatchdogProcess`, `KillSwitch`, `InputMonitor`, `SafetyState`, `HotkeyParser`,
+`AuditLog`) and what they need (`Native`, `WindowInfo`, `ServerConfig`, `UiThread`,
+`ToolException`, `TextLimit`). `src/FlaUI.Mcp` is the MCP server executable and
+references it: protocol, registry and tools, everything that touches UI Automation
+(`SessionManager`, `SnapshotBuilder`, `ElementRegistry`, `TargetResolver`,
+`SettleProbe`), `AccessPolicy` and `SafetyGate`, the dialogs and overlay, and
+`AgentInstructions`.
+
+The rule: a type belongs in the core when a window-driving host without MCP needs it
+and it depends on neither the MCP layer nor UI Automation; FlaUI.Core is referenced
+there only for `VirtualKeyShort` and `MouseButton`. The core never references the
+server, and nothing is copied: where a core type reached into the server it was cut at
+a seam. `AuditLog` takes the serializer options for event details in its constructor
+and the server builds the tool-call record (`ToolAudit.Record`) and appends it with
+`AuditLog.Write`; `ScreenChange` shortens window titles with `TextLimit.Truncate`
+(formerly `TargetResolver.Truncate`); `SettleProbe`, which needs UI Automation
+structure events and the session's window lookup, was split off `ScreenSettle.cs` and
+stayed in the server.
+The freshness gate's patch and pixel comparisons are still static members of
+`TargetResolver`, where the unit tests call them. Namespaces did not change.
+
+Why: a second executable, a game-loop driver that talks to a local model directly,
+will join this solution. It needs capture, input, game input, held-input tracking, the
+held-input watchdog, the kill switch and the user-input monitor, and must share them
+rather than carry a copy: a fix to stuck-key release or to the stop chord that reaches
+only one copy is a safety defect. The watchdog stays "this executable with a hidden
+argument": the server branches to `InputWatchdogProcess.Run` on `--input-watchdog`.
+
 ## Build process: parallel slices, sequential verification
 
 0.3.0 was built as parallel slices (perception, screenshot, actions, safety, harness

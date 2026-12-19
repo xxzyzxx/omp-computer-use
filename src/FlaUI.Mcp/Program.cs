@@ -21,7 +21,7 @@ foreach (var note in startup.Notes)
 var watchdog = config.InputWatchdog && Environment.ProcessPath is { } executable ? new InputWatchdog(executable) : null;
 InputWatchdog.Current = watchdog;
 
-using var audit = new AuditLog(config.AuditDir);
+using var audit = new AuditLog(config.AuditDir, McpProtocol.JsonOptions);
 using var ui = new UiThread();
 var state = new SafetyState(config);
 var policy = new AccessPolicy(config);

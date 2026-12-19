@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+- **Source layout: the pixel, input and safety core is its own library.** Screen capture, input injection, game input, held-input tracking, the held-input watchdog, the kill switch, the user-input monitor and the audit log moved from `src/FlaUI.Mcp` into the new class library `src/FlaUI.Mcp.Core` (no MCP layer, no UI Automation), which the server references, so a second executable can share them instead of copying them. No tool, result, message, config key or default changed; publishing the server includes the library.
+
 ## [0.4.0] - 2026-12-19
 
 ### Added

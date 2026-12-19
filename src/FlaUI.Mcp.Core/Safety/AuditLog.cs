@@ -2,7 +2,6 @@ using System.Buffers;
 using System.Security.AccessControl;
 using System.Text.Json;
 using System.Text.Json.Nodes;
-using PlaywrightWindows.Mcp.Core;
 
 namespace PlaywrightWindows.Mcp.Safety;
 
@@ -10,12 +9,14 @@ namespace PlaywrightWindows.Mcp.Safety;
 /// Append-only JSONL audit log, one file per day: timestamp, tool, target app, arguments with typed text
 /// redacted, result summary and the SHA-256 of any screenshot returned. <c>scripts/replay-audit.ps1</c> renders it.
 /// Every running server instance appends to the same file, so a record is written whole or not at all: see
-/// <see cref="OpenForAppend"/>.
+/// <see cref="OpenForAppend"/>. The tool-call record is built by the host (the MCP server's
+/// <c>ToolAudit.Record</c>) and appended with <see cref="Write"/>.
 /// </summary>
 public sealed class AuditLog : IDisposable
 {
     private static readonly HashSet<string> AlwaysRedacted = new(StringComparer.OrdinalIgnoreCase) { "text", "value", "content", "clipboard", "password", "keys", "chord", "key" };
     private readonly string? _dir;
+    private readonly JsonSerializerOptions? _detailsOptions;
     private readonly object _lock = new();
     private readonly string _sessionId = Guid.NewGuid().ToString("N")[..12];
     private readonly ArrayBufferWriter<byte> _line = new(1024);
@@ -23,9 +24,12 @@ public sealed class AuditLog : IDisposable
     private FileStream? _file;
     private string? _fileDate;
 
-    public AuditLog(string? directory)
+    /// <param name="directory">Log directory; null or blank disables the log.</param>
+    /// <param name="detailsOptions">Serializer options for <see cref="Event"/> details (the server passes its protocol options); null = serializer defaults.</param>
+    public AuditLog(string? directory, JsonSerializerOptions? detailsOptions = null)
     {
         _dir = string.IsNullOrWhiteSpace(directory) ? null : directory;
+        _detailsOptions = detailsOptions;
         _json = new Utf8JsonWriter(_line);
     }
 
@@ -40,45 +44,7 @@ public sealed class AuditLog : IDisposable
             ["ts"] = DateTime.UtcNow.ToString("o"),
             ["session"] = _sessionId,
             ["event"] = kind,
-            ["details"] = details == null ? null : JsonSerializer.SerializeToNode(details, McpProtocol.JsonOptions)
-        });
-    }
-
-    public void Record(ToolBase tool, JsonElement? arguments, ToolContext ctx, McpToolResult result, TimeSpan elapsed)
-    {
-        var firstText = result.Content.FirstOrDefault(c => c.Type == "text")?.Text ?? "";
-        string? status = null;
-        string? code = null;
-        if (firstText.StartsWith('{'))
-        {
-            try
-            {
-                var node = JsonNode.Parse(firstText);
-                status = node?["status"]?.GetValue<string>();
-                code = node?["code"]?.GetValue<string>();
-            }
-            catch
-            {
-                // Not a JSON header; keep the raw summary.
-            }
-        }
-
-        Write(new JsonObject
-        {
-            ["ts"] = DateTime.UtcNow.ToString("o"),
-            ["session"] = _sessionId,
-            ["tool"] = tool.Name,
-            ["kind"] = tool.Kind.ToString().ToLowerInvariant(),
-            ["target_app"] = ctx.TargetApp,
-            ["args"] = Redact(arguments, tool.RedactedArguments),
-            ["ok"] = result.IsError != true && status == null,
-            ["status"] = status,
-            ["code"] = code,
-            ["is_error"] = result.IsError == true,
-            ["result"] = Summarize(firstText),
-            ["images"] = result.Content.Count(c => c.Type == "image"),
-            ["screenshot_sha256"] = ctx.ScreenshotSha256,
-            ["duration_ms"] = (int)elapsed.TotalMilliseconds
+            ["details"] = details == null ? null : JsonSerializer.SerializeToNode(details, _detailsOptions)
         });
     }
 
@@ -123,14 +89,8 @@ public sealed class AuditLog : IDisposable
         }
     }
 
-    private static string Summarize(string text)
-    {
-        // Screen text is data; keep only a short, single-line prefix in the log.
-        var oneLine = text.Replace("\r", "").Replace("\n", " ");
-        return oneLine.Length <= 300 ? oneLine : oneLine[..300] + "…";
-    }
-
-    private void Write(JsonObject entry)
+    /// <summary>Appends one record as it is (no timestamp or session added); does nothing while the log is disabled.</summary>
+    public void Write(JsonObject entry)
     {
         if (_dir == null) return;
         lock (_lock)

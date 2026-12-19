@@ -17,6 +17,7 @@
   </ItemGroup>
 
   <ItemGroup>
+    <ProjectReference Include="..\..\src\FlaUI.Mcp.Core\FlaUI.Mcp.Core.csproj" />
     <ProjectReference Include="..\..\src\FlaUI.Mcp\FlaUI.Mcp.csproj" />
   </ItemGroup>
 

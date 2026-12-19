@@ -1,0 +1,36 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <!--
+    The pixel, input and safety core: screen capture, input injection, game input, held-input tracking and its
+    watchdog, the kill switch and the user-input monitor. No MCP layer and no UI Automation, so every executable
+    that sees and drives windows shares this one copy (see DESIGN.md, "Two projects").
+  -->
+  <PropertyGroup>
+    <TargetFramework>net8.0-windows</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <UseWindowsForms>true</UseWindowsForms>
+    <AssemblyName>FlaUI.Mcp.Core</AssemblyName>
+    <RootNamespace>PlaywrightWindows.Mcp</RootNamespace>
+    <Authors>Scott Hanselman; OMP computer-use fork</Authors>
+    <Description>Screen capture, input injection and the input-safety primitives (kill switch, user-input monitor, held-input watchdog) of the Windows computer-use server, without MCP or UI Automation</Description>
+    <RepositoryUrl>https://github.com/xxzyzxx/FlaUI-MCP</RepositoryUrl>
+    <PackageLicenseExpression>MIT</PackageLicenseExpression>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <SatelliteResourceLanguages>en</SatelliteResourceLanguages>
+    <IsPackable>false</IsPackable>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <!-- Only for the input value types (VirtualKeyShort, MouseButton): no FlaUI.UIA2/UIA3, no automation objects. -->
+    <PackageReference Include="FlaUI.Core" Version="5.0.0" />
+    <PackageReference Include="System.Drawing.Common" Version="10.0.2" />
+    <PackageReference Include="System.Text.Json" Version="10.0.2" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <InternalsVisibleTo Include="FlaUI.Mcp" />
+    <InternalsVisibleTo Include="FlaUI.Mcp.Tests" />
+  </ItemGroup>
+
+</Project>

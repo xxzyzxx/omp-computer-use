@@ -250,8 +250,9 @@ zoom): what the model last saw may no longer be on screen.
 
 ## Input
 
-All synthetic input goes through one `SendInput` wrapper (`Core/Injector.cs`), and
-every event carries a fixed signature in `dwExtraInfo`.
+All synthetic input goes through one `SendInput` wrapper
+(`src/FlaUI.Mcp.Core/Core/Injector.cs`), and every event carries a fixed signature in
+`dwExtraInfo`.
 
 - **Pointer.** Moves follow a cubic ease-in-out path, 50–150 ms depending on the
   distance in DPI-independent pixels, one absolute move about every 8 ms.
@@ -562,6 +563,12 @@ audit log, and the overlay (disable the overlay separately with `--no-overlay`).
 | Server blocked from automating your terminal | That is `blockHarnessTerminal`; launch omp from a different terminal than the one you want automated, or set it to `false` deliberately. |
 
 ## Building from source
+
+The solution has two projects under `src/`: `FlaUI.Mcp.Core`, a class library with
+screen capture, input injection, game input and the input-safety primitives (kill
+switch, user-input monitor, held-input watchdog), without MCP or UI Automation; and
+`FlaUI.Mcp`, the MCP server executable, which references it. Publishing the server
+(`scripts/publish.ps1`) includes the library. See `DESIGN.md`, "Two projects".
 
 ```powershell
 dotnet build FlaUI.Mcp.sln

@@ -82,7 +82,7 @@ internal sealed class FocusWatch
         var element = _s.Session.AutomationFor(_window).FocusedElement();
         if (element == null) return null;
         var role = element.Properties.ControlType.ValueOrDefault.ToString().ToLowerInvariant();
-        var name = TargetResolver.Truncate(element.Properties.Name.ValueOrDefault, 64);
+        var name = TextLimit.Truncate(element.Properties.Name.ValueOrDefault, 64);
         return (RuntimeId(element), name.Length == 0 ? role : $"{role} \"{name}\"");
     }
 

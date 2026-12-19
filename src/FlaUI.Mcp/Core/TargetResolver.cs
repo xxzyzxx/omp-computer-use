@@ -428,10 +428,7 @@ public static class TargetResolver
     }
 
     public static string Describe(ElementMeta meta) =>
-        $"{meta.Ref} ({meta.Role}{(string.IsNullOrEmpty(meta.Name) ? "" : $" \"{Truncate(meta.Name, 64)}\"")})";
-
-    public static string Truncate(string? text, int max) =>
-        text == null ? "" : text.Length <= max ? text : text[..max];
+        $"{meta.Ref} ({meta.Role}{(string.IsNullOrEmpty(meta.Name) ? "" : $" \"{TextLimit.Truncate(meta.Name, 64)}\"")})";
 
     private static string? OptString(JsonElement? args, string name) =>
         args is { ValueKind: JsonValueKind.Object } a && a.TryGetProperty(name, out var p) && p.ValueKind == JsonValueKind.String
