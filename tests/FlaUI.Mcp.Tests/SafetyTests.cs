@@ -336,6 +336,28 @@ public class SafetyTests
     }
 
     [Fact]
+    public void ResumeAfterApproval_IgnoresTheAnsweringInput_ButNotLaterInput()
+    {
+        var (config, dir) = TempConfig(idleResumeSeconds: 60);
+        try
+        {
+            var state = new SafetyState(config);
+            state.NoteUserInput("mouse");                  // the click that answered the confirmation dialog
+            Assert.True(state.IsUserActive);
+
+            state.ResumeAfterApproval();
+            Assert.False(state.IsUserActive);
+            state.NoteUserInput("mouse");                  // the hand leaving the mouse, inside the grace
+            Assert.False(state.IsUserActive);
+
+            Thread.Sleep(SafetyState.ApprovalGraceMs + 50);
+            state.NoteUserInput("mouse");                  // after the grace: the user again
+            Assert.True(state.IsUserActive);
+        }
+        finally { Directory.Delete(dir, true); }
+    }
+
+    [Fact]
     public void IsUserActive_ExpiresAfterIdleResumeSeconds()
     {
         var (config, dir) = TempConfig(idleResumeSeconds: 0.01);

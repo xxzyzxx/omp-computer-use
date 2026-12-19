@@ -28,9 +28,28 @@ public static class ActionTools
     }
 }
 
-/// <summary>Shared argument parsing for the input-injecting tools (buttons, modifiers, counts).</summary>
+/// <summary>Shared argument parsing for the input-injecting tools (buttons, modifiers, counts, settle).</summary>
 internal static class ActionArgs
 {
+    /// <summary>Schema of the settle argument every input tool takes.</summary>
+    public static readonly object SettleProperty = new
+    {
+        type = "boolean",
+        description = "Wait for the window to stop changing (up to settleMaxMs) and report what changed in \"screen\"; false returns right after the input"
+    };
+
+    /// <summary>The sentence every input tool's description carries about its screen report.</summary>
+    public const string ScreenDescription =
+        "The result's screen tells whether the window changed (changed, region in physical pixels, opened, foreground, " +
+        "closed); changed: false means the input most likely had no effect.";
+
+    /// <summary>
+    /// Whether an action settles after its input: the settle argument (default true), config settleMaxMs above
+    /// 0, and not a game window (a game redraws every frame, so it would never settle).
+    /// </summary>
+    public static bool WantSettle(JsonElement? arguments, ToolContext ctx, Services services, WindowInfo window)
+        => ToolBaseGetBool(arguments, "settle", true) && ctx.Config.SettleMaxMs > 0 && services.Config.MatchGame(window) == null;
+
     public static MouseButton Button(JsonElement? arguments)
     {
         var name = ToolBaseGetString(arguments, "button") ?? "left";
@@ -99,6 +118,18 @@ internal static class ActionArgs
             JsonValueKind.True => "true",
             JsonValueKind.False => "false",
             _ => null
+        };
+    }
+
+    private static bool ToolBaseGetBool(JsonElement? arguments, string name, bool defaultValue)
+    {
+        if (arguments is not { ValueKind: JsonValueKind.Object } a || !a.TryGetProperty(name, out var prop)) return defaultValue;
+        return prop.ValueKind switch
+        {
+            JsonValueKind.True => true,
+            JsonValueKind.False => false,
+            JsonValueKind.String => bool.TryParse(prop.GetString(), out var b) ? b : defaultValue,
+            _ => defaultValue
         };
     }
 

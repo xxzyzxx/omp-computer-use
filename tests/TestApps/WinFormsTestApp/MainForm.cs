@@ -13,6 +13,11 @@ namespace WinFormsTestApp
     {
         private TabControl _tabs = null!;
 
+        // Test-only stand-in for a destructive control whose name matches the default risky pattern
+        // "delete permanently": the Buttons tab and the delete dialog's default button only count here.
+        private int _deleteCount;
+        private Label _deleteLabel = null!;
+
         public MainForm()
         {
             Text = "FlaUI-MCP Test App";
@@ -71,8 +76,7 @@ namespace WinFormsTestApp
 
             // Test-only stand-in for a destructive control whose name matches the default risky
             // pattern "delete permanently"; clicking only bumps a counter, nothing is deleted.
-            var deleteCount = 0;
-            var deleteLabel = new Label
+            _deleteLabel = new Label
             {
                 Text = "Delete count: 0",
                 Name = "DeleteCountLabel",
@@ -84,13 +88,9 @@ namespace WinFormsTestApp
                 Name = "DeletePermanentlyButton",
                 AutoSize = true
             };
-            deleteButton.Click += (s, e) =>
-            {
-                deleteCount++;
-                deleteLabel.Text = $"Delete count: {deleteCount}";
-            };
+            deleteButton.Click += (s, e) => CountDelete();
             layout.Controls.Add(deleteButton);
-            layout.Controls.Add(deleteLabel);
+            layout.Controls.Add(_deleteLabel);
 
             // Button that enables/disables based on checkbox
             var enableCheckbox = new CheckBox
@@ -512,6 +512,61 @@ namespace WinFormsTestApp
             };
             layout.Controls.Add(modelessButton);
 
+            // Modal dialog whose default (AcceptButton) button is risky: Enter in its text box presses it. The
+            // button is a native push button (FlatStyle.System), so Windows marks it BS_DEFPUSHBUTTON and reports
+            // STATE_SYSTEM_DEFAULT the way it does for a Win32 dialog's default button; WinForms draws its
+            // Standard-style buttons itself and never sets that style.
+            var deleteDialogButton = new Button
+            {
+                Text = "Open Delete Dialog",
+                Name = "OpenDeleteDialogButton",
+                AutoSize = true
+            };
+            deleteDialogButton.Click += (s, e) =>
+            {
+                using var dialog = new Form
+                {
+                    Text = "Delete Confirmation Dialog",
+                    Name = "DeleteConfirmationDialog",
+                    Size = new Size(360, 200),
+                    StartPosition = FormStartPosition.CenterParent,
+                    FormBorderStyle = FormBorderStyle.FixedDialog,
+                    MaximizeBox = false,
+                    MinimizeBox = false
+                };
+                var reasonBox = new TextBox { Name = "ReasonTextBox", Location = new Point(20, 40), Width = 300 };
+                reasonBox.AccessibleName = "Reason";
+                var confirmButton = new Button
+                {
+                    Text = "Delete permanently",
+                    Name = "DialogDeletePermanentlyButton",
+                    Location = new Point(20, 100),
+                    AutoSize = true,
+                    FlatStyle = FlatStyle.System
+                };
+                confirmButton.Click += (s2, e2) =>
+                {
+                    CountDelete();
+                    dialog.Close();
+                };
+                var cancelButton = new Button
+                {
+                    Text = "Cancel",
+                    Name = "DialogCancelButton",
+                    DialogResult = DialogResult.Cancel,
+                    Location = new Point(200, 100)
+                };
+                dialog.Controls.Add(new Label { Text = "Reason:", Location = new Point(20, 18), AutoSize = true });
+                dialog.Controls.Add(reasonBox);
+                dialog.Controls.Add(confirmButton);
+                dialog.Controls.Add(cancelButton);
+                dialog.AcceptButton = confirmButton;
+                dialog.CancelButton = cancelButton;
+                dialog.ActiveControl = reasonBox;
+                dialog.ShowDialog(this);
+            };
+            layout.Controls.Add(deleteDialogButton);
+
             // Status text that updates
             var statusLabel = new Label
             {
@@ -523,6 +578,12 @@ namespace WinFormsTestApp
             layout.Controls.Add(statusLabel);
 
             return tab;
+        }
+
+        private void CountDelete()
+        {
+            _deleteCount++;
+            _deleteLabel.Text = $"Delete count: {_deleteCount}";
         }
     }
 }

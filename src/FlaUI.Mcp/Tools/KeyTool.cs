@@ -8,7 +8,9 @@ namespace PlaywrightWindows.Mcp.Tools;
 /// Sends key chords ("ctrl+s") or a sequence of chords. The full chord — main key and modifiers — is held
 /// through HeldInput so the kill switch can release everything; the target window is foreground-checked
 /// right before the keys go out, re-checked before every chord; a chord hold yields with the non-error
-/// user_active status (releasing everything) if the user becomes active.
+/// user_active status (releasing everything) if the user becomes active. In normal mode an activation chord
+/// (Enter, Space) first runs the control it would press through the risky-name gate. After the last chord
+/// the window settles and the result reports what changed.
 /// Registered twice: windows_key and (upstream-compatible) windows_send_keys.
 /// </summary>
 public sealed class KeyTool : ToolBase
@@ -33,7 +35,9 @@ public sealed class KeyTool : ToolBase
         "foreground). The target window must be in the foreground or the keys are not sent (focus_lost). The " +
         "server's kill-switch chord (windows_status: killSwitchHotkey) is refused (kill_switch_chord): it would " +
         "stop the run and never reach the application, so use the application's menu for that command. " +
-        "Returns the chord count and target window; key text is redacted from the audit log.";
+        "Enter and Space on a risky control (pay, delete permanently, …; for Enter also a dialog's risky default " +
+        "button) require human confirmation first, like a click. Returns the chord count and target window; key " +
+        "text is redacted from the audit log. " + ActionArgs.ScreenDescription;
 
     public override object InputSchema => new
     {
@@ -52,7 +56,8 @@ public sealed class KeyTool : ToolBase
             hold_ms = new { type = "integer", description = "Hold the full chord before release, 0..5000 (default 0)" },
             @ref = new { type = "string", description = "Element ref from windows_snapshot to focus first" },
             mark = new { type = "integer", description = "Mark number from the latest set-of-marks screenshot" },
-            window = new { type = "string", description = "Focus-safety window spec (default foreground)" }
+            window = new { type = "string", description = "Focus-safety window spec (default foreground)" },
+            settle = ActionArgs.SettleProperty
         }
     };
 
@@ -81,12 +86,20 @@ public sealed class KeyTool : ToolBase
         element?.Element.Focus();
         ctx.Gate.EnsureForeground(window);
 
+        using var probe = ActionArgs.WantSettle(arguments, ctx, _s, window) ? SettleProbe.Begin(_s, window) : null;
         for (var i = 0; i < chords.Count; i++)
         {
             ctx.ThrowIfCancelled();
             ctx.Gate.ThrowIfUserActive("the key sequence", ctx);
             ctx.Gate.EnsureForeground(window);
             var chord = chords[i];
+            // Per chord, at the moment it goes out: after ["tab","enter"] the Enter presses what the Tab focused.
+            if (await KeyActivationGate.ConfirmAsync(_s, ctx, window, chord.Modifiers, chord.Key, "The key was not sent.", chordsSent: i))
+            {
+                // A confirmation dialog takes the foreground and answering it is user input: check both again.
+                ctx.Gate.ThrowIfUserActive("the key sequence", ctx);
+                ctx.Gate.EnsureForeground(window);
+            }
             try
             {
                 foreach (var mod in chord.Modifiers)
@@ -117,11 +130,15 @@ public sealed class KeyTool : ToolBase
             }
         }
 
-        // Best-effort grace after the final chord release: synthetic input can still be queued
-        // when the next UIA action runs, and that action may be dispatched first and overtake it
-        // (e.g. a menu reacting to the previous chord instead of fresh input). This is a short
-        // settling window, not a guaranteed OS queue drain. Inter-chord spacing above is unchanged.
-        await Task.Delay(100, ctx.Cancel);
+        var screen = probe == null ? null : await probe.WaitAsync(ctx.Config.SettleMaxMs, ctx.Cancel);
+        if (probe == null)
+        {
+            // Best-effort grace after the final chord release: synthetic input can still be queued
+            // when the next UIA action runs, and that action may be dispatched first and overtake it
+            // (e.g. a menu reacting to the previous chord instead of fresh input). This is a short
+            // settling window, not a guaranteed OS queue drain. Inter-chord spacing above is unchanged.
+            await Task.Delay(100, ctx.Cancel);
+        }
 
         return JsonResult(new
         {
@@ -130,7 +147,8 @@ public sealed class KeyTool : ToolBase
             target = target?.TargetDescription ?? window.Handle,
             chords = chords.Count,
             hold_ms = holdMs,
-            window = window.Handle
+            window = window.Handle,
+            screen = screen?.ToJson()
         });
     }
 

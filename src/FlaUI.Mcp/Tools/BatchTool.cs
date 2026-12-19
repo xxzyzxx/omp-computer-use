@@ -7,9 +7,11 @@ using PlaywrightWindows.Mcp.Core;
 namespace PlaywrightWindows.Mcp.Tools;
 
 /// <summary>
-/// Runs several tool calls in one round-trip: step normalisation (tool+args or action shorthand), optional
-/// wait-for-stable between action steps, stop-on-error, and a final snapshot/screenshot return (snapshot_diff
-/// against the generation captured before the batch). Abort/cancel keeps partial results in the payload.
+/// Runs several tool calls in one round-trip: step normalisation (tool+args or action shorthand), settling
+/// between action steps (input tools settle on their own; other action steps get a windows_wait stable),
+/// stop-on-error, and a final snapshot/screenshot return (snapshot_diff against the generation captured
+/// before the batch). Every step's screen report is kept in its result entry. Abort/cancel keeps partial
+/// results in the payload.
 /// </summary>
 public sealed class BatchTool : ToolBase
 {
@@ -19,6 +21,12 @@ public sealed class BatchTool : ToolBase
     {
         "windows_click", "windows_type", "windows_fill", "windows_key", "windows_send_keys",
         "windows_scroll", "windows_drag", "windows_launch", "windows_focus", "windows_close", "windows_clipboard_write"
+    };
+
+    /// <summary>Action tools that settle after their input and report it in screen (the settle argument).</summary>
+    private static readonly HashSet<string> SettlingToolNames = new(StringComparer.Ordinal)
+    {
+        "windows_click", "windows_type", "windows_fill", "windows_key", "windows_send_keys", "windows_scroll", "windows_drag"
     };
 
     private static readonly HashSet<string> ShorthandActions = new(StringComparer.OrdinalIgnoreCase)
@@ -45,10 +53,13 @@ public sealed class BatchTool : ToolBase
         "{action:\"click\"|\"type\"|\"fill\"|\"key\"|\"scroll\"|\"drag\"|\"wait\"|\"snapshot\"|\"screenshot\"|" +
         "\"zoom\"|\"find\"|\"focus\"|\"launch\"|\"close\"|\"clipboard_write\"|\"clipboard_read\", ...args}. " +
         "Options: stop_on_error (default true; also stops on user_active/needs_user_confirmation), " +
-        "wait_stable_between (default true; windows_wait stable after each injecting step), return " +
-        "none|snapshot_diff|screenshot|both (default snapshot_diff: a final windows_snapshot diffed against the " +
-        "state before the batch), window (default foreground at batch start). Each step reports {i,tool,ok,ms," +
-        "status,code,summary}; the final call's image/untrusted blocks are returned after the header. Every step " +
+        "wait_stable_between (default true: click/type/fill/key/scroll/drag steps settle on their own, and a " +
+        "windows_wait stable follows only action steps that did not settle; false: those steps get settle=false " +
+        "unless they set it, and nothing waits), return none|snapshot_diff|screenshot|both (default " +
+        "snapshot_diff: a final windows_snapshot diffed against the state before the batch), window (default " +
+        "foreground at batch start). Each step reports {i,tool,ok,ms,status,code,screen,summary}; screen is the " +
+        "step's own report of what changed (changed, region, opened, foreground, closed, settled). The final " +
+        "call's image/untrusted blocks are returned after the header. Every step " +
         "runs its own checks, so an x,y step whose image went out of date during the batch stops it with " +
         "stale_image; put a screenshot step before x,y steps that follow screen changes. The kill switch aborts " +
         "within a step boundary and returns the partial results.";
@@ -66,7 +77,7 @@ public sealed class BatchTool : ToolBase
                 items = new { type = "object" }
             },
             stop_on_error = new { type = "boolean", description = "Stop at the first failing step (default true)" },
-            wait_stable_between = new { type = "boolean", description = "windows_wait stable after each injecting step (default true)" },
+            wait_stable_between = new { type = "boolean", description = "Settle after each action step (default true); false passes settle=false to input steps and skips the waits" },
             @return = new { type = "string", @enum = ReturnModes, description = "Final return (default snapshot_diff)" },
             window = new { type = "string", description = "Window for waits and the final return (default foreground at batch start)" }
         },
@@ -78,6 +89,10 @@ public sealed class BatchTool : ToolBase
         var steps = NormalizeSteps(arguments);
         var stopOnError = GetBoolArgument(arguments, "stop_on_error", true);
         var waitStable = GetBoolArgument(arguments, "wait_stable_between", true);
+        if (!waitStable)
+        {
+            steps = steps.Select(WithoutSettle).ToList();
+        }
         var ret = GetStringArgument(arguments, "return") ?? "snapshot_diff";
         if (Array.IndexOf(ReturnModes, ret.ToLowerInvariant()) < 0)
         {
@@ -138,9 +153,9 @@ public sealed class BatchTool : ToolBase
             }
             stepSw.Stop();
 
-            var (ok, status, code, summary, stepUserInput) = Inspect(result);
+            var (ok, status, code, summary, stepUserInput, screen) = Inspect(result);
             userInput ??= stepUserInput;
-            results.Add(new { i, tool, ok, ms = stepSw.ElapsedMilliseconds, status, code, userInputSinceObservation = stepUserInput, summary });
+            results.Add(new { i, tool, ok, ms = stepSw.ElapsedMilliseconds, status, code, userInputSinceObservation = stepUserInput, screen, summary });
             if (!ok)
             {
                 allOk = false;
@@ -157,7 +172,8 @@ public sealed class BatchTool : ToolBase
                 break;
             }
 
-            if (waitStable && i < steps.Count - 1 && ActionToolNames.Contains(tool))
+            var settled = screen is { } s && s.TryGetProperty("settled", out var st) && st.ValueKind == JsonValueKind.True;
+            if (waitStable && i < steps.Count - 1 && ActionToolNames.Contains(tool) && !settled)
             {
                 ctx.ThrowIfCancelled();
                 await CallAsync(ctx, "windows_wait", Json(new { window = window.Handle, stable = true, timeout_ms = 1500 }), results);
@@ -255,7 +271,11 @@ public sealed class BatchTool : ToolBase
         };
     }
 
-    private static (bool ok, string? status, string? code, string summary, bool? userInput) Inspect(McpToolResult result)
+    /// <summary>
+    /// A step's outcome as its result entry reports it; <c>screen</c> is copied whole because the 200-character
+    /// summary usually cuts it off.
+    /// </summary>
+    private static (bool ok, string? status, string? code, string summary, bool? userInput, JsonElement? screen) Inspect(McpToolResult result)
     {
         var first = result.Content.FirstOrDefault(c => c.Type == "text");
         var text = first?.Text;
@@ -264,6 +284,7 @@ public sealed class BatchTool : ToolBase
         string? code = null;
         bool? innerOk = null;
         bool? userInput = null;
+        JsonElement? screen = null;
         if (text != null && text.TrimStart().StartsWith('{'))
         {
             try
@@ -286,6 +307,10 @@ public sealed class BatchTool : ToolBase
                 {
                     userInput = true;
                 }
+                if (doc.RootElement.TryGetProperty("screen", out var sc) && sc.ValueKind == JsonValueKind.Object)
+                {
+                    screen = sc.Clone();
+                }
             }
             catch (JsonException)
             {
@@ -299,10 +324,19 @@ public sealed class BatchTool : ToolBase
         var ok = result.IsError != true
             && innerOk != false
             && status is not ("user_active" or "needs_user_confirmation");
-        return (ok, status, code, summary, userInput);
+        return (ok, status, code, summary, userInput, screen);
     }
 
     private static JsonElement Json(object value) => JsonSerializer.SerializeToElement(value, McpProtocol.JsonOptions);
+
+    /// <summary>wait_stable_between=false: an input step that does not choose for itself returns right after its input.</summary>
+    private static (string Tool, JsonElement Args) WithoutSettle((string Tool, JsonElement Args) step)
+    {
+        if (!SettlingToolNames.Contains(step.Tool) || step.Args.TryGetProperty("settle", out _)) return step;
+        var args = JsonNode.Parse(step.Args.GetRawText()) as JsonObject ?? new JsonObject();
+        args["settle"] = false;
+        return (step.Tool, JsonSerializer.SerializeToElement(args, McpProtocol.JsonOptions));
+    }
 
     /// <summary>Validates the steps argument and normalises every step to (tool, args). Pure; unit-tested.</summary>
     public static List<(string Tool, JsonElement Args)> NormalizeSteps(JsonElement? arguments)

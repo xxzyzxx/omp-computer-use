@@ -1,4 +1,5 @@
 using System.Drawing;
+using System.Drawing.Drawing2D;
 using System.Drawing.Imaging;
 
 namespace PlaywrightWindows.Mcp.Core;
@@ -6,7 +7,7 @@ namespace PlaywrightWindows.Mcp.Core;
 /// <summary>
 /// Pixel capture in physical coordinates. Windows are captured with PrintWindow(PW_RENDERFULLCONTENT), which
 /// renders occluded windows too; monitors and regions use a screen BitBlt. Capture scopes (the overlay hides
-/// itself) are entered around every capture.
+/// itself) are entered around every capture except <see cref="TryPrintWindow"/>, whose output cannot show it.
 /// </summary>
 public static class ScreenCapture
 {
@@ -56,43 +57,103 @@ public static class ScreenCapture
         }
 
         using var _ = CaptureScope?.Invoke();
+        return Render(window, visible) ?? Region(visible) with { Method = "bitblt-fallback" };
+    }
 
-        if (Native.GetWindowRect(window.Hwnd, out var full) && full.Width > 0 && full.Height > 0)
+    /// <summary>
+    /// The window's own PrintWindow render, cropped to its visible bounds like <see cref="Window"/>; null when
+    /// the window is minimized, has no visible bounds, PrintWindow fails or the render is blank. No capture
+    /// scope and no screen-copy fallback: the settle probe samples about twenty times a second, and hiding
+    /// the "agent is driving" overlay that often would make it flicker, while a window's own render never
+    /// contains the overlay anyway.
+    /// </summary>
+    public static Captured? TryPrintWindow(WindowInfo window)
+    {
+        if (Native.IsIconic(window.Hwnd)) return null;
+        var visible = Native.GetVisibleWindowBounds(window.Hwnd);
+        return visible.Width <= 0 || visible.Height <= 0 ? null : Render(window, visible);
+    }
+
+    /// <summary>
+    /// PrintWindow(PW_RENDERFULLCONTENT) at the window's on-screen size, cropped to <paramref name="visible"/>;
+    /// null when it fails or comes back blank. A window that is not aware of its monitor's DPI (DPI-unaware, or
+    /// system-aware on a monitor with another DPI) is stretched by DWM on screen, but PrintWindow draws it at
+    /// its own DPI: it is rendered at that size and scaled to the physical size the screen shows, so the pixels
+    /// line up with the physical rectangle like any other window's.
+    /// </summary>
+    private static Captured? Render(WindowInfo window, Rectangle visible)
+    {
+        if (!Native.GetWindowRect(window.Hwnd, out var full) || full.Width <= 0 || full.Height <= 0) return null;
+
+        var dwmScale = DwmScale(window.Hwnd);
+        var renderWidth = Math.Max(1, (int)Math.Round(full.Width / dwmScale));
+        var renderHeight = Math.Max(1, (int)Math.Round(full.Height / dwmScale));
+        var bmp = new Bitmap(renderWidth, renderHeight, PixelFormat.Format32bppArgb);
+        bmp.SetResolution(96, 96);
+        var ok = false;
+        using (var g = Graphics.FromImage(bmp))
         {
-            var bmp = new Bitmap(full.Width, full.Height, PixelFormat.Format32bppArgb);
-            bmp.SetResolution(96, 96);
-            var ok = false;
-            using (var g = Graphics.FromImage(bmp))
+            var hdc = g.GetHdc();
+            try
             {
-                var hdc = g.GetHdc();
-                try
-                {
-                    ok = Native.PrintWindow(window.Hwnd, hdc, Native.PW_RENDERFULLCONTENT);
-                }
-                finally
-                {
-                    g.ReleaseHdc(hdc);
-                }
+                ok = Native.PrintWindow(window.Hwnd, hdc, Native.PW_RENDERFULLCONTENT);
             }
-
-            if (ok && !IsBlankOrNearlyBlank(bmp))
+            finally
             {
-                // Crop the invisible resize border so the image matches the visible bounds exactly.
-                var crop = new Rectangle(visible.X - full.Left, visible.Y - full.Top, visible.Width, visible.Height);
-                crop.Intersect(new Rectangle(0, 0, bmp.Width, bmp.Height));
-                if (crop.Width > 0 && crop.Height > 0 && (crop.X != 0 || crop.Y != 0 || crop.Width != bmp.Width || crop.Height != bmp.Height))
-                {
-                    var cropped = bmp.Clone(crop, PixelFormat.Format32bppArgb);
-                    bmp.Dispose();
-                    return new Captured(cropped, new Rectangle(full.Left + crop.X, full.Top + crop.Y, crop.Width, crop.Height), WindowMethod);
-                }
-                return new Captured(bmp, full.ToRectangle(), WindowMethod);
+                g.ReleaseHdc(hdc);
             }
-            bmp.Dispose();
         }
 
-        var fallback = Region(visible);
-        return fallback with { Method = "bitblt-fallback" };
+        if (!ok || IsBlankOrNearlyBlank(bmp))
+        {
+            bmp.Dispose();
+            return null;
+        }
+
+        // Crop the invisible resize border so the image matches the visible bounds exactly.
+        var crop = new Rectangle(visible.X - full.Left, visible.Y - full.Top, visible.Width, visible.Height);
+        crop.Intersect(new Rectangle(0, 0, full.Width, full.Height));
+        if (crop.Width <= 0 || crop.Height <= 0) crop = new Rectangle(0, 0, full.Width, full.Height);
+        var physical = new Rectangle(full.Left + crop.X, full.Top + crop.Y, crop.Width, crop.Height);
+        if (renderWidth != full.Width || renderHeight != full.Height)
+        {
+            var stretched = Stretch(bmp, new RectangleF((float)(crop.X / dwmScale), (float)(crop.Y / dwmScale),
+                (float)(crop.Width / dwmScale), (float)(crop.Height / dwmScale)), crop.Size);
+            bmp.Dispose();
+            return new Captured(stretched, physical, WindowMethod);
+        }
+        if (crop.Size != bmp.Size)
+        {
+            var cropped = bmp.Clone(crop, PixelFormat.Format32bppArgb);
+            bmp.Dispose();
+            return new Captured(cropped, physical, WindowMethod);
+        }
+        return new Captured(bmp, physical, WindowMethod);
+    }
+
+    /// <summary>
+    /// One nearest-neighbour pass from <paramref name="from"/> of <paramref name="source"/> to a new bitmap of
+    /// <paramref name="size"/>: the DPI stretch and the crop at once, fast enough to sample twenty times a second.
+    /// </summary>
+    private static Bitmap Stretch(Bitmap source, RectangleF from, Size size)
+    {
+        var result = new Bitmap(size.Width, size.Height, PixelFormat.Format32bppArgb);
+        result.SetResolution(96, 96);
+        using var g = Graphics.FromImage(result);
+        g.CompositingMode = CompositingMode.SourceCopy;
+        g.CompositingQuality = CompositingQuality.HighSpeed;
+        g.InterpolationMode = InterpolationMode.NearestNeighbor;
+        g.PixelOffsetMode = PixelOffsetMode.Half;
+        g.DrawImage(source, new Rectangle(Point.Empty, size), from, GraphicsUnit.Pixel);
+        return result;
+    }
+
+    /// <summary>How much DWM stretches the window on screen: its monitor's DPI over the DPI it renders at (1 when DPI-aware).</summary>
+    private static double DwmScale(IntPtr hwnd)
+    {
+        var windowDpi = Native.GetDpiForWindow(hwnd);
+        var monitorDpi = Monitors.ForWindow(hwnd)?.Dpi ?? 0;
+        return windowDpi == 0 || monitorDpi == 0 ? 1 : (double)monitorDpi / windowDpi;
     }
 
     /// <summary>Crops a captured bitmap to a physical rectangle (clamped to the capture).</summary>

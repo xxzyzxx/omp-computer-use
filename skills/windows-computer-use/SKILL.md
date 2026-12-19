@@ -41,14 +41,24 @@ the desktop is free again.
 
 ## 3. The default loop
 
-Snapshot → act by ref → wait for stable → verify by diff:
+Snapshot → act by ref → read `screen` in the result → verify by diff:
 
 ```
 windows_snapshot   { "window": "excel", "interactive_only": true }   → tree with refs, generation 7
 windows_click      { "ref": "w3e12" }                                → "clicked Invoke File"
-windows_wait       { "window": "excel", "stable": true, "timeout_ms": 1500 }
+                   screen: { "changed": true, "region": { "x": 0, "y": 180, "width": 960, "height": 1400 }, "settled": true }
 windows_snapshot   { "window": "excel", "diff_since": 7 }            → only what changed
 ```
+
+Actions (`windows_click`, `windows_key`, `windows_type`, `windows_fill`,
+`windows_scroll`, `windows_drag`) return once their window has stopped changing (no
+pixel motion for 200 ms, or at most `settleMaxMs`, one second by default), so you do
+not need `windows_wait` after them.
+Read `screen` first (section 5): `changed: false` tells you before any snapshot that
+the input most likely had no effect. `windows_wait` is still the right tool when you
+wait for something specific — an element or a title to appear — or for a load that
+takes longer than a second (`screen.settled: false` says the window was still
+changing when the action returned).
 
 Use `interactive_only: true` for action targets; omit it to read static text.
 Refs are tied to their window and stay valid across snapshots while the element exists;
@@ -62,6 +72,9 @@ Two or more predictable steps? Use one `windows_batch`:
   {"tool": "windows_key",   "args": {"keys": ["Ctrl+S"]}}
 ], "wait_stable_between": true, "return": "snapshot_diff"}
 ```
+
+Each step settles on its own and its entry in `results` carries its `screen`;
+`wait_stable_between: false` runs the steps with `settle: false` (no `screen`).
 
 Some common file dialogs display and report a `windows_fill` value without committing
 it to the dialog's filename state. For a filename field, discover its ref by UIA,
@@ -121,6 +134,30 @@ target and no mouse input was sent: deal with that window, then retry.
 `window_minimized`? Restore it first.
 Silence after a click is a bug you introduced, not a success.
 
+Action results carry `screen`, which compares the window just before the input with
+the window after it settled. Read it first:
+
+- `changed: false` — nothing in the window changed and no window opened, so the
+  input most likely had no effect. Find out why before you retry: the wrong target,
+  a modal dialog in the way, or the effect landed in another window.
+- `changed: true` only says something changed. A hover highlight under the pointer
+  counts, so it does not prove the intended effect: confirm with the diff, a
+  screenshot, or the title as above.
+- `opened` names up to three windows that appeared (a popup menu, a dialog):
+  snapshot that handle. `foreground` is a window that took the foreground;
+  `closed: true` means the target window is gone.
+- `region` is the bounding box of the change in physical screen pixels. Pass it
+  unchanged as `windows_screenshot` `region` (`space: "physical"`, the default) to
+  look at only the part that changed instead of the whole window.
+- `settled: false` — the window was still changing when the action returned: look
+  again or `windows_wait` before the next step.
+
+There is no `screen` with `settle: false` or when the window cannot be sampled
+(minimized, blank through PrintWindow, a game window). The report sees only the
+target window (for a drag, the destination window) and new windows: a change in
+another existing window, or one that arrives after the window was quiet for 200 ms,
+is missed, and a blinking caret in a small window can make `changed` true by itself.
+
 `userInputSinceObservation: true` on an action result means the user used the mouse
 or keyboard after your last snapshot or screenshot: what you last saw may be gone.
 Look again before the next step.
@@ -145,8 +182,12 @@ passwords; normal mode also refuses UIA password fields (`password_field`).
 The safety layer talks to you through result statuses:
 
 - `needs_user_confirmation` — the human must answer a dialog (e.g. a click matched a
-  risky pattern like "Pay now" or "Delete permanently"). Stop and tell the user to
-  confirm; do not retry in a loop.
+  risky pattern like "Pay now" or "Delete permanently"). It also comes back when Enter
+  or Space would activate a risky button — the focused one, or for Enter the window's
+  default button — from `windows_key`, `windows_type` with `submit: true`, or a line
+  break in typed text. The rest of the key sequence or text is not sent. Stop and
+  tell the user to confirm; do not retry in a loop. When the user approves the
+  dialog, the same call completes the click or key: do not repeat it.
 - `user_active` — real mouse/keyboard input was detected; the server paused to let
   the user win. Wait and retry; never fight the user for the machine.
 - `aborted` — the kill switch fired (Ctrl+Alt+Esc by default). Stop the whole task

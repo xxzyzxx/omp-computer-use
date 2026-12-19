@@ -119,10 +119,11 @@ internal static class TextTyper
     /// <summary>
     /// Types <paramref name="text"/> chunk by chunk (at most 16 UTF-16 units, whole text elements). Before
     /// every chunk: cancellation and kill switch, user activity, the foreground window, and the focused
-    /// element; between the text elements of a chunk everything but the focused element. Unicode input is
-    /// paced by the injector (about 65 characters a second). Returns the UTF-16 units sent.
+    /// element; between the text elements of a chunk everything but the focused element. A line break is an
+    /// Enter, which in normal mode first goes through the risky-name gate like windows_key enter. Unicode
+    /// input is paced by the injector (about 65 characters a second). Returns the UTF-16 units sent.
     /// </summary>
-    public static async Task<int> TypeAsync(ToolContext ctx, WindowInfo window, FocusWatch focus, string text, string mode, int delayMs, string what)
+    public static async Task<int> TypeAsync(Services services, ToolContext ctx, WindowInfo window, FocusWatch focus, string text, string mode, int delayMs, string what)
     {
         var typed = 0;
         foreach (var chunk in TypingPlan.Chunks(text))
@@ -132,6 +133,13 @@ internal static class TextTyper
             focus.EnsureUnchanged(typed);
             if (chunk.IsKey)
             {
+                if (await KeyActivationGate.ConfirmAsync(services, ctx, window, Array.Empty<VirtualKeyShort>(), chunk.Key,
+                        $"The key was not sent; {typed} character(s) were typed before it."))
+                {
+                    // A confirmation dialog takes the foreground and answering it is user input: check both again.
+                    ctx.Gate.ThrowIfUserActive(what, ctx);
+                    ctx.Gate.EnsureForeground(window);
+                }
                 Injector.Tap(chunk.Key);
                 typed += chunk.SourceLength;
                 // Enter and Tab move the focus by design; whatever has it afterwards is the new reference.
@@ -171,7 +179,8 @@ internal static class TextTyper
 /// <summary>
 /// Types text into the focused element (or a ref/mark target it focuses first). Password fields are
 /// refused; the window is brought forward and focus-checked right before the keystrokes, and the focused
-/// element is re-checked before every chunk.
+/// element is re-checked before every chunk. The submit Enter goes through the risky-name gate in normal
+/// mode; afterwards the window settles and the result reports what changed.
 /// </summary>
 public sealed class TypeTool : ToolBase
 {
@@ -199,8 +208,10 @@ public sealed class TypeTool : ToolBase
         "Text is not read back or verified. The target window must be in the foreground or focus is lost with an " +
         "error (focus_lost); if the focused element changes while typing, typing stops with focus_changed, which " +
         "names the newly focused element and reports how many characters were sent. Password fields are refused " +
-        "in normal mode (YOLO bypasses the check) (password_field). Returns the number of characters sent. " +
-        "Coordinates are physical screen pixels; nothing here uses coordinates except ref/mark resolution.";
+        "in normal mode (YOLO bypasses the check) (password_field). An Enter (submit or a line break) that would " +
+        "press a risky control (pay, delete permanently, …) requires human confirmation first, like a click. " +
+        "Returns the number of characters sent. " + ActionArgs.ScreenDescription + " Coordinates are physical " +
+        "screen pixels; nothing here uses coordinates except ref/mark resolution.";
 
     public override object InputSchema => new
     {
@@ -213,7 +224,8 @@ public sealed class TypeTool : ToolBase
             window = new { type = "string", description = "Window handle/title when no ref is given (default foreground)" },
             submit = new { type = "boolean", description = "Press Enter after the text (default false)" },
             delay_ms = new { type = "integer", description = "Delay between characters in ms (default 0)" },
-            mode = new { type = "string", @enum = new[] { TextTyper.Unicode, TextTyper.Keys }, description = "unicode (default) or keys (layout virtual keys, for apps that ignore Unicode input)" }
+            mode = new { type = "string", @enum = new[] { TextTyper.Unicode, TextTyper.Keys }, description = "unicode (default) or keys (layout virtual keys, for apps that ignore Unicode input)" },
+            settle = ActionArgs.SettleProperty
         },
         required = new[] { "text" }
     };
@@ -245,23 +257,36 @@ public sealed class TypeTool : ToolBase
         ctx.Gate.EnsureForeground(window);
         ctx.ThrowIfCancelled();
 
+        // The focus watch gives the focus a moment to arrive, so the probe's baseline already shows it.
+        var focus = text.Length > 0 ? new FocusWatch(_s, window, element) : null;
+        using var probe = ActionArgs.WantSettle(arguments, ctx, _s, window) ? SettleProbe.Begin(_s, window) : null;
         var typed = 0;
-        if (text.Length > 0)
+        if (focus != null)
         {
-            typed = await TextTyper.TypeAsync(ctx, window, new FocusWatch(_s, window, element), text, mode, delayMs, "the typing");
+            typed = await TextTyper.TypeAsync(_s, ctx, window, focus, text, mode, delayMs, "the typing");
 
-            // Give the injected keystrokes a moment to be consumed by the target before anything
-            // else happens. The synthetic input sits in the thread/input queue while the next UIA
-            // call (e.g. an Invoke on a button) can be dispatched first and overtake it, so a
-            // subsequent action may observe stale text. This is a best-effort grace period, not a
-            // guaranteed OS queue drain.
-            await Task.Delay(100, ctx.Cancel);
+            if (probe == null)
+            {
+                // Give the injected keystrokes a moment to be consumed by the target before anything
+                // else happens. The synthetic input sits in the thread/input queue while the next UIA
+                // call (e.g. an Invoke on a button) can be dispatched first and overtake it, so a
+                // subsequent action may observe stale text. This is a best-effort grace period, not a
+                // guaranteed OS queue drain.
+                await Task.Delay(100, ctx.Cancel);
+            }
         }
         if (submit)
         {
             ctx.ThrowIfCancelled();
             ctx.Gate.ThrowIfUserActive("the submit key", ctx);
             ctx.Gate.EnsureForeground(window);
+            if (await KeyActivationGate.ConfirmAsync(_s, ctx, window, Array.Empty<VirtualKeyShort>(), VirtualKeyShort.RETURN,
+                    $"The key was not sent; {typed} character(s) were typed before it."))
+            {
+                // A confirmation dialog takes the foreground and answering it is user input: check both again.
+                ctx.Gate.ThrowIfUserActive("the submit key", ctx);
+                ctx.Gate.EnsureForeground(window);
+            }
             try
             {
                 HeldInput.Press(VirtualKeyShort.RETURN, ctx.Cancel);
@@ -271,10 +296,14 @@ public sealed class TypeTool : ToolBase
             {
                 HeldInput.Release(VirtualKeyShort.RETURN);
             }
-            // Same best-effort grace after the Enter release so a following UIA action cannot
-            // overtake the just-submitted input.
-            await Task.Delay(100, ctx.Cancel);
+            if (probe == null)
+            {
+                // Same best-effort grace after the Enter release so a following UIA action cannot
+                // overtake the just-submitted input.
+                await Task.Delay(100, ctx.Cancel);
+            }
         }
+        var screen = probe == null ? null : await probe.WaitAsync(ctx.Config.SettleMaxMs, ctx.Cancel);
 
         return JsonResult(new
         {
@@ -284,7 +313,8 @@ public sealed class TypeTool : ToolBase
             target = target?.TargetDescription ?? "focused element",
             typed,
             submit,
-            window = window.Handle
+            window = window.Handle,
+            screen = screen?.ToJson()
         });
     }
 
@@ -313,7 +343,8 @@ public sealed class TypeTool : ToolBase
 
 /// <summary>
 /// Fills a ref/mark element with a value: ValuePattern.SetValue when supported and writable (with read-back
-/// verification), otherwise focus + select-all + type. Password fields are refused. Audit-redacted.
+/// verification), otherwise focus + select-all + type. Password fields are refused. Audit-redacted. Either
+/// way the window settles afterwards and the result reports what changed.
 /// </summary>
 public sealed class FillTool : ToolBase
 {
@@ -335,8 +366,8 @@ public sealed class FillTool : ToolBase
         "Sets the value of an input element (ref or mark required). Prefers the UIA Value pattern (works even " +
         "when the window is not foreground, verified by reading the value back), otherwise focuses the element " +
         "and types with ctrl+a first. Password fields are refused in normal mode (YOLO bypasses the check) " +
-        "(password_field). Returns method " +
-        "(value|type) and verified (read-back true/false; null when typed).";
+        "(password_field). Returns method (value|type) and verified (read-back true/false; null when typed). " +
+        ActionArgs.ScreenDescription;
 
     public override object InputSchema => new
     {
@@ -345,7 +376,8 @@ public sealed class FillTool : ToolBase
         {
             @ref = new { type = "string", description = "Element ref from windows_snapshot (required)" },
             mark = new { type = "integer", description = "Mark number from the latest set-of-marks screenshot" },
-            value = new { type = "string", description = "New value (empty string clears via select-all + delete)" }
+            value = new { type = "string", description = "New value (empty string clears via select-all + delete)" },
+            settle = ActionArgs.SettleProperty
         },
         required = new[] { "value" }
     };
@@ -371,85 +403,105 @@ public sealed class FillTool : ToolBase
         ctx.ThrowIfCancelled();
         ctx.Gate.EnsureNotPasswordField(TypeTool.IsPasswordField(_s, window, element, target), target.TargetDescription);
 
-        var method = "";
-        bool? verified = null;
+        var wantSettle = ActionArgs.WantSettle(arguments, ctx, _s, window);
+        SettleProbe? probe = null;
         try
         {
-            if (element.Element.Patterns.Value.IsSupported)
-            {
-                var vp = element.Element.Patterns.Value.Pattern;
-                if (!vp.IsReadOnly.ValueOrDefault)
-                {
-                    vp.SetValue(value);
-                    verified = string.Equals(vp.Value.ValueOrDefault, value, StringComparison.Ordinal);
-                    method = "value";
-                }
-            }
-        }
-        catch
-        {
-            // Value pattern advertised but failed; fall back to focus + type.
-        }
-
-        if (method.Length == 0)
-        {
-            var wasForeground = WindowActivation.IsForeground(window);
-            if (!wasForeground)
-            {
-                WindowActivation.BringToForeground(window);
-            }
-            element.Element.Focus();
-            ctx.Gate.EnsureForeground(window);
-            ctx.ThrowIfCancelled();
-            var focus = new FocusWatch(_s, window, element);
+            var method = "";
+            bool? verified = null;
             try
             {
-                HeldInput.Press(VirtualKeyShort.CONTROL, ctx.Cancel);
-                HeldInput.Press(VirtualKeyShort.KEY_A, ctx.Cancel);
-                await Task.Delay(15, ctx.Cancel);
+                if (element.Element.Patterns.Value.IsSupported)
+                {
+                    var vp = element.Element.Patterns.Value.Pattern;
+                    if (!vp.IsReadOnly.ValueOrDefault)
+                    {
+                        probe = wantSettle ? SettleProbe.Begin(_s, window) : null;
+                        vp.SetValue(value);
+                        verified = string.Equals(vp.Value.ValueOrDefault, value, StringComparison.Ordinal);
+                        method = "value";
+                    }
+                }
             }
-            finally
+            catch
             {
-                HeldInput.Release(VirtualKeyShort.KEY_A);
-                HeldInput.Release(VirtualKeyShort.CONTROL);
+                // Value pattern advertised but failed; fall back to focus + type.
             }
-            await Task.Delay(15, ctx.Cancel);
-            if (value.Length > 0)
+
+            if (method.Length == 0)
             {
-                await TextTyper.TypeAsync(ctx, window, focus, value, TextTyper.Unicode, 0, "the fill typing");
-            }
-            else
-            {
-                ctx.ThrowIfCancelled();
-                ctx.Gate.ThrowIfUserActive("the clear key", ctx);
+                // The typing fallback activates the window and focuses the element first, so it takes its
+                // own baseline once that is done.
+                probe?.Dispose();
+                probe = null;
+                var wasForeground = WindowActivation.IsForeground(window);
+                if (!wasForeground)
+                {
+                    WindowActivation.BringToForeground(window);
+                }
+                element.Element.Focus();
                 ctx.Gate.EnsureForeground(window);
+                ctx.ThrowIfCancelled();
+                var focus = new FocusWatch(_s, window, element);
+                probe = wantSettle ? SettleProbe.Begin(_s, window) : null;
                 try
                 {
-                    HeldInput.Press(VirtualKeyShort.DELETE, ctx.Cancel);
+                    HeldInput.Press(VirtualKeyShort.CONTROL, ctx.Cancel);
+                    HeldInput.Press(VirtualKeyShort.KEY_A, ctx.Cancel);
                     await Task.Delay(15, ctx.Cancel);
                 }
                 finally
                 {
-                    HeldInput.Release(VirtualKeyShort.DELETE);
+                    HeldInput.Release(VirtualKeyShort.KEY_A);
+                    HeldInput.Release(VirtualKeyShort.CONTROL);
+                }
+                await Task.Delay(15, ctx.Cancel);
+                if (value.Length > 0)
+                {
+                    await TextTyper.TypeAsync(_s, ctx, window, focus, value, TextTyper.Unicode, 0, "the fill typing");
+                }
+                else
+                {
+                    ctx.ThrowIfCancelled();
+                    ctx.Gate.ThrowIfUserActive("the clear key", ctx);
+                    ctx.Gate.EnsureForeground(window);
+                    try
+                    {
+                        HeldInput.Press(VirtualKeyShort.DELETE, ctx.Cancel);
+                        await Task.Delay(15, ctx.Cancel);
+                    }
+                    finally
+                    {
+                        HeldInput.Release(VirtualKeyShort.DELETE);
+                    }
+                }
+                method = "type";
+
+                if (probe == null)
+                {
+                    // Same best-effort grace as windows_type: injected keystrokes can still be sitting in
+                    // the input queue when a subsequent UIA call runs, and that call can overtake them.
+                    // Not a guaranteed OS queue drain — just a short window for the target to consume
+                    // the input before the typed value is verified/returned.
+                    await Task.Delay(100, ctx.Cancel);
                 }
             }
-            method = "type";
+            var screen = probe == null ? null : await probe.WaitAsync(ctx.Config.SettleMaxMs, ctx.Cancel);
 
-            // Same best-effort grace as windows_type: injected keystrokes can still be sitting in
-            // the input queue when a subsequent UIA call runs, and that call can overtake them.
-            // Not a guaranteed OS queue drain — just a short window for the target to consume
-            // the input before the typed value is verified/returned.
-            await Task.Delay(100, ctx.Cancel);
+            return JsonResult(new
+            {
+                ok = true,
+                method,
+                target = target.TargetDescription,
+                value_length = value.Length,
+                verified,
+                window = window.Handle,
+                screen = screen?.ToJson()
+            });
         }
-
-        return JsonResult(new
+        finally
         {
-            ok = true,
-            method,
-            target = target.TargetDescription,
-            value_length = value.Length,
-            verified,
-            window = window.Handle
-        });
+            probe?.Dispose();
+        }
     }
 }

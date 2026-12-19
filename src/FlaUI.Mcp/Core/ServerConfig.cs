@@ -102,6 +102,14 @@ public sealed class ServerConfig
     [JsonPropertyName("staleImageOnUserInput")]
     public bool StaleImageOnUserInput { get; set; } = true;
 
+    /// <summary>
+    /// After its input, an action (click, key, type, fill, drag, scroll) waits up to this long (ms, 0..10000)
+    /// for the target window to stop changing (no pixel motion for 200 ms) and reports what changed, so the
+    /// model needs no extra round trip to learn whether the input did anything. 0 = actions never settle.
+    /// </summary>
+    [JsonPropertyName("settleMaxMs")]
+    public int SettleMaxMs { get; set; } = 1000;
+
     /// <summary>Show the always-on-top "agent is driving" overlay while a control lock is held.</summary>
     [JsonPropertyName("overlay")]
     public bool Overlay { get; set; } = true;
@@ -349,6 +357,7 @@ public static class ConfigLoader
             }
         }
         config.MaxScreenshotEdge = Math.Clamp(config.MaxScreenshotEdge, 256, 8192);
+        config.SettleMaxMs = Math.Clamp(config.SettleMaxMs, 0, 10000);
         config.IdleResumeSeconds = Math.Max(0, config.IdleResumeSeconds);
         config.AuditDir = string.IsNullOrWhiteSpace(config.AuditDir) ? "" : Environment.ExpandEnvironmentVariables(config.AuditDir);
         config.GrantsPath = string.IsNullOrWhiteSpace(config.GrantsPath) ? DefaultGrantsPath : Environment.ExpandEnvironmentVariables(config.GrantsPath);

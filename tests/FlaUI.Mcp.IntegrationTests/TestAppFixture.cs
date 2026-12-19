@@ -48,7 +48,9 @@ public class TestAppFixture : IAsyncLifetime
     public SessionManager SafetySession { get; private set; } = null!;
     public AuditLog SafetyAudit { get; private set; } = null!;
     public AccessPolicy SafetyPolicy { get; private set; } = null!;
-    public DenyPrompter SafetyPrompter { get; private set; } = null!;
+
+    /// <summary>The safety graph's prompter: denies unless a test sets Allow (and restores it in finally).</summary>
+    public SwitchablePrompter SafetyPrompter { get; private set; } = null!;
 
     public string WinFormsHandle { get; private set; } = "";
     public string WpfHandle { get; private set; } = "";
@@ -101,9 +103,9 @@ public class TestAppFixture : IAsyncLifetime
         var elements = new ElementRegistry();
         var frames = new FrameStore();
         (FunctionalSession, FunctionalRegistry, FunctionalServices, FunctionalGate, FunctionalState, FunctionalAudit) =
-            BuildGraph(FunctionalConfig, shared, elements, frames);
+            BuildGraph(FunctionalConfig, shared, elements, frames, state => new DenyPrompter());
         (SafetySession, SafetyRegistry, SafetyServices, SafetyGateInstance, SafetyState, SafetyAudit) =
-            BuildGraph(SafetyConfig, shared, elements, frames);
+            BuildGraph(SafetyConfig, shared, elements, frames, state => SafetyPrompter = new SwitchablePrompter(state));
 
         _winFormsProcess = LaunchTestApp(winFormsPath);
         _wpfProcess = LaunchTestApp(wpfPath);
@@ -171,15 +173,16 @@ public class TestAppFixture : IAsyncLifetime
 
     /// <summary>
     /// Mirrors Program.cs's object graph: config, audit, ui thread, safety gate, session manager,
-    /// services, tool registry and the five Register calls. Test-controlled config per fixture use.
+    /// services, tool registry and the five Register calls. Test-controlled config and prompter per fixture use.
     /// </summary>
     private (SessionManager, ToolRegistry, Services, SafetyGate, SafetyState, AuditLog) BuildGraph(
-        ServerConfig config, SessionManager session, ElementRegistry elements, FrameStore frames)
+        ServerConfig config, SessionManager session, ElementRegistry elements, FrameStore frames,
+        Func<SafetyState, IUserPrompter> prompterFor)
     {
         var audit = new AuditLog(config.AuditDir);
         var state = new SafetyState(config);
         var policy = new AccessPolicy(config);
-        IUserPrompter prompter = config.Prompts == "dialog" ? new DialogPrompter(Ui, config) : new DenyPrompter();
+        var prompter = prompterFor(state);
         IOverlay overlay = config.Overlay ? new ControlOverlay(Ui, config) : new NullOverlay();
         ScreenCapture.CaptureScope = overlay.HideScope;
         var gate = new SafetyGate(state, policy, prompter, overlay, config);
@@ -461,6 +464,39 @@ public class TestAppFixture : IAsyncLifetime
         {
             // best effort.
         }
+    }
+}
+
+/// <summary>
+/// Prompter of the safety graph: answers like <see cref="DenyPrompter"/> until a test sets <see cref="Allow"/>.
+/// Allowing behaves like a human at the real dialog: the click that answers it is user input on that graph's
+/// state, noted before the answer is returned.
+/// </summary>
+public sealed class SwitchablePrompter : IUserPrompter
+{
+    private readonly SafetyState _state;
+    private int _confirmations;
+
+    public SwitchablePrompter(SafetyState state) => _state = state;
+
+    public bool Allow { get; set; }
+
+    /// <summary>Confirmation prompts shown so far (each one a dialog a human would have seen).</summary>
+    public int Confirmations => Volatile.Read(ref _confirmations);
+
+    public Task<PromptAnswer> AskAccessAsync(AccessPrompt prompt, CancellationToken cancel) => Task.FromResult(Answer());
+
+    public Task<PromptAnswer> ConfirmAsync(ConfirmPrompt prompt, CancellationToken cancel)
+    {
+        Interlocked.Increment(ref _confirmations);
+        return Task.FromResult(Answer());
+    }
+
+    private PromptAnswer Answer()
+    {
+        if (!Allow) return PromptAnswer.Unavailable;
+        _state.NoteUserInput("mouse");
+        return PromptAnswer.AllowSession;
     }
 }
 

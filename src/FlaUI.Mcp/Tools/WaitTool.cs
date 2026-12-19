@@ -1,5 +1,4 @@
 using System.Text.Json;
-using System.Drawing;
 using System.Text.RegularExpressions;
 using FlaUI.Core.AutomationElements;
 using FlaUI.Core.Conditions;
@@ -10,8 +9,10 @@ namespace PlaywrightWindows.Mcp.Tools;
 
 /// <summary>
 /// Waits for conditions on one window (AND-combined): element appears/disappears (name substring, optionally
-/// narrowed by role/automation_id), title regex, UI stability (no StructureChanged events for 300 ms and
-/// &lt;0.5% pixel difference between two captures 250 ms apart) or a plain delay. Perception kind — no injection.
+/// narrowed by role/automation_id), title regex, UI stability or a plain delay. Stable = no pixel motion and
+/// no UI Automation structure change for 200 ms (<see cref="SettleProbe"/>, sampling about every 50 ms);
+/// changes in under 0.5% of the sampled cells (a blinking caret, a small spinner) do not count. Perception
+/// kind — no injection.
 /// </summary>
 public sealed class WaitTool : ToolBase
 {
@@ -30,10 +31,12 @@ public sealed class WaitTool : ToolBase
         "Waits until all given conditions hold on one window (default foreground): element={query, role?, " +
         "automation_id?, state: \"appears\"(default)|\"disappears\"} — a name substring, optionally narrowed by " +
         "role (button, edit, listitem, …) and automation_id; title (regex over the window title); stable=true " +
-        "(no UI Automation structure changes for 300 ms and <0.5% pixel difference 250 ms apart); ms (plain " +
-        "delay). timeout_ms 100..60000 (default 5000), polling every 150 ms. Returns { satisfied, waited_ms, " +
-        "conditions }; on timeout it returns status timeout — call windows_snapshot/windows_screenshot to see " +
-        "the current state.";
+        "(no pixel motion and no UI Automation structure change for 200 ms; changes in under 0.5% of the sampled " +
+        "cells, such as a blinking caret or a small spinner, do not count); ms (plain delay). Actions already " +
+        "wait for their window to settle (no pixel motion for 200 ms), so stable is rarely needed after one. " +
+        "timeout_ms 100..60000 (default 5000); element, title and ms are polled every 150 ms. Returns " +
+        "{ satisfied, waited_ms, conditions }; on timeout it returns status timeout — call " +
+        "windows_snapshot/windows_screenshot to see the current state.";
 
     public override object InputSchema => new
     {
@@ -93,105 +96,60 @@ public sealed class WaitTool : ToolBase
             }
         }
 
+        if (wantStable && window.Minimized)
+        {
+            // A minimized window has no pixels: stability could only ever time out.
+            throw new ToolException("window_minimized", $"{window.Handle} ('{window.Title}') is minimized.",
+                $"Call windows_focus window={window.Handle} first (it restores the window), then call windows_wait again.");
+        }
+
         var windowElement = _s.Session.GetWindow(window);
-        FlaUI.Core.EventHandlers.StructureChangedEventHandlerBase? handler = null;
-        var lastChange = Environment.TickCount64;
-        try
+        var started = Environment.TickCount64;
+        using var probe = wantStable ? SettleProbe.Begin(_s, window, trackStructure: true, allowScreenCopy: true) : null;
+        var elementOk = false;
+        var titleOk = false;
+        var stableOk = false;
+        var stableRatio = 1.0;
+        var msOk = false;
+        while (true)
         {
-            if (wantStable)
+            ctx.ThrowIfCancelled();
+            if (probe != null && !stableOk)
             {
-                handler = windowElement.RegisterStructureChangedEvent(TreeScope.Subtree,
-                    (_, _, _) => lastChange = Environment.TickCount64);
+                var change = await probe.WaitAsync((int)Math.Max(0, timeoutMs - (Environment.TickCount64 - started)), ctx.Cancel);
+                // A window that closed is gone, not stable.
+                stableOk = change.Settled && !change.Closed;
+                stableRatio = probe.LastMotionRatio;
+            }
+            elementOk = elementCond == null || CheckElement(windowElement, elementCond);
+            titleOk = titleRegex == null || titleRegex.IsMatch(Native.GetWindowText(window.Hwnd));
+            msOk = delayMs == 0 || Environment.TickCount64 - started >= delayMs;
+
+            if (elementOk && titleOk && (!wantStable || stableOk) && msOk)
+            {
+                return JsonResult(new
+                {
+                    ok = true,
+                    satisfied = true,
+                    waited_ms = Environment.TickCount64 - started,
+                    conditions = Report(elementCond, titleRegex, wantStable, delayMs, elementOk, titleOk, stableOk, stableRatio, msOk)
+                });
             }
 
-            var started = Environment.TickCount64;
-            var elementOk = false;
-            var titleOk = false;
-            var stableOk = false;
-            var stableRatio = 1.0;
-            var msOk = false;
-            while (true)
+            if (Environment.TickCount64 - started >= timeoutMs)
             {
-                ctx.ThrowIfCancelled();
-                elementOk = elementCond == null || CheckElement(windowElement, elementCond);
-                titleOk = titleRegex == null || titleRegex.IsMatch(Native.GetWindowText(window.Hwnd));
-                msOk = delayMs == 0 || Environment.TickCount64 - started >= delayMs;
-
-                if (wantStable && !stableOk)
+                var conditions = Report(elementCond, titleRegex, wantStable, delayMs, elementOk, titleOk, stableOk, stableRatio, msOk);
+                throw new ToolException("timeout",
+                    $"Condition(s) not met within {timeoutMs}ms ({JsonSerializer.Serialize(conditions, McpProtocol.JsonOptions)}).",
+                    "Call windows_snapshot or windows_screenshot to see the current state, then adjust the conditions or act.")
                 {
-                    (stableOk, stableRatio) = await CheckStableAsync(window, lastChange, ctx);
-                }
-
-                if (elementOk && titleOk && (!wantStable || stableOk) && msOk)
-                {
-                    return JsonResult(new
-                    {
-                        ok = true,
-                        satisfied = true,
-                        waited_ms = Environment.TickCount64 - started,
-                        conditions = Report(elementCond, titleRegex, wantStable, delayMs, elementOk, titleOk, stableOk, stableRatio, msOk)
-                    });
-                }
-
-                if (Environment.TickCount64 - started >= timeoutMs)
-                {
-                    var conditions = Report(elementCond, titleRegex, wantStable, delayMs, elementOk, titleOk, stableOk, stableRatio, msOk);
-                    throw new ToolException("timeout",
-                        $"Condition(s) not met within {timeoutMs}ms ({conditions}).",
-                        "Call windows_snapshot or windows_screenshot to see the current state, then adjust the conditions or act.")
-                    {
-                        IsError = false,
-                        Payload = new { waited_ms = Environment.TickCount64 - started, conditions }
-                    };
-                }
-
-                await Task.Delay(150, ctx.Cancel);
+                    IsError = false,
+                    Payload = new { waited_ms = Environment.TickCount64 - started, conditions }
+                };
             }
-        }
-        finally
-        {
-            try
-            {
-                if (handler != null &&
-                    windowElement.FrameworkAutomationElement is FlaUI.Core.AutomationElements.Infrastructure.IAutomationElementEventUnsubscriber unsubscriber)
-                {
-                    unsubscriber.UnregisterStructureChangedEventHandler(handler);
-                }
-            }
-            catch
-            {
-                // Provider may already be gone; nothing left to clean up.
-            }
-        }
-    }
 
-    private async Task<(bool ok, double ratio)> CheckStableAsync(WindowInfo window, long lastChange, ToolContext ctx)
-    {
-        if (window.Bounds.IsEmpty)
-        {
-            return (false, 1.0);
+            await Task.Delay(150, ctx.Cancel);
         }
-        var quiet = Environment.TickCount64 - lastChange > 300;
-        ScreenCapture.Captured first;
-        ScreenCapture.Captured second;
-        try
-        {
-            first = ScreenCapture.Window(window);
-            await Task.Delay(250, ctx.Cancel);
-            second = ScreenCapture.Window(window);
-        }
-        catch (ToolException)
-        {
-            return (false, 1.0);
-        }
-        using var a = first.Bitmap;
-        using var b = second.Bitmap;
-        var (da, _) = ImageOps.FitLongEdge(a, 256);
-        var (db, _) = ImageOps.FitLongEdge(b, 256);
-        using var da2 = da;
-        using var db2 = db;
-        var ratio = ImageOps.DifferenceRatio(da2, db2);
-        return (quiet && ratio < 0.005, ratio);
     }
 
     private static bool CheckElement(Window windowElement, ElementCondition cond)

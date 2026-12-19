@@ -16,8 +16,9 @@ public sealed record KillSwitchStatus(string Hotkey, bool HotkeyRegistered, stri
 
 /// <summary>
 /// Every tool funnels its safety decisions through here: tiered access per target process, blocked apps,
-/// the user-input yield, the control lock/overlay, risky-click confirmation, the password guard, focus safety
-/// and the kill switch. YOLO mode short-circuits grants, confirmations, the yield and the password guard only.
+/// the user-input yield, the control lock/overlay, risky-control confirmation (clicks and activation keys), the
+/// password guard, focus safety and the kill switch. YOLO mode short-circuits grants, confirmations, the yield
+/// and the password guard only.
 /// </summary>
 public sealed class SafetyGate
 {
@@ -209,12 +210,19 @@ public sealed class SafetyGate
         };
     }
 
-    /// <summary>Confirmation gate for clicks on risky controls (Pay, Delete permanently, …).</summary>
-    public async Task ConfirmRiskyAsync(string? elementName, string action, WindowInfo window, ToolContext ctx)
+    /// <summary>
+    /// Confirmation gate for activating risky controls (Pay, Delete permanently, …) by click or key.
+    /// <paramref name="notDone"/> ends the refusal message with what was withheld; <paramref name="chordsSent"/>
+    /// tells a key sequence's caller how many of its chords had already gone out. True only when a prompt was
+    /// shown and the human allowed it (the answer then does not count as the user taking over, see
+    /// <see cref="SafetyState.ResumeAfterApproval"/>); false when no risky pattern matched or in YOLO.
+    /// </summary>
+    public async Task<bool> ConfirmRiskyAsync(string? elementName, string action, WindowInfo window, ToolContext ctx,
+        string notDone = "Nothing was clicked.", int? chordsSent = null)
     {
-        if (Config.Yolo) return;
+        if (Config.Yolo) return false;
         var pattern = Policy.MatchRisky(elementName);
-        if (pattern == null) return;
+        if (pattern == null) return false;
 
         PromptAnswer answer;
         try
@@ -233,13 +241,17 @@ public sealed class SafetyGate
             Console.Error.WriteLine($"confirmation prompt failed: {ex.Message}");
         }
 
-        if (answer is PromptAnswer.AllowSession or PromptAnswer.AllowAlways) return;
+        if (answer is PromptAnswer.AllowSession or PromptAnswer.AllowAlways)
+        {
+            State.ResumeAfterApproval();
+            return true;
+        }
         throw new ToolException("needs_user_confirmation",
-            $"\"{elementName}\" in {window.ProcessName} matches risky pattern /{pattern}/ and the human did not confirm ({answer}). Nothing was clicked.",
+            $"\"{elementName}\" in {window.ProcessName} matches risky pattern /{pattern}/ and the human did not confirm ({answer}). {notDone}",
             "Stop and ask the user to confirm this exact action. Retry only after they say yes; they will see a confirmation dialog.")
         {
             IsError = false,
-            Payload = new { element = elementName, pattern, app = window.ProcessName, action, answer = answer.ToString() }
+            Payload = new { element = elementName, pattern, app = window.ProcessName, action, answer = answer.ToString(), chords_sent = chordsSent }
         };
     }
 

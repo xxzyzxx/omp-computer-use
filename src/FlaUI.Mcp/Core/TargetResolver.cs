@@ -316,13 +316,17 @@ public static class TargetResolver
             "Call windows_snapshot to get fresh refs, or click by x,y from a screenshot instead.");
     }
 
-    /// <summary>Best-effort UIA element name at a physical point (used by the risky-click gate for coordinate targets).</summary>
-    public static string? TryNameAtPoint(Services services, WindowInfo window, Point physical)
+    /// <summary>
+    /// Best-effort UIA element at a physical point: its role, named as snapshot lines name it, and its name.
+    /// Null when nothing answers. Coordinate clicks use it for the risky-click gate and to report what they hit.
+    /// </summary>
+    public static (string Role, string? Name)? TryElementAtPoint(Services services, WindowInfo window, Point physical)
     {
         try
         {
             var element = services.Session.AutomationFor(window).FromPoint(physical);
-            return element?.Properties.Name.ValueOrDefault;
+            if (element == null) return null;
+            return (SnapshotBuilder.RoleName(element.Properties.ControlType.ValueOrDefault), element.Properties.Name.ValueOrDefault);
         }
         catch
         {

@@ -9,7 +9,8 @@ namespace PlaywrightWindows.Mcp.Tools;
 /// <summary>
 /// Drag & drop between two targets (ref/mark/x,y each): eased move to the start, mouse down, optional hold,
 /// <c>steps</c> eased moves about 8 ms apart, a short dwell on the destination, release. Held through
-/// HeldInput; releases the button on any failure, cancellation or user activity.
+/// HeldInput; releases the button on any failure, cancellation or user activity. Afterwards the destination
+/// window settles and the result reports what changed there.
 /// </summary>
 public sealed class DragTool : ToolBase
 {
@@ -32,7 +33,8 @@ public sealed class DragTool : ToolBase
         "mouse-down before moving, default 150 — Explorer needs it), modifiers [ctrl,shift,alt,win] (e.g. " +
         "[\"ctrl\"] to copy). Both endpoint windows need control access; the drag is refused before any input if " +
         "either is ungranted or blocked. The mouse button is released even when the drag fails or is cancelled. " +
-        "x,y endpoints fail with stale_image when their image is out of date. Returns the physical from/to points used.";
+        "x,y endpoints fail with stale_image when their image is out of date. Returns the physical from/to points used. " +
+        ActionArgs.ScreenDescription + " It watches the destination window.";
 
     public override object InputSchema => new
     {
@@ -68,7 +70,8 @@ public sealed class DragTool : ToolBase
             button = new { type = "string", @enum = new[] { "left" }, description = "Only left is supported (default left)" },
             steps = new { type = "integer", description = "Interpolated moves, 1..100 (default 12)" },
             hold_ms = new { type = "integer", description = "Pause after mouse-down, 0..2000 (default 150)" },
-            modifiers = new { type = "array", items = new { type = "string", @enum = new[] { "ctrl", "shift", "alt", "win" } }, description = "Held during the drag (e.g. [\"ctrl\"] to copy)" }
+            modifiers = new { type = "array", items = new { type = "string", @enum = new[] { "ctrl", "shift", "alt", "win" } }, description = "Held during the drag (e.g. [\"ctrl\"] to copy)" },
+            settle = ActionArgs.SettleProperty
         },
         required = new[] { "from", "to" }
     };
@@ -112,6 +115,7 @@ public sealed class DragTool : ToolBase
         ctx.Gate.EnsurePointerTarget(toTarget.Window, toPoint);
         ctx.Gate.EnsurePointerTarget(fromTarget.Window, fromPoint, activate: false);
 
+        using var probe = ActionArgs.WantSettle(arguments, ctx, _s, toTarget.Window) ? SettleProbe.Begin(_s, toTarget.Window) : null;
         Injector.MoveTo(fromPoint, () => ctx.Gate.ThrowIfUserActive("the pointer move", ctx));
         var down = false;
         try
@@ -156,7 +160,11 @@ public sealed class DragTool : ToolBase
             }
         }
 
-        await Task.Delay(ClickTool.SettleMs, ctx.Cancel);
+        var screen = probe == null ? null : await probe.WaitAsync(ctx.Config.SettleMaxMs, ctx.Cancel);
+        if (probe == null)
+        {
+            await Task.Delay(ClickTool.SettleMs, ctx.Cancel);
+        }
 
         return JsonResult(new
         {
@@ -167,7 +175,8 @@ public sealed class DragTool : ToolBase
             to = new { x = toPoint.X, y = toPoint.Y },
             steps,
             hold_ms = holdMs,
-            window = fromTarget.Window.Handle
+            window = fromTarget.Window.Handle,
+            screen = screen?.ToJson()
         });
     }
 }
