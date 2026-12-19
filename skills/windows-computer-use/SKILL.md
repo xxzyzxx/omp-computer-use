@@ -113,6 +113,8 @@ Coordinate rule: **`x,y` are pixels of the latest image** (screenshot or zoom), 
 physical screen pixels and not tree coordinates. Pass `image_id` (e.g. `"s12"`) to
 target an earlier image. The result header's `image` field carries the mapping; the
 server converts to physical pixels for you. Never mix image pixels with physical ones.
+Every window carries its monitor id, and a screenshot never spans monitors unless you
+pass `monitor: "all"`.
 
 Coordinates expire. An `x,y` click, hover, drag or wheel scroll returns `stale_image`
 and sends nothing when its image is out of date: the user touched the mouse or
