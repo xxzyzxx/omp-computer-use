@@ -45,38 +45,12 @@ public class M9_GameModeTests
 
     private static bool IsDown(int vk) => (GetAsyncKeyState(vk) & 0x8000) != 0;
 
-    /// <summary>
-    /// Starts the game, finds its window handle, puts it in front and waits until the screen shows it whole: a
-    /// screen copy taken during the window's open animation shows it faded over whatever was behind it.
-    /// </summary>
-    private async Task<(GameTestAppProcess Game, string Handle)> StartGameAsync(params string[] args)
-    {
-        var game = await GameTestAppProcess.StartAsync(args);
-        try
-        {
-            var handle = _f.FunctionalSession.TryGetWindowInfo(game.Hwnd)!.Handle;
-            var focus = await _f.Call("windows_focus", new { window = handle });
-            Assert.False(focus.IsError, $"windows_focus failed: {focus.RawText}");
-            var (inFront, _) = await game.State.WaitAsync(s => s.Foreground == 1, 3000);
-            Assert.True(inFront, "The game window did not come to the front.");
-            Assert.True(await game.WaitUntilOnScreenAsync(3000), "The game's strip never became readable on screen.");
-            return (game, handle);
-        }
-        catch
-        {
-            game.Dispose();
-            throw;
-        }
-    }
+    private Task<(GameTestAppProcess Game, string Handle)> StartGameAsync(params string[] args) => GameTesting.StartAsync(_f, args);
 
     private Task<ToolCallResult> GameInputAsync(string handle, object[] events, bool keepHeld = false, bool screenshot = false)
         => _f.Call("windows_game_input", new { window = handle, events, keep_held = keepHeld, screenshot });
 
-    private static void AssertOk(ToolCallResult result, string what)
-    {
-        Assert.False(result.IsError, $"{what} failed: {result.RawText}");
-        Assert.True(result.Header?["ok"]?.GetValue<bool>() == true, $"{what} did not return ok: {result.RawText}");
-    }
+    private static void AssertOk(ToolCallResult result, string what) => GameTesting.AssertOk(result, what);
 
     [Fact]
     public async Task GameStatus_ListsTheGameWithItsProfile_AndNoOrdinaryWindow()
@@ -728,6 +702,8 @@ internal sealed class FailingFrameSource : IGameFrameSource
     public int ActiveSessions => 0;
 
     public WindowFrame Capture(IntPtr hwnd, FrameRequest request, CancellationToken cancel) => throw new FrameSourceException(Reason);
+
+    public GridSample SampleGrid(IntPtr hwnd, in GridRequest request, byte[] into, CancellationToken cancel) => throw new FrameSourceException(Reason);
 
     public void StopAll()
     {

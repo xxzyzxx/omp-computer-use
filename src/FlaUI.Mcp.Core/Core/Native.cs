@@ -269,6 +269,52 @@ internal static class Native
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)] private static extern bool QueryFullProcessImageNameW(IntPtr hProcess, uint dwFlags, StringBuilder lpExeName, ref int lpdwSize);
     [DllImport("kernel32.dll")] public static extern bool ProcessIdToSessionId(uint dwProcessId, out uint pSessionId);
     [DllImport("kernel32.dll")] public static extern uint WTSGetActiveConsoleSessionId();
+    [DllImport("kernel32.dll")] private static extern IntPtr CreateWaitableTimerExW(IntPtr lpTimerAttributes, IntPtr lpTimerName, uint dwFlags, uint dwDesiredAccess);
+    [DllImport("kernel32.dll")] private static extern bool SetWaitableTimerEx(IntPtr hTimer, ref long lpDueTime, int lPeriod, IntPtr pfnCompletionRoutine,
+        IntPtr lpArgToCompletionRoutine, IntPtr wakeContext, uint tolerableDelay);
+    [DllImport("kernel32.dll")] private static extern unsafe uint WaitForMultipleObjects(uint nCount, IntPtr* lpHandles, bool bWaitAll, uint dwMilliseconds);
+
+    /// <summary>
+    /// Waits <paramref name="ms"/> milliseconds or until <paramref name="cancel"/> is set, on a high-resolution waitable timer
+    /// (Windows 10 1803 and later): it wakes within about a millisecond, where a timed wait rounds up to the next tick of
+    /// the 15.6 ms system timer, without raising the timer resolution of the whole process. Falls back to a timed wait.
+    /// Allocates nothing; a frame watcher sleeps between samples with it.
+    /// </summary>
+    public static unsafe void PreciseSleep(int ms, WaitHandle cancel)
+    {
+        const uint highResolution = 0x2, timerAllAccess = 0x1F0003, infinite = 0xFFFFFFFF;
+        var timer = CreateWaitableTimerExW(IntPtr.Zero, IntPtr.Zero, highResolution, timerAllAccess);
+        if (timer == IntPtr.Zero)
+        {
+            cancel.WaitOne(ms);
+            return;
+        }
+        try
+        {
+            var due = -10_000L * ms; // relative, in 100 ns units
+            if (!SetWaitableTimerEx(timer, ref due, 0, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero, 0))
+            {
+                cancel.WaitOne(ms);
+                return;
+            }
+            var safe = cancel.SafeWaitHandle;
+            var added = false;
+            safe.DangerousAddRef(ref added);
+            try
+            {
+                var handles = stackalloc IntPtr[] { timer, safe.DangerousGetHandle() };
+                WaitForMultipleObjects(2, handles, false, infinite);
+            }
+            finally
+            {
+                if (added) safe.DangerousRelease();
+            }
+        }
+        finally
+        {
+            CloseHandle(timer);
+        }
+    }
 
     public static IntPtr GetWindowLongPtr(IntPtr hWnd, int nIndex) => GetWindowLongPtr64(hWnd, nIndex);
     public static IntPtr SetWindowLongPtr(IntPtr hWnd, int nIndex, IntPtr value) => SetWindowLongPtr64(hWnd, nIndex, value);

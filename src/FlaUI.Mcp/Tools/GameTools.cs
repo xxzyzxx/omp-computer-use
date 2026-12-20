@@ -197,7 +197,14 @@ public sealed class GameInputTool : ToolBase
         "(tap); mouse_move {dx, dy, ms=0} (RELATIVE mouse counts — turns a mouse-look camera; +dx right, +dy down); " +
         "mouse_to {x, y, image_id?} (absolute, pixels of the latest screenshot — for menus and inventories where " +
         "the cursor is visible); button_down / button_up {button}; click {button=left, hold_ms=50}; scroll " +
-        "{amount} (wheel notches, + = up); text {text} (types into a focused in-game text box); wait {ms}. Buttons " +
+        "{amount} (wheel notches, + = up); text {text} (types into a focused in-game text box); wait {ms}; " +
+        "wait_change {timeout_ms, region?, min_change=0.02, since?} (until the picture, or region {x,y,width,height} in " +
+        "pixels of image_id, differs in at least min_change of its grid cells from the frame when the wait starts, or " +
+        "from image since); wait_still {timeout_ms, quiet_ms=200, region?, tolerance=0.005} (until no more than " +
+        "tolerance of the cells change between samples for quiet_ms). Prefer these to a blind wait: they return as " +
+        "soon as the screen answers. A wait that times out does not stop the sequence; the result lists every wait " +
+        "with satisfied, waited_ms and its last ratio. In an animated 3D scene wait_change is satisfied at once and " +
+        "wait_still never, unless region covers a HUD element or menu panel or tolerance is raised. Buttons " +
         "and the wheel act at the cursor: they are refused (cursor_outside_game) while it is not over the game " +
         "window, so mouse_to first when the game does not hold the cursor itself. Keys " +
         "are physical positions: a-z, 0-9, f1-f12, space, enter, esc, tab, shift, ctrl, alt, arrows, numpad0-9. " +
@@ -223,18 +230,30 @@ public sealed class GameInputTool : ToolBase
                     type = "object",
                     properties = new
                     {
-                        @do = new { type = "string", @enum = new[] { "key_down", "key_up", "key", "mouse_move", "mouse_to", "button_down", "button_up", "click", "scroll", "text", "wait" } },
+                        @do = new { type = "string", @enum = new[] { "key_down", "key_up", "key", "mouse_move", "mouse_to", "button_down", "button_up", "click", "scroll", "text", "wait", "wait_change", "wait_still" } },
                         key = new { type = "string", description = "Physical key name, e.g. w, space, esc, shift, f3, up" },
                         button = new { type = "string", @enum = new[] { "left", "right", "middle" } },
                         dx = new { type = "integer", description = "mouse_move: relative counts, + = right" },
                         dy = new { type = "integer", description = "mouse_move: relative counts, + = down" },
                         x = new { type = "number", description = "mouse_to: image pixel x" },
                         y = new { type = "number", description = "mouse_to: image pixel y" },
-                        image_id = new { type = "string", description = "mouse_to: frame the x,y refer to (default latest image)" },
+                        image_id = new { type = "string", description = "mouse_to: frame the x,y refer to; wait_change/wait_still: frame the region refers to (default latest image)" },
                         ms = new { type = "integer", description = "wait: delay; mouse_move: spread the motion over this long" },
                         hold_ms = new { type = "integer", description = "key/click: how long it is held (default 50)" },
                         amount = new { type = "integer", description = "scroll: wheel notches, + = up" },
-                        text = new { type = "string", description = "text: characters to type" }
+                        text = new { type = "string", description = "text: characters to type" },
+                        timeout_ms = new { type = "integer", description = "wait_change/wait_still: longest wait (1..10000); running out does not stop the sequence" },
+                        region = new
+                        {
+                            type = "object",
+                            description = "wait_change/wait_still: where to look, in pixels of image_id (default the whole picture)",
+                            properties = new { x = new { type = "number" }, y = new { type = "number" }, width = new { type = "number" }, height = new { type = "number" } },
+                            required = new[] { "x", "y", "width", "height" }
+                        },
+                        min_change = new { type = "number", description = "wait_change: share of the region's grid cells that must differ (default 0.02)" },
+                        since = new { type = "string", description = "wait_change: image_id of an earlier screenshot whose picture is the baseline (default: the frame when the wait starts)" },
+                        quiet_ms = new { type = "integer", description = "wait_still: how long the region must stay still (default 200)" },
+                        tolerance = new { type = "number", description = "wait_still: share of the cells that may change between samples without counting as motion (default 0.005)" }
                     },
                     required = new[] { "do" }
                 }
@@ -267,6 +286,7 @@ public sealed class GameInputTool : ToolBase
         var wantScreenshot = GetBoolArgument(arguments, "screenshot");
         var format = GetStringArgument(arguments, "format");
         if (format != null) ImageOps.ResolveFormat(format, game: true, ctx.Config.GameImageFormat); // refuse a bad format before any input
+        var run = new SequenceRun(window, profile, ctx, WatchSpecs(events, window));
 
         await ctx.Gate.EnsureControlAsync(window, ctx);
         ctx.ThrowIfCancelled();
@@ -284,8 +304,9 @@ public sealed class GameInputTool : ToolBase
         var exited = false;
         try
         {
-            foreach (var ev in events)
+            for (var index = 0; index < events.Count; index++)
             {
+                var ev = events[index];
                 ctx.ThrowIfCancelled();
                 if (!Native.IsWindow(window.Hwnd))
                 {
@@ -298,7 +319,16 @@ public sealed class GameInputTool : ToolBase
                 }
                 ctx.Gate.ThrowIfUserActive("the game input sequence", ctx);
                 ctx.Gate.EnsureForeground(window);
-                await RunAsync(ev, window, ctx);
+                try
+                {
+                    await RunAsync(ev, index, run);
+                }
+                catch (ToolException) when (!Native.IsWindow(window.Hwnd))
+                {
+                    // The game went away under the event (a wait on its picture fails then): game_exited, not that failure.
+                    exited = true;
+                    break;
+                }
                 executed++;
             }
             completed = !exited;
@@ -333,7 +363,8 @@ public sealed class GameInputTool : ToolBase
             profile = profile.DisplayName,
             executed,
             duration_ms = (int)sw.ElapsedMilliseconds,
-            held = new { keys, buttons }
+            held = new { keys, buttons },
+            waits = run.Waits.Count > 0 ? run.Waits : null
         });
 
         if (wantScreenshot && ctx.CallTool != null)
@@ -398,8 +429,51 @@ public sealed class GameInputTool : ToolBase
         return (window, profile);
     }
 
-    private async Task RunAsync(GameEvent ev, WindowInfo window, ToolContext ctx)
+    /// <summary>One sequence's window, profile and call, the prepared waits by event index, and what its waits reported.</summary>
+    private sealed record SequenceRun(WindowInfo Window, GameProfile Profile, ToolContext Ctx, Dictionary<int, GameWatch.Spec> Watches)
     {
+        public List<object> Waits { get; } = new();
+    }
+
+    /// <summary>
+    /// The waits of a sequence by event index, their regions and baselines resolved and checked before the first event goes
+    /// out: a wait that names an image of another window must not stop a manoeuvre half way.
+    /// </summary>
+    private Dictionary<int, GameWatch.Spec> WatchSpecs(IReadOnlyList<GameEvent> events, WindowInfo window)
+    {
+        var specs = new Dictionary<int, GameWatch.Spec>();
+        for (var index = 0; index < events.Count; index++)
+        {
+            var ev = events[index];
+            if (ev.Kind is not (GameEventKind.WaitChange or GameEventKind.WaitStill)) continue;
+            var change = ev.Kind == GameEventKind.WaitChange;
+            var region = ev.Region is { } rect ? new GameRegion(_s.Frames.Require(ev.ImageId), rect) : null;
+            var since = ev.Since == null
+                ? null
+                : _s.Frames.Get(ev.Since) ?? throw new ToolException("bad_request", $"events[{index}].since={ev.Since} is not a recent screenshot.",
+                    "Pass the image_id of a recent windows_screenshot of the game, or omit since to compare with the picture when the wait starts.");
+            var spec = new GameWatch.Spec
+            {
+                TimeoutMs = ev.Ms,
+                Change = change,
+                ChangeRegion = change ? region : null,
+                MinChange = ev.MinChange,
+                Since = since,
+                Still = !change,
+                StillRegion = change ? null : region,
+                QuietMs = ev.QuietMs,
+                Tolerance = ev.Tolerance,
+                MaxEdge = _s.Config.MaxScreenshotEdge
+            };
+            GameWatch.Validate(spec, window);
+            specs[index] = spec;
+        }
+        return specs;
+    }
+
+    private async Task RunAsync(GameEvent ev, int index, SequenceRun run)
+    {
+        var (window, ctx) = (run.Window, run.Ctx);
         switch (ev.Kind)
         {
             case GameEventKind.KeyDown:
@@ -467,6 +541,21 @@ public sealed class GameInputTool : ToolBase
                 break;
             case GameEventKind.Wait:
                 await HoldAsync(ev.Ms, "the wait", ctx);
+                break;
+            case GameEventKind.WaitChange:
+            case GameEventKind.WaitStill:
+                var outcome = await GameWatch.RunAsync(run.Profile, _s.GameFrames, window, run.Watches[index], FrameWatcher.System,
+                    () => ctx.Gate.ThrowIfUserActive("the wait", ctx), ctx.Cancel);
+                var change = ev.Kind == GameEventKind.WaitChange;
+                run.Waits.Add(new
+                {
+                    @event = index,
+                    @do = change ? "wait_change" : "wait_still",
+                    satisfied = outcome.Satisfied,
+                    waited_ms = outcome.WaitedMs,
+                    ratio = Math.Round((change ? outcome.ChangeRatio : outcome.MotionRatio) ?? 0, 4),
+                    method = outcome.Method
+                });
                 break;
         }
     }

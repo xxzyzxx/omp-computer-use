@@ -100,6 +100,17 @@ public sealed class WindowSampler : IDisposable
     /// <summary>Screen pixels of <paramref name="physical"/> (BitBlt SRCCOPY, as Graphics.CopyFromScreen does) into the buffer.</summary>
     private unsafe void CopyScreen(Rectangle physical, byte[] grid, int columns, int rows)
     {
+        var bits = CopyScreen(physical, out var stride);
+        ImageOps.Thumbnail(bits, stride, physical.Width, physical.Height, grid, columns, rows);
+    }
+
+    /// <summary>
+    /// Copies the screen pixels of <paramref name="physical"/> (BitBlt SRCCOPY) to the top-left of the reused buffer and
+    /// returns its first pixel and row stride, valid until the next call: a game's frame watcher reads the cells it
+    /// samples from there. GDI failures throw <see cref="Win32Exception"/>.
+    /// </summary>
+    internal unsafe byte* CopyScreen(Rectangle physical, out int stride)
+    {
         Reserve(physical.Width, physical.Height);
         var screen = Native.GetDC(IntPtr.Zero);
         try
@@ -114,7 +125,8 @@ public sealed class WindowSampler : IDisposable
             Native.ReleaseDC(IntPtr.Zero, screen);
         }
         Native.GdiFlush();
-        ImageOps.Thumbnail((byte*)_bits, _width * 4, physical.Width, physical.Height, grid, columns, rows);
+        stride = _width * 4;
+        return (byte*)_bits;
     }
 
     /// <summary>Makes the DIB section at least <paramref name="width"/> x <paramref name="height"/>; it only ever grows.</summary>

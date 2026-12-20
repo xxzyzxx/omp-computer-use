@@ -104,10 +104,10 @@ substring, or a process name. Targeting order everywhere: `ref` → `mark` → `
 | `windows_close` | Close a window. | `window` / `ref` |
 | `windows_clipboard_read` | Read clipboard text. | — |
 | `windows_clipboard_write` | Write clipboard text. | `text` |
-| `windows_wait` | Wait for UI quiet (`stable`: no pixel motion and no UIA structure change for 200 ms), an element state, a title or a delay. Not needed after an action, which settles on its own. | `window`, `stable`, `element`, `title`, `ms`, `timeout_ms` |
+| `windows_wait` | Wait for UI quiet (`stable`: no pixel motion and no UIA structure change for 200 ms), an element state, a title or a delay. Not needed after an action, which settles on its own. On a game window `stable` and `changed` watch the picture (optionally a `region`), and `screenshot: true` returns the frame that satisfied the wait. | `window`, `stable`, `changed`, `element`, `title`, `ms`, `timeout_ms`; games: `quiet_ms`, `tolerance`, `region`, `image_id`, `screenshot` |
 | `windows_batch` | Run 2+ steps in one call, return a final snapshot diff or screenshot. Steps settle on their own and each entry in `results` carries the step's `screen`; `wait_stable_between: false` runs them with `settle: false`. | `steps`, `wait_stable_between`, `return: "snapshot_diff"\|"screenshot"` |
 | `windows_game_status` | Game mode: open game windows (foreground, maximized, responding), which control path applies, exit codes of game processes seen this session. Ungated. | — |
-| `windows_game_input` | Game mode: timed hardware-level input sequence for a game window only (scan-code keys, relative mouse motion, buttons, wheel, text). `screenshot: true` appends the first frame captured after the sequence. | `events`, `window`, `keep_held`, `screenshot`, `format`, `release_all` |
+| `windows_game_input` | Game mode: timed hardware-level input sequence for a game window only (scan-code keys, relative mouse motion, buttons, wheel, text, and waits on the picture: `wait_change`, `wait_still`). `screenshot: true` appends the first frame captured after the sequence. | `events`, `window`, `keep_held`, `screenshot`, `format`, `release_all` |
 | `windows_request_access` | Ask the human for `view`/`control` on exe names, with a one-line reason; a topmost dialog asks. | `apps`, `tier`, `reason` |
 | `windows_list_access` | Current grants and control lock state. | — |
 | `windows_release` | Drop grants and the control lock when done. | — |
@@ -202,8 +202,24 @@ Notes:
   after 60 s.
 - All normal gates apply: the game's exe needs a `control` grant, real keyboard or
   mouse-button input pauses the agent, and the kill switch aborts the sequence.
-- `windows_snapshot`, refs, marks and `windows_wait stable` do not work on a game
-  (no tree; the picture never settles). Use `wait` events and screenshots.
+- `windows_snapshot`, refs and marks do not work on a game (no tree). Wait on the
+  picture instead of the clock: the events `wait_change {timeout_ms, region?,
+  min_change=0.02, since?}` and `wait_still {timeout_ms, quiet_ms=200, region?,
+  tolerance=0.005}` return as soon as the region (in pixels of `image_id`, default
+  the latest image; default the whole picture) differs from the frame when the wait
+  started, or from the screenshot named in `since`, in at least `min_change` of its
+  cells, or has had no more than `tolerance` of its cells change between samples
+  for `quiet_ms`. A wait that runs out does not stop the sequence; the result's
+  `waits` lists each with `satisfied`, `waited_ms`, its last `ratio` and the capture
+  `method`. `windows_wait` on a game window takes `stable` (with `quiet_ms`,
+  `tolerance`, `region`) and `changed` (`true` or `{region, min_change, since}`),
+  and with `screenshot: true` appends the frame that satisfied the wait, or the
+  newest one on timeout. The picture is reduced to the 192×120 grid of the settle
+  logic over the client area, only the cells of the region, from the newest
+  captured frame about every 33 ms (screen copies of the client area every 50 ms
+  for `capture: "screen"`, while the game is in front). In an animated 3D scene
+  `changed` is satisfied at once and `stable` never: give a region over a HUD
+  element or menu panel, or a higher tolerance.
 - Injected input can trip anti-cheat. Use this on your own builds and offline or
   private test worlds.
 

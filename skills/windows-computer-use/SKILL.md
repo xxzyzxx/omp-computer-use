@@ -264,8 +264,20 @@ manoeuvre in one call instead of one event per call:
   where a cursor is visible (menus, inventory), followed by `click`.
 - Keys are physical names (`w`, `space`, `esc`, `shift`, `f3`, `1`…). `text` types
   into an in-game text box that is already open.
-- No snapshot, refs, marks or `windows_wait stable` on a game: use `wait` events,
-  then a screenshot, and verify from the picture.
+- No snapshot, refs or marks on a game. Wait on the picture, not the clock: in a
+  sequence, `{"do": "wait_change", "timeout_ms": 3000, "region": {...}}` returns
+  as soon as the region differs from the frame when the wait started (or from an
+  earlier screenshot named in `since`), and `{"do": "wait_still", "timeout_ms":
+  3000}` as soon as it stopped moving for `quiet_ms` (200). Use them instead of a
+  blind `wait` after anything that takes an unknown time (a menu opening, a loading
+  screen). A wait that runs out does not stop the sequence: read `waits` in the
+  result (`satisfied`, `waited_ms`, `ratio`). Between calls, `windows_wait` on the
+  game window does the same with `changed` and `stable`, and `screenshot: true`
+  returns the frame that satisfied it.
+- In an animated 3D scene `wait_change` is satisfied at once and `wait_still`
+  never: something always moves. Give a `region` (pixels of the latest screenshot,
+  or of `image_id`) over a HUD element, a menu panel or a counter, or raise
+  `tolerance` for `wait_still`.
 - You can look at a game while another window covers it (`windows_screenshot`), but
   input still needs it in front: `windows_game_input` brings it forward first.
 - Game images are JPEG; pass `format: "png"` when you need exact pixels. The

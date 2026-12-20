@@ -78,6 +78,65 @@ public static class StripDecoder
     }
 }
 
+/// <summary>Starting a GameTestApp for a test and the checks every M9 test shares.</summary>
+public static class GameTesting
+{
+    /// <summary>
+    /// Starts the game, puts it in front and waits until the screen shows it whole: a screen copy taken during the
+    /// window's open animation shows it faded over whatever was behind it.
+    /// </summary>
+    public static async Task<(GameTestAppProcess Game, string Handle)> StartAsync(TestAppFixture f, params string[] args)
+    {
+        var game = await GameTestAppProcess.StartAsync(args);
+        try
+        {
+            var handle = f.FunctionalSession.TryGetWindowInfo(game.Hwnd)!.Handle;
+            var focus = await f.Call("windows_focus", new { window = handle });
+            Assert.False(focus.IsError, $"windows_focus failed: {focus.RawText}");
+            var (inFront, _) = await game.State.WaitAsync(s => s.Foreground == 1, 3000);
+            Assert.True(inFront, "The game window did not come to the front.");
+            Assert.True(await game.WaitUntilOnScreenAsync(3000), "The game's strip never became readable on screen.");
+            return (game, handle);
+        }
+        catch
+        {
+            game.Dispose();
+            throw;
+        }
+    }
+
+    public static void AssertOk(ToolCallResult result, string what)
+    {
+        Assert.False(result.IsError, $"{what} failed: {result.RawText}");
+        Assert.True(result.Header?["ok"]?.GetValue<bool>() == true, $"{what} did not return ok: {result.RawText}");
+    }
+
+    /// <summary>A screenshot of the game: its image id and size (the client area, at this scale).</summary>
+    public static async Task<(string ImageId, int Width, int Height)> ScreenshotAsync(TestAppFixture f, string handle, PlaywrightWindows.Mcp.ToolRegistry? registry = null)
+    {
+        var shot = registry == null ? await f.Call("windows_screenshot", new { window = handle }) : await f.Call("windows_screenshot", new { window = handle }, registry);
+        AssertOk(shot, "windows_screenshot");
+        var image = shot.Header!["image"]!;
+        return (image["image_id"]!.GetValue<string>(), image["size"]!["width"]!.GetValue<int>(), image["size"]!["height"]!.GetValue<int>());
+    }
+
+    /// <summary>A layout rectangle (image pixels of a client-area image) shrunk by <paramref name="inset"/> on every side, as a region argument.</summary>
+    public static object Region((double X, double Y, double W, double H) rect, double inset)
+        => new { x = rect.X + inset, y = rect.Y + inset, width = rect.W - 2 * inset, height = rect.H - 2 * inset };
+
+    /// <summary>The colour at the middle of a layout rectangle in an encoded image of the client area.</summary>
+    public static Color ColourAt(byte[] encodedImage, (double X, double Y, double W, double H) rect)
+    {
+        using var stream = new MemoryStream(encodedImage);
+        using var bitmap = new Bitmap(stream);
+        return bitmap.GetPixel((int)(rect.X + rect.W / 2), (int)(rect.Y + rect.H / 2));
+    }
+
+    /// <summary>True when <paramref name="colour"/> is <paramref name="expected"/> within what JPEG compression changes.</summary>
+    public static bool Near(Color colour, (byte R, byte G, byte B) expected, int tolerance = 30)
+        => Math.Abs(colour.R - expected.R) <= tolerance && Math.Abs(colour.G - expected.G) <= tolerance && Math.Abs(colour.B - expected.B) <= tolerance;
+}
+
 /// <summary>Reads the GameTestApp state side channel (<see cref="GameStateBlock"/>) of one game process.</summary>
 public sealed class GameStateReader : IDisposable
 {

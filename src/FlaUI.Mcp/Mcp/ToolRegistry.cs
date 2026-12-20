@@ -40,6 +40,12 @@ public sealed class ToolContext
     /// </summary>
     public long? FrameAfter { get; set; }
 
+    /// <summary>
+    /// A game frame this call already captured for its nested windows_screenshot to return instead of capturing again (the
+    /// frame that satisfied a windows_wait). Passed on to nested calls; whoever takes it owns its pixels.
+    /// </summary>
+    public GameShotHandoff? GameShot { get; set; }
+
     /// <summary>Stage timings of a call that captures or encodes an image (for the audit log); null otherwise.</summary>
     public StageTiming? Timing { get; set; }
 
@@ -56,6 +62,17 @@ public sealed class ToolContext
         }
         Cancel.ThrowIfCancellationRequested();
     }
+}
+
+/// <summary>A captured game frame handed from a tool to the windows_screenshot it calls: taken at most once.</summary>
+public sealed class GameShotHandoff
+{
+    private GameCapture.Shot? _shot;
+
+    public GameShotHandoff(GameCapture.Shot shot) => _shot = shot;
+
+    /// <summary>The frame, the first time; null after it was taken.</summary>
+    public GameCapture.Shot? Take() => Interlocked.Exchange(ref _shot, null);
 }
 
 /// <summary>
@@ -121,8 +138,11 @@ public class ToolRegistry
         {
             return ToolBase.ErrorResult($"Unknown tool: {name}", "Use one of the windows_* action tools.");
         }
-        var ctx = new ToolContext { ToolName = name, Cancel = parent.Cancel, Gate = parent.Gate, Config = parent.Config, FrameAfter = parent.FrameAfter };
-        // Calls made by the nested tool are nested under it, so what it sets for them (FrameAfter) reaches them.
+        var ctx = new ToolContext
+        {
+            ToolName = name, Cancel = parent.Cancel, Gate = parent.Gate, Config = parent.Config, FrameAfter = parent.FrameAfter, GameShot = parent.GameShot
+        };
+        // Calls made by the nested tool are nested under it, so what it sets for them (FrameAfter, GameShot) reaches them.
         ctx.CallTool = (innerName, innerArgs) => ExecuteNestedAsync(innerName, innerArgs, ctx);
         var result = await RunAndAuditAsync(tool, arguments, ctx);
         parent.ScreenshotSha256 ??= ctx.ScreenshotSha256;

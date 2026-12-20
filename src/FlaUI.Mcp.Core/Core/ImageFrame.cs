@@ -44,10 +44,25 @@ public sealed record ImageFrame(
     public LumaGrid? Luma { get; init; }
 
     /// <summary>
-    /// Captured from a game window (config gameProfiles): the freshness gate does not apply, and the frame keeps
-    /// only its mapping (no thumbnail, no luma grid); a zoom of it captures the game window again.
+    /// Captured from a game window (config gameProfiles): the freshness gate does not apply and the frame keeps no
+    /// thumbnail and no physical luma grid; a game screenshot keeps its <see cref="Grid"/> instead. A zoom of it
+    /// captures the game window again.
     /// </summary>
     public bool Game { get; init; }
+
+    /// <summary>
+    /// Game frames: the client area on screen when the frame was taken, clipped to the desktop. A game screenshot shows
+    /// exactly this (it equals <see cref="SourcePhysical"/>), a game zoom a part of it. A frame watcher's regions and
+    /// baselines are fractions of it, so they keep their meaning when the window moves.
+    /// </summary>
+    public Rectangle? Client { get; init; }
+
+    /// <summary>
+    /// Game screenshots: the <see cref="GameGrid"/> of the returned image, 192 x 120 cells of mean luminance (23,040
+    /// bytes), what a later <c>wait_change</c> or <c>windows_wait changed</c> compares with when it names this image as
+    /// <c>since</c>. Null for zooms and every other frame.
+    /// </summary>
+    public byte[]? Grid { get; init; }
 
     /// <summary>
     /// The pixels show the window itself (PrintWindow, or a Windows.Graphics.Capture frame of it), so the image
@@ -298,22 +313,29 @@ public static class ImageOps
     /// any other pixel buffer, with identical results for identical pixels.
     /// </summary>
     internal static unsafe void Thumbnail(byte* scan0, int stride, int w, int h, byte[] into, int columns, int rows)
+        => ThumbnailCells(scan0, stride, w, h, columns, rows, new Rectangle(0, 0, columns, rows), into);
+
+    /// <summary>
+    /// Only the cells in <paramref name="cells"/> of the <paramref name="columns"/> x <paramref name="rows"/> thumbnail of a
+    /// <paramref name="w"/> x <paramref name="h"/> surface, row-major with <c>cells.Width</c> per row, into
+    /// <paramref name="into"/>: the same values <see cref="Thumbnail(Bitmap, int, int)"/> gives those cells. Only the
+    /// pixels of those cells (<see cref="ThumbnailPixels"/>) are read, so <paramref name="scan0"/> may be a pointer moved
+    /// back from a buffer that holds just that part to where the surface's pixel (0, 0) would be. A game's frame watcher
+    /// samples a region of a frame this way and compares it with the same cells of a grid kept for a whole image.
+    /// </summary>
+    internal static unsafe void ThumbnailCells(byte* scan0, int stride, int w, int h, int columns, int rows, Rectangle cells, byte[] into)
     {
         if (w <= 0 || h <= 0)
         {
-            Array.Clear(into, 0, columns * rows);
+            Array.Clear(into, 0, cells.Width * cells.Height);
             return;
         }
-        for (var cy = 0; cy < rows; cy++)
+        for (var cy = cells.Top; cy < cells.Bottom; cy++)
         {
-            var y0 = cy * h / rows;
-            var y1 = Math.Min(h, Math.Max(y0 + 1, (cy + 1) * h / rows));
-            y0 = Math.Min(y0, h - 1);
-            for (var cx = 0; cx < columns; cx++)
+            var (y0, y1) = CellRange(cy, h, rows);
+            for (var cx = cells.Left; cx < cells.Right; cx++)
             {
-                var x0 = cx * w / columns;
-                var x1 = Math.Min(w, Math.Max(x0 + 1, (cx + 1) * w / columns));
-                x0 = Math.Min(x0, w - 1);
+                var (x0, x1) = CellRange(cx, w, columns);
                 long sum = 0;
                 for (var y = y0; y < y1; y++)
                 {
@@ -324,9 +346,27 @@ public static class ImageOps
                     }
                 }
                 var count = (long)Math.Max(1, y1 - y0) * Math.Max(1, x1 - x0);
-                into[cy * columns + cx] = (byte)(sum / (count * 256));
+                into[(cy - cells.Top) * cells.Width + cx - cells.Left] = (byte)(sum / (count * 256));
             }
         }
+    }
+
+    /// <summary>The pixels [start, end) one thumbnail cell covers along an axis of <paramref name="size"/> pixels split into <paramref name="cells"/>.</summary>
+    private static (int Start, int End) CellRange(int cell, int size, int cells)
+    {
+        var start = cell * size / cells;
+        var end = Math.Min(size, Math.Max(start + 1, (cell + 1) * size / cells));
+        return (Math.Min(start, size - 1), end);
+    }
+
+    /// <summary>The pixel rectangle of a <paramref name="w"/> x <paramref name="h"/> surface that <paramref name="cells"/> of its thumbnail cover.</summary>
+    public static Rectangle ThumbnailPixels(int w, int h, int columns, int rows, Rectangle cells)
+    {
+        var (left, _) = CellRange(cells.Left, w, columns);
+        var (_, right) = CellRange(cells.Right - 1, w, columns);
+        var (top, _) = CellRange(cells.Top, h, rows);
+        var (_, bottom) = CellRange(cells.Bottom - 1, h, rows);
+        return Rectangle.FromLTRB(left, top, right, bottom);
     }
 
     /// <summary>Physical pixels per side of one <see cref="LumaGrid"/> cell.</summary>

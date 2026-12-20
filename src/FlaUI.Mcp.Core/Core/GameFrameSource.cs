@@ -23,9 +23,35 @@ public interface IGameFrameSource : IDisposable
     /// </summary>
     WindowFrame Capture(IntPtr hwnd, FrameRequest request, CancellationToken cancel);
 
+    /// <summary>
+    /// One sample of a <see cref="FrameWatcher"/>: the cells <see cref="GridRequest.Cells"/> of the <see cref="GameGrid"/> of
+    /// <paramref name="hwnd"/>'s newest frame, written to <paramref name="into"/> (row-major, <c>Cells.Width</c> per row).
+    /// The grid is the thumbnail of the frame cropped to <see cref="GridRequest.Target"/> and scaled to
+    /// <see cref="GridRequest.MaxEdge"/>, so its cells equal those of a game screenshot of that size; only the pixels of
+    /// the requested cells are copied and reduced. When the newest frame is the one numbered
+    /// <see cref="GridRequest.Seen"/>, nothing is read. Either way <see cref="GridRequest.Evaluate"/> then runs (told
+    /// whether new cells were written) while the frame is still held, and when it returns true and
+    /// <see cref="GridRequest.KeepMaxEdge"/> is set, that same frame is captured whole as a screenshot. Throws
+    /// <see cref="FrameSourceException"/> as <see cref="Capture"/> does.
+    /// </summary>
+    GridSample SampleGrid(IntPtr hwnd, in GridRequest request, byte[] into, CancellationToken cancel);
+
     /// <summary>Stops every session and releases its GPU resources (kill switch).</summary>
     void StopAll();
 }
+
+/// <summary>
+/// What one grid sample asks for (see <see cref="IGameFrameSource.SampleGrid"/>): the client area on screen, the long edge
+/// of the image the grid is reduced at, the grid cells wanted, the frame already sampled (-1 for none), the check to run on
+/// the sample and, above 0, the long edge of the screenshot to keep when that check is satisfied.
+/// </summary>
+public readonly record struct GridRequest(Rectangle Target, int MaxEdge, Rectangle Cells, long Seen, Func<bool, bool>? Evaluate, int KeepMaxEdge);
+
+/// <summary>
+/// A grid sample: the frame it describes, whether its cells were read (false when it was the frame already seen), what the
+/// check returned and, when kept, that frame as a screenshot.
+/// </summary>
+public readonly record struct GridSample(long Sequence, bool Sampled, bool Satisfied, WindowFrame? Kept);
 
 /// <summary>
 /// What a game frame capture asks for. <paramref name="Target"/> is the physical rectangle the image must cover:
@@ -54,6 +80,9 @@ public static class FrameCases
 
     /// <summary>No frame arrived within <see cref="FrameRequest.WaitMs"/> after the sequence (a static screen produces none): the newest one.</summary>
     public const string NewestAfterWait = "newest_after_wait";
+
+    /// <summary>The frame whose sample satisfied a change-driven wait (windows_wait with screenshot=true).</summary>
+    public const string WaitSatisfied = "wait_satisfied";
 }
 
 /// <summary>

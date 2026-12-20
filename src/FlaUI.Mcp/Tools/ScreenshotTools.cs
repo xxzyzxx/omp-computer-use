@@ -225,6 +225,7 @@ public sealed class ScreenshotTool : ToolBase
         LumaGrid? luma = null;
         FrameInfo? frameInfo = null;
         string? fallback = null;
+        Rectangle? client = null;
         ScreenCapture.Captured captured;
         var timing = new StageTiming();
         if (windowSpec != null)
@@ -239,9 +240,12 @@ public sealed class ScreenshotTool : ToolBase
             if (profile != null)
             {
                 // Game windows (config gameProfiles): frames of the window itself, scaled to max_edge as they are
-                // read, client area only; falls back to a screen copy and the ordinary window capture.
-                var shot = GameCapture.Capture(profile, _s.GameFrames, window, new GameCapture.Request(maxEdge, null, ctx.FrameAfter), ctx.Cancel);
+                // read, client area only; falls back to a screen copy and the ordinary window capture. A frame the
+                // calling tool already holds (the one that satisfied a windows_wait) is returned as it is.
+                var shot = ctx.GameShot?.Take()
+                    ?? GameCapture.Capture(profile, _s.GameFrames, window, new GameCapture.Request(maxEdge, null, ctx.FrameAfter), ctx.Cancel);
                 captured = shot.Captured;
+                client = GameCapture.ClientRectOnScreen(window.Hwnd);
                 frameInfo = shot.Frame;
                 fallback = shot.Fallback;
                 ScreenshotTools.Note(timing, shot, captureStart);
@@ -343,11 +347,16 @@ public sealed class ScreenshotTool : ToolBase
         var scale = (double)image.Width / physical.Width;
         timing.ScaleMs = (timing.ScaleMs ?? 0) + StageTiming.Since(scaleStart);
         timing.Method = captured.Method;
+        // A game image of exactly the client area keeps its grid, the baseline a later wait can name; the ordinary
+        // window capture (the last fallback) shows the whole window and keeps none.
+        var gameGrid = game && captured.Method is GameCapture.WgcMethod or GameCapture.ScreenClientMethod ? GameGrid.Of(image) : null;
         var frame = new ImageFrame(_s.Frames.NextId("screenshot"), "screenshot", physical, image.Width, image.Height,
             scale, monitorId, frameWindow, DateTime.UtcNow)
         {
             CreatedTick = capturedTick, WindowRect = windowRect, Thumbnail = thumbnail, Luma = luma, Game = game,
-            RenderedByWindow = captured.Method is ScreenCapture.WindowMethod or GameCapture.WgcMethod
+            RenderedByWindow = captured.Method is ScreenCapture.WindowMethod or GameCapture.WgcMethod,
+            Client = game ? (gameGrid != null ? physical : client) : null,
+            Grid = gameGrid
         };
         try
         {
@@ -648,7 +657,8 @@ public sealed class ZoomTool : ToolBase
             Thumbnail = thumbnail,
             Luma = luma,
             Game = game,
-            RenderedByWindow = captured.Method is ScreenCapture.WindowMethod or GameCapture.WgcMethod
+            RenderedByWindow = captured.Method is ScreenCapture.WindowMethod or GameCapture.WgcMethod,
+            Client = game ? GameCapture.ClientRectOnScreen(sourceWindow!.Hwnd) : null
         };
         try
         {

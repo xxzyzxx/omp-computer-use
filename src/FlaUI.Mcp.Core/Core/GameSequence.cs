@@ -1,3 +1,4 @@
+using System.Drawing;
 using System.Text.Json;
 
 namespace PlaywrightWindows.Mcp.Core;
@@ -14,7 +15,9 @@ public enum GameEventKind
     Click,
     Scroll,
     Text,
-    Wait
+    Wait,
+    WaitChange,
+    WaitStill
 }
 
 public enum GameButton
@@ -36,8 +39,18 @@ public sealed record GameEvent(GameEventKind Kind)
     public double X { get; init; }
     public double Y { get; init; }
     public string? ImageId { get; init; }
-    /// <summary>Hold time (KeyTap/Click), move duration (MouseMove) or delay (Wait), in ms.</summary>
+    /// <summary>Hold time (KeyTap/Click), move duration (MouseMove), delay (Wait) or timeout (WaitChange/WaitStill), in ms.</summary>
     public int Ms { get; init; }
+    /// <summary>Where a WaitChange/WaitStill looks, in pixels of <see cref="ImageId"/> (default the latest image); null for the whole picture.</summary>
+    public RectangleF? Region { get; init; }
+    /// <summary>WaitChange: share of the region's cells that must differ from the baseline.</summary>
+    public double MinChange { get; init; } = FrameWatcher.DefaultMinChange;
+    /// <summary>WaitChange: image whose grid is the baseline (default the picture when the wait starts).</summary>
+    public string? Since { get; init; }
+    /// <summary>WaitStill: how long the region must stay without motion.</summary>
+    public int QuietMs { get; init; } = ScreenSettle.QuietMs;
+    /// <summary>WaitStill: share of the region's cells that may change between samples without counting as motion.</summary>
+    public double Tolerance { get; init; } = ScreenSettle.MotionRatio;
     /// <summary>Wheel notches, positive = up/away from the user (Scroll).</summary>
     public int Amount { get; init; }
     public string? Text { get; init; }
@@ -45,7 +58,8 @@ public sealed record GameEvent(GameEventKind Kind)
     /// <summary>Time this step is expected to take, for the sequence budget.</summary>
     public int PlannedMs => Kind switch
     {
-        GameEventKind.KeyTap or GameEventKind.Click or GameEventKind.MouseMove or GameEventKind.Wait => Ms,
+        GameEventKind.KeyTap or GameEventKind.Click or GameEventKind.MouseMove or GameEventKind.Wait
+            or GameEventKind.WaitChange or GameEventKind.WaitStill => Ms,
         GameEventKind.Text => (Text?.Length ?? 0) * GameSequence.TextCharMs,
         GameEventKind.Scroll => Math.Abs(Amount) * GameSequence.ScrollNotchMs,
         _ => 0
@@ -63,6 +77,8 @@ public sealed record GameEvent(GameEventKind Kind)
         GameEventKind.Click => $"click {Button.ToString().ToLowerInvariant()} {Ms}ms",
         GameEventKind.Scroll => $"scroll {Amount}",
         GameEventKind.Text => $"text ({Text?.Length ?? 0} chars)",
+        GameEventKind.WaitChange => $"wait_change {Ms}ms",
+        GameEventKind.WaitStill => $"wait_still {Ms}ms",
         _ => $"wait {Ms}ms"
     };
 }
@@ -86,7 +102,8 @@ public static class GameSequence
     private const string Shape =
         "Each event is {\"do\": ...}: key_down/key_up {key}; key {key, hold_ms}; mouse_move {dx, dy, ms}; " +
         "mouse_to {x, y, image_id}; button_down/button_up {button}; click {button, hold_ms}; scroll {amount}; " +
-        "text {text}; wait {ms}.";
+        "text {text}; wait {ms}; wait_change {timeout_ms, region, image_id, min_change, since}; " +
+        "wait_still {timeout_ms, quiet_ms, region, image_id, tolerance}.";
 
     /// <summary>
     /// Index of the first event whose key press would complete the kill-switch chord, given the keys already
@@ -226,9 +243,78 @@ public static class GameSequence
             case "wait":
             case "sleep":
                 return new GameEvent(GameEventKind.Wait) { Ms = Int(item, "ms", 0, 1, MaxStepMs, index) };
+            case "wait_change":
+                return new GameEvent(GameEventKind.WaitChange)
+                {
+                    Ms = Timeout(item, index),
+                    Region = Region(item, index),
+                    ImageId = Str(item, "image_id"),
+                    MinChange = Ratio(item, "min_change", FrameWatcher.DefaultMinChange, 0, false, $"events[{index}].min_change"),
+                    Since = Str(item, "since")
+                };
+            case "wait_still":
+                return new GameEvent(GameEventKind.WaitStill)
+                {
+                    Ms = Timeout(item, index),
+                    Region = Region(item, index),
+                    ImageId = Str(item, "image_id"),
+                    QuietMs = Int(item, "quiet_ms", ScreenSettle.QuietMs, 1, MaxStepMs, index),
+                    Tolerance = Ratio(item, "tolerance", ScreenSettle.MotionRatio, 0, true, $"events[{index}].tolerance")
+                };
             default:
                 throw Bad($"events[{index}] has unknown do='{verb ?? ""}'.");
         }
+    }
+
+    private static int Timeout(JsonElement item, int index)
+    {
+        if (!item.TryGetProperty("timeout_ms", out _))
+        {
+            throw Bad($"events[{index}] needs timeout_ms (how long the wait may take; a wait that runs out does not stop the sequence).");
+        }
+        return Int(item, "timeout_ms", 0, 1, MaxStepMs, index);
+    }
+
+    /// <summary>
+    /// The optional <c>region</c> {x, y, width, height} of a wait, in image pixels; bad_request when it is not such an
+    /// object with a positive size. Shared with windows_wait.
+    /// </summary>
+    public static RectangleF? Region(JsonElement item, int index) => ParseRegion(item, "region", $"events[{index}].region");
+
+    /// <summary>The optional rectangle <paramref name="name"/> of <paramref name="item"/>; <paramref name="what"/> names it in errors.</summary>
+    public static RectangleF? ParseRegion(JsonElement item, string name, string what)
+    {
+        if (!item.TryGetProperty(name, out var r) || r.ValueKind is JsonValueKind.Null or JsonValueKind.Undefined) return null;
+        double Get(string part)
+        {
+            if (r.ValueKind == JsonValueKind.Object && r.TryGetProperty(part, out var p) && p.ValueKind == JsonValueKind.Number) return p.GetDouble();
+            throw new ToolException("bad_request", $"{what} must be {{x, y, width, height}} in image pixels (missing the number '{part}').",
+                "Pass region={\"x\":0,\"y\":0,\"width\":100,\"height\":100} in pixels of image_id (default the latest image), or omit it.");
+        }
+        var region = new RectangleF((float)Get("x"), (float)Get("y"), (float)Get("width"), (float)Get("height"));
+        if (region.Width <= 0 || region.Height <= 0)
+        {
+            throw new ToolException("bad_request", $"{what} width and height must be positive (got {region.Width}x{region.Height}).",
+                "Pass a region with a positive width and height, or omit it.");
+        }
+        return region;
+    }
+
+    /// <summary>
+    /// The optional share <paramref name="name"/> of <paramref name="item"/>: above <paramref name="min"/> (or equal to it with
+    /// <paramref name="minInclusive"/>) and at most 1; <paramref name="what"/> names it in errors. Shared with windows_wait.
+    /// </summary>
+    public static double Ratio(JsonElement item, string name, double defaultValue, double min, bool minInclusive, string what)
+    {
+        const string next = "Pass a share of the region's cells between 0 and 1 (e.g. 0.02), or omit it for the default.";
+        if (!item.TryGetProperty(name, out var p) || p.ValueKind is JsonValueKind.Null or JsonValueKind.Undefined) return defaultValue;
+        if (p.ValueKind != JsonValueKind.Number) throw new ToolException("bad_request", $"{what} must be a number (a share of the region's cells, 0..1).", next);
+        var value = p.GetDouble();
+        if (value > 1 || value < min || (!minInclusive && value <= min))
+        {
+            throw new ToolException("bad_request", $"{what} must be {(minInclusive ? "at least" : "above")} {min} and at most 1 (got {value}).", next);
+        }
+        return value;
     }
 
     /// <summary>

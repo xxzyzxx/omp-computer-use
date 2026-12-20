@@ -1,3 +1,4 @@
+using System.Drawing;
 using System.Runtime.Intrinsics;
 
 namespace PlaywrightWindows.Mcp.Core;
@@ -21,6 +22,7 @@ public sealed unsafe class FrameScaler
     private readonly Action<int> _runBand;
     private AxisPlan? _xPlan, _yPlan;
     private Vector128<uint>[][] _accumulators = Array.Empty<Vector128<uint>[]>();
+    private Vector128<uint>[] _regionAccumulator = Array.Empty<Vector128<uint>>();
 
     // The job of the running Scale call, read by the band workers.
     private byte* _source, _destination;
@@ -55,49 +57,99 @@ public sealed unsafe class FrameScaler
         else Parallel.For(0, _bandCount, _runBand);
     }
 
+    /// <summary>
+    /// The source pixels that output <paramref name="output"/> of a <paramref name="sourceWidth"/> x
+    /// <paramref name="sourceHeight"/> to <paramref name="width"/> x <paramref name="height"/> scale reads: what a caller of
+    /// <see cref="ScaleRegion"/> has to provide.
+    /// </summary>
+    public Rectangle SourceRect(int sourceWidth, int sourceHeight, int width, int height, Rectangle output)
+    {
+        _xPlan = AxisPlan.For(_xPlan, sourceWidth, width);
+        _yPlan = AxisPlan.For(_yPlan, sourceHeight, height);
+        var x = _xPlan;
+        var y = _yPlan;
+        return Rectangle.FromLTRB(x.First[output.Left], y.First[output.Top],
+            x.First[output.Right - 1] + x.Count[output.Right - 1], y.First[output.Bottom - 1] + y.Count[output.Bottom - 1]);
+    }
+
+    /// <summary>
+    /// Only the pixels in <paramref name="output"/> of the scale <see cref="Scale"/> would produce, identical to those
+    /// pixels of the whole output, written to <paramref name="destination"/> (the output's top-left pixel, rows
+    /// <paramref name="destinationStride"/> apart). <paramref name="source"/> is the source's pixel (0, 0); only the pixels
+    /// of <see cref="SourceRect"/> are read, so it may be a pointer moved back from a buffer that holds just those. One
+    /// thread and no allocation once the sizes are planned: a frame watcher calls it for a small region about thirty
+    /// times a second.
+    /// </summary>
+    public void ScaleRegion(byte* source, int sourceStride, int sourceWidth, int sourceHeight, byte* destination, int destinationStride,
+        int width, int height, Rectangle output)
+    {
+        if (output.Width <= 0 || output.Height <= 0) return;
+        var span = SourceRect(sourceWidth, sourceHeight, width, height, output);
+        if (_regionAccumulator.Length < span.Width) _regionAccumulator = new Vector128<uint>[span.Width];
+        fixed (Vector128<uint>* acc = _regionAccumulator)
+        {
+            for (var row = output.Top; row < output.Bottom; row++)
+            {
+                ScaleRow(source, sourceStride, span.Left, span.Width, acc - span.Left, row, output.Left, output.Right,
+                    (uint*)(destination + (long)(row - output.Top) * destinationStride) - output.Left);
+            }
+        }
+    }
+
     private void RunBand(int band)
     {
-        var x = _xPlan!;
-        var y = _yPlan!;
         var first = band * _height / _bandCount;
         var last = (band + 1) * _height / _bandCount;
         fixed (Vector128<uint>* acc = _accumulators[band])
         {
             for (var row = first; row < last; row++)
             {
-                // Vertical pass: the weighted sum of the source rows this output row covers, per source column.
-                new Span<Vector128<uint>>(acc, _sourceWidth).Clear();
-                var offset = y.Offset[row];
-                for (var k = 0; k < y.Count[row]; k++)
-                {
-                    var weight = (uint)y.Weights[offset + k];
-                    if (weight == 0) continue;
-                    var src = (uint*)(_source + (long)(y.First[row] + k) * _sourceStride);
-                    for (var c = 0; c < _sourceWidth; c++)
-                    {
-                        acc[c] += Widen(src[c]) * weight;
-                    }
-                }
-                for (var c = 0; c < _sourceWidth; c++)
-                {
-                    acc[c] = Vector128.ShiftRightLogical(acc[c], RowShift);
-                }
-
-                // Horizontal pass over the column sums, then rounding back to bytes.
-                var dst = (uint*)(_destination + (long)row * _destinationStride);
-                var round = Vector128.Create(1u << (FinalShift - 1));
-                for (var col = 0; col < _width; col++)
-                {
-                    var sum = round;
-                    var wOffset = x.Offset[col];
-                    var start = x.First[col];
-                    for (var k = 0; k < x.Count[col]; k++)
-                    {
-                        sum += acc[start + k] * (uint)x.Weights[wOffset + k];
-                    }
-                    dst[col] = Pack(Vector128.ShiftRightLogical(sum, FinalShift));
-                }
+                ScaleRow(_source, _sourceStride, 0, _sourceWidth, acc, row, 0, _width, (uint*)(_destination + (long)row * _destinationStride));
             }
+        }
+    }
+
+    /// <summary>
+    /// Output row <paramref name="row"/>, columns [<paramref name="firstColumn"/>, <paramref name="endColumn"/>), from source
+    /// columns [<paramref name="firstSource"/>, +<paramref name="sourceColumns"/>). <paramref name="acc"/> and
+    /// <paramref name="dst"/> are indexed by source and output column.
+    /// </summary>
+    private void ScaleRow(byte* source, int sourceStride, int firstSource, int sourceColumns, Vector128<uint>* acc, int row,
+        int firstColumn, int endColumn, uint* dst)
+    {
+        var x = _xPlan!;
+        var y = _yPlan!;
+        var endSource = firstSource + sourceColumns;
+        // Vertical pass: the weighted sum of the source rows this output row covers, per source column.
+        new Span<Vector128<uint>>(acc + firstSource, sourceColumns).Clear();
+        var offset = y.Offset[row];
+        for (var k = 0; k < y.Count[row]; k++)
+        {
+            var weight = (uint)y.Weights[offset + k];
+            if (weight == 0) continue;
+            var src = (uint*)(source + (long)(y.First[row] + k) * sourceStride);
+            for (var c = firstSource; c < endSource; c++)
+            {
+                acc[c] += Widen(src[c]) * weight;
+            }
+        }
+        for (var c = firstSource; c < endSource; c++)
+        {
+            acc[c] = Vector128.ShiftRightLogical(acc[c], RowShift);
+        }
+
+        // Horizontal pass over the column sums, then rounding back to bytes.
+        var round = Vector128.Create(1u << (FinalShift - 1));
+        for (var col = firstColumn; col < endColumn; col++)
+        {
+            var sum = round;
+            var wOffset = x.Offset[col];
+            var start = x.First[col];
+            for (var k = 0; k < x.Count[col]; k++)
+            {
+                sum += acc[start + k] * (uint)x.Weights[wOffset + k];
+            }
+            dst[col] = Pack(Vector128.ShiftRightLogical(sum, FinalShift));
         }
     }
 

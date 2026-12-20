@@ -249,7 +249,9 @@ call asks for `format: "png"` (`gameImageFormat`, `jpegQuality`): a real game fr
 noise to PNG, and on the detailed test scene JPEG was 5–10 times smaller and 10–20
 times faster to encode (see "Game-loop latency"). Game frames carry no freshness
 thumbnail: the `stale_image` gate already exempted game windows, and `mouse_to` takes
-image pixels through the same `ImageFrame` mapping as before.
+image pixels through the same `ImageFrame` mapping as before. A game screenshot keeps
+the grid of its image instead, the baseline of a later change-driven wait (see
+"Change-driven waits for game windows").
 
 Button presses and wheel notches act at the cursor, not at the window in front, so
 they are refused (`cursor_outside_game`) unless the cursor is over the game window:
@@ -309,6 +311,91 @@ frame latency of one, as current Direct3D games do, instead of WGL.
 M9 also showed that a screen copy taken in the first few hundred milliseconds after a
 window appears can catch DWM's open animation (the window faded and scaled over what
 was behind it); the tests wait until the strip reads back from the screen.
+
+Two panels give change-driven waits named parts of the picture: the change panel
+switches colour a fixed delay (`--panel-delay`, 300 ms) after the panel key
+(`--panel-key`, P) goes down, and the side channel records the frame and QPC time
+that first drew the new colour; the static panel never changes. Both are drawn above
+the moving bar, the grid, the click marker and the detail, so in the detailed scene
+they are the only still parts of the picture.
+
+## Change-driven waits for game windows
+
+What: `wait_change` and `wait_still` events inside a `windows_game_input` sequence,
+and `stable` / `changed` of `windows_wait` on a game window, decided on the game's
+picture. `screenshot: true` on `windows_wait` returns the frame that satisfied it.
+
+Why: a game has no UI Automation events and redraws every frame, so the settle logic
+skips game windows and a model could only wait blind: in the audit log, 27 wait-only
+game calls cost 578 s of 69 minutes. Windows.Graphics.Capture already delivers
+timestamped frames cheaply, so waiting on the picture costs little.
+
+The rules (`FrameWatcher`, `GameWatch`, `GameGrid` in the core library; the server
+parses arguments and shapes results):
+
+- A frame that arrives is not a change: a game presents every frame whether or not
+  its pixels differ. The picture is reduced to the settle grid (`ScreenSettle`,
+  192×120 cells of mean luminance) laid over the client area, with the cell
+  boundaries `ImageOps.Thumbnail` draws. A region given in image pixels is widened to
+  the whole cells it touches. **Change**: at least `min_change` (default 0.02) of the
+  region's cells differ by `ScreenSettle.CellDelta` or more from the baseline, which
+  is the frame when the wait started or the grid of the screenshot named in `since`.
+  **Still**: a `SettleTracker` with the wait's `tolerance` (default 0.005, the settle
+  logic's own) sees no motion for `quiet_ms` (default 200). With both conditions
+  (`windows_wait` with `stable` and `changed`) both must hold on the same sample.
+- Sampling: the newest frame, at most every 33 ms; when no frame arrived since the
+  last sample (a static screen produces none), nothing moved. Only the pixels of the
+  region's cells are copied out of the frame texture into the session's staging
+  texture, scaled with `FrameScaler.ScaleRegion` when the grid's image is not the
+  frame's own size, and reduced with `ImageOps.ThumbnailCells`; the result equals
+  those cells of a game screenshot of that size (unit-tested: a partial scale and a
+  partial thumbnail equal the same pixels of the whole). The first version slept with
+  a timed wait, which rounds up to the 15.6 ms system tick, so samples came about
+  every 47 ms and the panel test saw up to 73 ms from the switch to the call's
+  return; the watcher now sleeps on a high-resolution waitable timer together with
+  the cancellation handle (`Native.PreciseSleep`), without raising the timer
+  resolution of the process.
+- A wait allocates its grids once and a sample allocates nothing: the frame source
+  keeps its staging texture, a scaler and a pixel buffer for grid samples, and the
+  comparisons work in place (a unit test counts the bytes a wait of 1,000 samples
+  allocates against one of 10).
+- Profiles whose capture is not `wgc`, and a frame source that fails, fall back to
+  screen copies of the client area about every 50 ms, BitBlt into the reused buffer
+  of a `WindowSampler`. A screen copy shows the game only while it is in front, so
+  that fallback refuses (`focus_lost`) when the game is behind; the ordinary window
+  capture is not used for waits. Every screen copy counts as a new picture.
+- Baselines: every game screenshot taken through `wgc` or the screen copy keeps the
+  grid of its image, 23,040 bytes (`ImageFrame.Grid`); the frame store keeps 24
+  images, so at most 553 KB. A wait with `since` reduces its samples at that image's
+  size, so its cells are the same cells; a `since` image taken at another client size
+  counts as changed at once (ratio 1). Zooms and the ordinary window capture keep no
+  grid. Regions and `since` are resolved and checked before the first event of a
+  sequence goes out.
+- Inside a sequence the wait runs on a thread of its own and checks for user activity
+  before every sample, as `wait` does; a wait that times out does not stop the
+  sequence, and the result lists each wait with `satisfied`, `waited_ms`, the last
+  ratio and the capture `method`. The 30 s budget of a call counts each wait's
+  `timeout_ms`.
+- `windows_wait screenshot: true`: the frame whose sample satisfied the wait is
+  copied while the frame source still holds it, so the image is that frame
+  (`frame.case: "wait_satisfied"`); on a timeout it is the newest frame. The tool
+  hands it to the nested `windows_screenshot` (`ToolContext.GameShot`), which returns
+  it in the same form as any game screenshot.
+- On windows that are not games, `windows_wait` is unchanged and refuses the new
+  arguments (`changed`, `quiet_ms`, `tolerance`, `region`, `image_id`, `screenshot`,
+  `format`) with `bad_request`: extending the PrintWindow settle sampler with regions
+  and kept frames would be a second implementation of the same rules for no caller.
+
+Limits: in an animated 3D scene `changed` is satisfied at once and `stable` never,
+unless a region covers a HUD element or a menu panel, or the tolerance is raised.
+A region's edge cells include a few pixels outside it. A screen-copy screenshot
+larger than `max_edge` is scaled by GDI+ while samples are area-averaged, so a
+`since` baseline from such an image can differ by a few levels at sharp edges.
+
+Measured on the development machine (M9, the 1280×720 window, Debug): from the frame
+that drew the panel's new colour to the return of the `windows_game_input` call whose
+`wait_change` watched it, 27–57 ms over three rounds with `wgc`, 19–21 ms through
+screen copies.
 
 ## Game-loop latency
 
@@ -476,7 +563,7 @@ without UI Automation needs to see and drive a window safely: capture and pixels
 (`ScreenCapture`, `WindowSampler`, `GameCapture`, the game frame source
 `WgcFrameSource` with `Direct3D11` and `FrameScaler`, `Monitors`, `ImageFrame.cs`, the pure
 settle logic `ScreenSettle`/`SettleTracker`/`ScreenChange`, the pure freshness
-comparisons `Freshness`), input (`Injector`, `HeldInput`,
+comparisons `Freshness`, the change-driven waits `FrameWatcher`/`GameWatch`/`GameGrid`), input (`Injector`, `HeldInput`,
 `KeyChords`, `ScanCodes`, `GameInput`, `GameSequence`, `GameProfiles`,
 `GameProcessTracker`, `WindowActivation`), the safety primitives (`InputWatchdog`,
 `InputWatchdogProcess`, `KillSwitch`, `InputMonitor`, `SafetyState`, `HotkeyParser`,
