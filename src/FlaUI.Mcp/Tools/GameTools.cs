@@ -1,7 +1,6 @@
 using System.Diagnostics;
 using System.Text.Json;
 using PlaywrightWindows.Mcp.Core;
-using PlaywrightWindows.Mcp.Safety;
 
 namespace PlaywrightWindows.Mcp.Tools;
 
@@ -221,7 +220,18 @@ public sealed class GameInputTool : ToolBase
         "releases held input and does nothing else. screenshot=true appends a screenshot of the game: the first frame " +
         "captured after the sequence, or the newest when none comes within 250 ms (a static screen); its frame block " +
         "gives age_ms and which case applied. format picks its encoding (JPEG by default). If the game window " +
-        "disappears mid-sequence the result has status game_exited — call windows_game_status for the exit code.";
+        "disappears mid-sequence the result has status game_exited — call windows_game_status for the exit code. " +
+        "STATE instead of events (exactly one of them): state {keys: [...], buttons: [...], tap: [key names or " +
+        "{\"button\": ...}], look: {dx, dy, ms=100}, ttl_ms=1000} says what should be held from now on and returns at " +
+        "once: it presses what is missing, releases what is no longer listed (whatever held it), taps once (50 ms) " +
+        "without holding, starts look spread over ms, and arms a dead-man limit: if no new state arrives within ttl_ms " +
+        "(100..10000) everything is released and look stops. Send the next state before ttl_ms runs out to keep " +
+        "holding (a game loop: state + screenshot=true, look at the frame, next state); each state replaces the " +
+        "previous one completely, {} releases everything. The result lists held, pressed, released, tapped, " +
+        "look_dropped (what a replaced look had not sent yet) and expires_in_ms. An events call starts from what a " +
+        "state holds and ends its limit: it releases everything at its end, or with keep_held keeps it under the " +
+        "state's ttl_ms again. The game losing the foreground, the kill switch, release_all, a cancelled call and " +
+        "user activity seen by a state call release everything a state holds.";
 
     public override object InputSchema => new
     {
@@ -229,6 +239,29 @@ public sealed class GameInputTool : ToolBase
         properties = new
         {
             window = new { type = "string", description = "Game window: handle (\"w3\"), pid:N, title substring or process name. Default: the frontmost open game window." },
+            state = new
+            {
+                type = "object",
+                description = "Instead of events: what should be held from now on, applied at once (replaces the previous state completely; {} releases everything).",
+                properties = new
+                {
+                    keys = new { type = "array", items = new { type = "string" }, description = "Keys to hold (physical names)" },
+                    buttons = new { type = "array", items = new { type = "string", @enum = new[] { "left", "right", "middle" } }, description = "Mouse buttons to hold" },
+                    tap = new
+                    {
+                        type = "array",
+                        description = "Keys (names) or buttons ({\"button\": \"left\"}) to press once for 50 ms without holding them",
+                        items = new { }
+                    },
+                    look = new
+                    {
+                        type = "object",
+                        description = "Relative mouse movement started now, spread over ms (replaces a look still running)",
+                        properties = new { dx = new { type = "integer" }, dy = new { type = "integer" }, ms = new { type = "integer", description = "default 100" } }
+                    },
+                    ttl_ms = new { type = "integer", description = "Dead-man limit: everything is released unless another state arrives within this (100..10000, default 1000)" }
+                }
+            },
             events = new
             {
                 type = "array",
@@ -288,6 +321,10 @@ public sealed class GameInputTool : ToolBase
 
         var (window, profile) = ResolveGame(GetStringArgument(arguments, "window"));
         _tracker.Observe(window, profile);
+        if (GameSequence.IsStateCall(arguments))
+        {
+            return await ApplyStateAsync(arguments!.Value, window, profile, ctx);
+        }
         var events = GameSequence.Parse(arguments);
         if (GameSequence.FirstKillChord(events, GameInput.HeldScanKeys(), GameInput.VirtualKeyOf, ctx.Config.IsKillChord) >= 0)
         {
@@ -309,6 +346,8 @@ public sealed class GameInputTool : ToolBase
         }
         ctx.Gate.EnsureForeground(window);
         GameInput.Guard(window.Hwnd);
+        // The sequence starts from what a state holds; the state's limit and look stop while it runs.
+        GameInput.State.BeginSequence();
 
         var sw = Stopwatch.StartNew();
         ctx.Timing = new StageTiming();
@@ -356,10 +395,15 @@ public sealed class GameInputTool : ToolBase
         }
         finally
         {
-            // Anything but a clean, complete run with keep_held releases every key and button.
+            // Anything but a clean, complete run with keep_held releases every key and button (which also ends a state);
+            // what a kept run holds is under a state's limit again when one was in force.
             if (!completed || !keepHeld)
             {
                 GameInput.ReleaseAll();
+            }
+            else
+            {
+                GameInput.State.EndSequence();
             }
             ctx.Timing.InjectMs = sw.Elapsed.TotalMilliseconds;
         }
@@ -389,15 +433,93 @@ public sealed class GameInputTool : ToolBase
             bound = run.Bound.Count > 0 ? run.Bound : null
         });
 
-        if (wantScreenshot && ctx.CallTool != null)
+        await AppendScreenshotAsync(result, wantScreenshot, window, format, ctx);
+        return result;
+    }
+
+    /// <summary>
+    /// With screenshot=true, appends a screenshot of the game. No fixed wait: it takes the first game frame captured after
+    /// this moment (a screen copy, when the capture falls back to one, waits GameCapture.ScreenSettleMs from it instead).
+    /// </summary>
+    private static async Task AppendScreenshotAsync(McpToolResult result, bool wantScreenshot, WindowInfo window, string? format, ToolContext ctx)
+    {
+        if (!wantScreenshot || ctx.CallTool == null) return;
+        ctx.FrameAfter = Stopwatch.GetTimestamp();
+        var shot = await ctx.CallTool("windows_screenshot",
+            JsonSerializer.SerializeToElement(new { window = window.Handle, format }, McpProtocol.JsonOptions));
+        result.Content.AddRange(shot.Content);
+    }
+
+    /// <summary>
+    /// A <c>state</c> call: checks it whole (arguments, kill chord, control, foreground, user activity), applies it through
+    /// <see cref="GameInput.ApplyState"/>, which returns at once, and reports what changed. The dead-man limit, the look and
+    /// the tap releases then run in the core on their own timers.
+    /// </summary>
+    private static async Task<McpToolResult> ApplyStateAsync(JsonElement arguments, WindowInfo window, GameProfile profile, ToolContext ctx)
+    {
+        var desired = GameSequence.ParseState(arguments.GetProperty("state"));
+        foreach (var eventsOnly in new[] { "keep_held", "max_frame_age_ms", "verify" })
         {
-            // No fixed wait: the screenshot takes the first game frame captured after this moment (a screen copy,
-            // when the capture falls back to one, waits GameCapture.ScreenSettleMs from it instead).
-            ctx.FrameAfter = Stopwatch.GetTimestamp();
-            var shot = await ctx.CallTool("windows_screenshot",
-                JsonSerializer.SerializeToElement(new { window = window.Handle, format }, McpProtocol.JsonOptions));
-            result.Content.AddRange(shot.Content);
+            if (arguments.TryGetProperty(eventsOnly, out var value) && value.ValueKind is not (JsonValueKind.Null or JsonValueKind.Undefined or JsonValueKind.False))
+            {
+                throw new ToolException("bad_request", $"{eventsOnly} applies to events, not to state.",
+                    "A state holds what it lists until the next state or its ttl_ms; omit " + eventsOnly + ".");
+            }
         }
+        if (GameSequence.StateKillChord(desired, GameInput.VirtualKeyOf, ctx.Config.IsKillChord))
+        {
+            throw KeyChords.KillSwitchChord(ctx.Config.KillSwitchHotkey);
+        }
+        var wantScreenshot = GetBoolArgument(arguments, "screenshot");
+        var format = GetStringArgument(arguments, "format");
+        if (format != null) ImageOps.ResolveFormat(format, game: true, ctx.Config.GameImageFormat);
+
+        try
+        {
+            await ctx.Gate.EnsureControlAsync(window, ctx);
+            ctx.ThrowIfCancelled();
+            if (!WindowActivation.IsForeground(window))
+            {
+                WindowActivation.BringToForeground(window);
+            }
+            ctx.Gate.EnsureForeground(window);
+            ctx.Gate.ThrowIfUserActive("the game input state", ctx);
+        }
+        catch (ToolException ex) when (ex.Code == "user_active")
+        {
+            // The user took over: whatever a previous state holds goes up now, not at its limit.
+            GameInput.ReleaseAll();
+            throw;
+        }
+        if (profile.IgnoreMouseMoveYield && desired.Look is { } look)
+        {
+            GameInput.SuppressMouseMoveYield(look.Ms + 750);
+        }
+
+        var sw = Stopwatch.StartNew();
+        ctx.Timing = new StageTiming();
+        var change = GameInput.ApplyState(window, desired);
+        ctx.Timing.InjectMs = sw.Elapsed.TotalMilliseconds;
+
+        static string Name(GameButton button) => button.ToString().ToLowerInvariant();
+        static object Set(IReadOnlyList<ScanKey> keys, IReadOnlyList<GameButton> buttons)
+            => new { keys = keys.Select(k => k.Name), buttons = buttons.Select(Name) };
+        var result = JsonResult(new
+        {
+            ok = true,
+            method = "game_state",
+            window = window.Handle,
+            profile = profile.DisplayName,
+            held = Set(change.HeldKeys, change.HeldButtons),
+            pressed = Set(change.PressedKeys, change.PressedButtons),
+            released = Set(change.ReleasedKeys, change.ReleasedButtons),
+            tapped = change.TappedKeys.Count + change.TappedButtons.Count > 0 ? Set(change.TappedKeys, change.TappedButtons) : null,
+            look = desired.Look is { } started ? new { dx = started.Dx, dy = started.Dy, ms = started.Ms } : null,
+            look_dropped = change.LookDropped is { } dropped ? new { dx = dropped.Dx, dy = dropped.Dy } : null,
+            expires_in_ms = change.ExpiresInMs,
+            duration_ms = Math.Round(sw.Elapsed.TotalMilliseconds, 1)
+        });
+        await AppendScreenshotAsync(result, wantScreenshot, window, format, ctx);
         return result;
     }
 
@@ -521,14 +643,14 @@ public sealed class GameInputTool : ToolBase
                 }
                 break;
             case GameEventKind.ButtonDown:
-                EnsureCursorOnGame(window);
+                GameInput.EnsureCursorOnGame(window);
                 GameInput.ButtonDown(ev.Button, ctx.Cancel);
                 break;
             case GameEventKind.ButtonUp:
                 GameInput.ButtonUp(ev.Button);
                 break;
             case GameEventKind.Click:
-                EnsureCursorOnGame(window);
+                GameInput.EnsureCursorOnGame(window);
                 GameInput.ButtonDown(ev.Button, ctx.Cancel);
                 try
                 {
@@ -551,7 +673,7 @@ public sealed class GameInputTool : ToolBase
                 for (var notch = 0; notch < Math.Abs(ev.Amount); notch++)
                 {
                     ctx.ThrowIfCancelled();
-                    EnsureCursorOnGame(window);
+                    GameInput.EnsureCursorOnGame(window);
                     GameInput.ScrollNotch(up: ev.Amount > 0);
                     await Task.Delay(GameSequence.ScrollNotchMs, ctx.Cancel);
                 }
@@ -585,24 +707,6 @@ public sealed class GameInputTool : ToolBase
                 });
                 break;
         }
-    }
-
-    /// <summary>
-    /// A button press or wheel notch goes to the window under the cursor, not to the window in front: with the
-    /// cursor elsewhere (another monitor, the taskbar, an app beside a windowed game) it would click or scroll
-    /// that app. Refused before anything is sent; button releases are never refused.
-    /// </summary>
-    private static void EnsureCursorOnGame(WindowInfo window)
-    {
-        if (!Native.GetCursorPos(out var cursor)) return;
-        var point = new System.Drawing.Point(cursor.X, cursor.Y);
-        if (SafetyGate.PointBelongsTo(window.Hwnd, point, out var hit)) return;
-        var over = hit == IntPtr.Zero
-            ? "no window"
-            : $"\"{Native.GetWindowText(hit)}\" ({Native.GetProcessExeName(Native.GetWindowProcessId(hit)) ?? "unknown process"})";
-        throw new ToolException("cursor_outside_game",
-            $"The cursor is at physical ({point.X},{point.Y}) over {over}, not over the game window {window.Handle}; a button or wheel event there would go to that window. It was not sent.",
-            $"Put the cursor on the game first: mouse_to x,y from a windows_screenshot of {window.Handle}, in the same events list, then the click or scroll.");
     }
 
     private static async Task MoveRelativeAsync(GameEvent ev, ToolContext ctx)

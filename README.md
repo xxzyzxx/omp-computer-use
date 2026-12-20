@@ -107,7 +107,7 @@ substring, or a process name. Targeting order everywhere: `ref` → `mark` → `
 | `windows_wait` | Wait for UI quiet (`stable`: no pixel motion and no UIA structure change for 200 ms), an element state, a title or a delay. Not needed after an action, which settles on its own. On a game window `stable` and `changed` watch the picture (optionally a `region`), and `screenshot: true` returns the frame that satisfied the wait. | `window`, `stable`, `changed`, `element`, `title`, `ms`, `timeout_ms`; games: `quiet_ms`, `tolerance`, `region`, `image_id`, `screenshot` |
 | `windows_batch` | Run 2+ steps in one call, return a final snapshot diff or screenshot. Steps settle on their own and each entry in `results` carries the step's `screen`; `wait_stable_between: false` runs them with `settle: false`. | `steps`, `wait_stable_between`, `return: "snapshot_diff"\|"screenshot"` |
 | `windows_game_status` | Game mode: open game windows (foreground, maximized, responding), which control path applies, exit codes of game processes seen this session. Ungated. | — |
-| `windows_game_input` | Game mode: timed hardware-level input sequence for a game window only (scan-code keys, relative mouse motion, buttons, wheel, text, and waits on the picture: `wait_change`, `wait_still`). `mouse_to` is bound to the frame its x,y came from. `screenshot: true` appends the first frame captured after the sequence. | `events`, `window`, `keep_held`, `screenshot`, `format`, `release_all`, `max_frame_age_ms`, `verify` |
+| `windows_game_input` | Game mode: timed hardware-level input sequence for a game window only (scan-code keys, relative mouse motion, buttons, wheel, text, and waits on the picture: `wait_change`, `wait_still`), or a `state` (what should be held now) applied at once under a dead-man limit. `mouse_to` is bound to the frame its x,y came from. `screenshot: true` appends the first frame captured after the sequence or state. | `events` or `state`, `window`, `keep_held`, `screenshot`, `format`, `release_all`, `max_frame_age_ms`, `verify` |
 | `windows_request_access` | Ask the human for `view`/`control` on exe names, with a one-line reason; a topmost dialog asks. | `apps`, `tier`, `reason` |
 | `windows_list_access` | Current grants and control lock state. | — |
 | `windows_release` | Drop grants and the control lock when done. | — |
@@ -215,6 +215,25 @@ Notes:
 - Keys still held when a call ends are released unless `keep_held: true`. Held input
   is always released by the kill switch, a tool timeout, the game losing focus, or
   after 60 s.
+- **State instead of events** (exactly one per call): `state {keys, buttons, tap,
+  look: {dx, dy, ms=100}, ttl_ms=1000}` is what should be held from now on, applied
+  at once; the call returns without waiting. It presses what is missing and releases
+  what is no longer listed (whoever pressed it), taps `tap` keys and buttons
+  (`{"button": "left"}`) for 50 ms without holding them, starts `look` spread over
+  `ms` (a look still running is replaced; `look_dropped` reports what it had not
+  sent), and arms a dead-man limit: unless another state arrives within `ttl_ms`
+  (100..10000) everything is released and the look stops. A model that drives the
+  game frame by frame sends `state` + `screenshot: true`, looks at the frame, and
+  sends the next complete state; `{}` releases everything. The result reports
+  `held`, `pressed`, `released`, `tapped`, `look`, `look_dropped` and
+  `expires_in_ms`. An `events` call starts from what a state holds and suspends its
+  limit; it releases everything at its end (which ends the state), or with
+  `keep_held` leaves it held under the state's `ttl_ms` again. Foreground loss, the
+  kill switch, `release_all`, a cancelled call, shutdown, user activity seen by a
+  state call, and the input watchdog when the server dies release a state like any
+  held input; buttons and taps are refused (`cursor_outside_game`) while the cursor
+  is off the game, and a state that would complete the kill-switch chord is refused
+  whole.
 - All normal gates apply: the game's exe needs a `control` grant, real keyboard or
   mouse-button input pauses the agent, and the kill switch aborts the sequence.
 - `windows_snapshot`, refs and marks do not work on a game (no tree). Wait on the
@@ -694,7 +713,13 @@ and (M9) game mode against `tests/TestApps/GameTestApp`, an OpenGL window (or, w
 reports what it received through shared memory:
 `windows_game_status`, scan-code keys held for the requested time, raw mouse deltas,
 `mouse_to` + `click` coordinates, wheel and text (refused while the cursor is off the
-game), `keep_held` / `release_all` / release on focus loss, `screenshot: true` and the
+game), `keep_held` / `release_all` / release on focus loss, change-driven waits
+(`wait_change` / `wait_still` and `windows_wait` on a game window, with a panel that
+switches colour a fixed delay after its key), `mouse_to` bound to its frame after the
+window moved and refused after a resize, on an old frame and on a changed picture, the
+`state` interface (a state call returning in under 50 ms, key swaps, the dead-man limit
+releasing within its `ttl_ms`, refreshes without a gap, exact look totals, taps, release
+on focus loss, the kill switch and a killed server, hand-over to events), `screenshot: true` and the
 Windows.Graphics.Capture frames checked against the frame number drawn into every frame
 (the first frame after the sequence; on a frozen game the newest after the 250 ms
 wait), a covered game still captured while input still needs the foreground, JPEG by

@@ -298,6 +298,16 @@ manoeuvre in one call instead of one event per call:
   input. Coordinates and assumptions from the previous screen are stale.
 - Held keys are released at the end of the call unless `keep_held: true`; call
   `{"release_all": true}` if unsure.
+- To drive a game frame by frame (walk while you look), send a `state` instead of
+  `events`: `{"state": {"keys": ["w"], "look": {"dx": 120, "dy": 0}, "ttl_ms": 1000},
+  "screenshot": true}` holds W, starts the turn and returns at once with the frame.
+  Look at it, then send the next complete state (`{"keys": ["w", "shift"]}`,
+  `{"tap": ["e"]}`, `{}` to let go of everything) before `ttl_ms` runs out: anything
+  not listed is released, and with no new state within `ttl_ms` (default 1000)
+  everything is released, so the game never keeps running on a stale instruction.
+  `tap` presses once without holding; a new `look` replaces one still running
+  (`look_dropped` says what was cut). An `events` call starts from what the state
+  holds and ends it.
 - `status: game_exited`, or a process with `exitCode` in `windows_game_status`, means
   the game is gone: return to the desktop tools. Crash details are in the game's own
   log files — read them with file tools, not the GUI.

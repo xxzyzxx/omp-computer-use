@@ -113,6 +113,12 @@ public static class GameSequence
         "text {text}; wait {ms}; wait_change {timeout_ms, region, image_id, min_change, since}; " +
         "wait_still {timeout_ms, quiet_ms, region, image_id, tolerance}.";
 
+    private const string StateShape =
+        "state is {keys: [key names to hold], buttons: [left|right|middle to hold], tap: [key names or {\"button\": ...} to press " +
+        "once], look: {dx, dy, ms=100}, ttl_ms=1000 (100..10000)}; it replaces the previous state completely, {} releases everything.";
+
+    private static readonly HashSet<string> StateFields = new(StringComparer.Ordinal) { "keys", "buttons", "tap", "look", "ttl_ms" };
+
     /// <summary>
     /// Index of the first event whose key press would complete the kill-switch chord, given the keys already
     /// held; -1 when none does. Modifiers count while they are down (a tapped modifier is up again before the
@@ -145,6 +151,108 @@ public static class GameSequence
             }
         }
         return -1;
+    }
+
+    /// <summary>
+    /// Whether a windows_game_input call carries a <c>state</c> (true) or <c>events</c> (false): exactly one of them, else
+    /// bad_request. <c>release_all</c> is a third, separate form handled before this.
+    /// </summary>
+    public static bool IsStateCall(JsonElement? arguments)
+    {
+        bool Has(string name) => arguments is { ValueKind: JsonValueKind.Object } a
+            && a.TryGetProperty(name, out var p) && p.ValueKind is not (JsonValueKind.Null or JsonValueKind.Undefined);
+        var events = Has("events");
+        var state = Has("state");
+        if (events && state)
+        {
+            throw new ToolException("bad_request", "Pass either events or state, not both.",
+                "events runs a timed sequence and returns when it is done; state says what should be held from now on and returns at once. Send them in separate calls.");
+        }
+        if (!events && !state)
+        {
+            throw new ToolException("bad_request", "Pass events (a timed sequence) or state (what should be held from now on).", $"{Shape} {StateShape}");
+        }
+        return state;
+    }
+
+    /// <summary>
+    /// Parses a <c>state</c> object into the complete <see cref="DesiredState"/> it describes; bad_request for unknown fields,
+    /// values out of range, and a key or button both held and tapped.
+    /// </summary>
+    public static DesiredState ParseState(JsonElement state)
+    {
+        if (state.ValueKind != JsonValueKind.Object) throw BadState("state must be an object.");
+        foreach (var field in state.EnumerateObject())
+        {
+            if (!StateFields.Contains(field.Name)) throw BadState($"state has an unknown field '{field.Name}'.");
+        }
+        var keys = Names(state, "keys").Select(ScanCodes.Require).Distinct().ToList();
+        var buttons = Names(state, "buttons").Select(name => ButtonNamed(name, "state.buttons", StateShape)).Distinct().ToList();
+        var tapKeys = new List<ScanKey>();
+        var tapButtons = new List<GameButton>();
+        if (state.TryGetProperty("tap", out var tap) && tap.ValueKind is not (JsonValueKind.Null or JsonValueKind.Undefined))
+        {
+            if (tap.ValueKind != JsonValueKind.Array) throw BadState("state.tap must be an array of key names and {\"button\": ...} objects.");
+            foreach (var item in tap.EnumerateArray())
+            {
+                if (item.ValueKind == JsonValueKind.String)
+                {
+                    var key = ScanCodes.Require(item.GetString());
+                    if (!tapKeys.Contains(key)) tapKeys.Add(key);
+                }
+                else if (item.ValueKind == JsonValueKind.Object && Str(item, "button") is { } name)
+                {
+                    var button = ButtonNamed(name, "state.tap", StateShape);
+                    if (!tapButtons.Contains(button)) tapButtons.Add(button);
+                }
+                else
+                {
+                    throw BadState("state.tap entries are key names (\"e\") or button objects ({\"button\": \"left\"}).");
+                }
+            }
+        }
+        if (tapKeys.FirstOrDefault(keys.Contains) is { Name: not null } heldTap)
+        {
+            throw BadState($"state.tap names '{heldTap.Name}', which state.keys holds: a held key cannot also be tapped.");
+        }
+        if (tapButtons.Where(buttons.Contains).Select(b => (GameButton?)b).FirstOrDefault() is { } heldButton)
+        {
+            throw BadState($"state.tap names the {heldButton.ToString().ToLowerInvariant()} button, which state.buttons holds: a held button cannot also be tapped.");
+        }
+        LookRequest? look = null;
+        if (state.TryGetProperty("look", out var l) && l.ValueKind is not (JsonValueKind.Null or JsonValueKind.Undefined))
+        {
+            if (l.ValueKind != JsonValueKind.Object) throw BadState("state.look must be {dx, dy, ms}.");
+            var dx = IntAt(l, "dx", 0, -MaxDelta, MaxDelta, "state.look.dx", StateShape);
+            var dy = IntAt(l, "dy", 0, -MaxDelta, MaxDelta, "state.look.dy", StateShape);
+            if (dx == 0 && dy == 0) throw BadState("state.look needs a non-zero dx or dy (relative mouse counts).");
+            look = new LookRequest(dx, dy, IntAt(l, "ms", DesiredState.DefaultLookMs, 1, MaxStepMs, "state.look.ms", StateShape));
+        }
+        return new DesiredState
+        {
+            Keys = keys,
+            Buttons = buttons,
+            TapKeys = tapKeys,
+            TapButtons = tapButtons,
+            Look = look,
+            TtlMs = IntAt(state, "ttl_ms", DesiredState.DefaultTtlMs, DesiredState.MinTtlMs, DesiredState.MaxTtlMs, "state.ttl_ms", StateShape)
+        };
+    }
+
+    /// <summary>
+    /// True when the state would complete the kill-switch chord: one of its held or tapped keys with the modifiers it holds.
+    /// Everything the state does not name is released first, so only its own modifiers count.
+    /// </summary>
+    public static bool StateKillChord(DesiredState state, Func<ScanKey, uint> virtualKeyOf, Func<uint, uint, bool> isKillChord)
+    {
+        uint modifiers = 0;
+        foreach (var key in state.Keys) modifiers |= Safety.KillChordDetector.ModifierOf(virtualKeyOf(key));
+        foreach (var key in state.Keys.Concat(state.TapKeys))
+        {
+            var vk = virtualKeyOf(key);
+            if (Safety.KillChordDetector.ModifierOf(vk) == 0 && isKillChord(modifiers, vk)) return true;
+        }
+        return false;
     }
 
     public static IReadOnlyList<GameEvent> Parse(JsonElement? arguments)
@@ -388,16 +496,25 @@ public static class GameSequence
         return Math.Clamp(steps, 1, Math.Max(1, Math.Min(largest, 500)));
     }
 
-    private static GameButton Button(JsonElement item, int index)
+    private static GameButton Button(JsonElement item, int index) => ButtonNamed(Str(item, "button") ?? "left", $"events[{index}]", Shape);
+
+    private static GameButton ButtonNamed(string name, string what, string hint) => name.Trim().ToLowerInvariant() switch
     {
-        var name = Str(item, "button") ?? "left";
-        return name.Trim().ToLowerInvariant() switch
+        "left" => GameButton.Left,
+        "right" => GameButton.Right,
+        "middle" => GameButton.Middle,
+        _ => throw new ToolException("bad_request", $"{what} has unknown button '{name}' (use left, right or middle).", hint)
+    };
+
+    /// <summary>The string array <paramref name="name"/> of a state; empty when absent.</summary>
+    private static IEnumerable<string> Names(JsonElement state, string name)
+    {
+        if (!state.TryGetProperty(name, out var list) || list.ValueKind is JsonValueKind.Null or JsonValueKind.Undefined) return Array.Empty<string>();
+        if (list.ValueKind != JsonValueKind.Array || list.EnumerateArray().Any(item => item.ValueKind != JsonValueKind.String))
         {
-            "left" => GameButton.Left,
-            "right" => GameButton.Right,
-            "middle" => GameButton.Middle,
-            _ => throw Bad($"events[{index}] has unknown button '{name}' (use left, right or middle).")
-        };
+            throw BadState($"state.{name} must be an array of names.");
+        }
+        return list.EnumerateArray().Select(item => item.GetString()!).ToList();
     }
 
     private static string? Str(JsonElement item, string name)
@@ -412,6 +529,9 @@ public static class GameSequence
     }
 
     private static int Int(JsonElement item, string name, int defaultValue, int min, int max, int index)
+        => IntAt(item, name, defaultValue, min, max, $"events[{index}].{name}", Shape);
+
+    private static int IntAt(JsonElement item, string name, int defaultValue, int min, int max, string what, string hint)
     {
         var value = defaultValue;
         if (item.TryGetProperty(name, out var p))
@@ -426,12 +546,12 @@ public static class GameSequence
             }
             else if (p.ValueKind is not (JsonValueKind.Null or JsonValueKind.Undefined))
             {
-                throw Bad($"events[{index}].{name} must be an integer.");
+                throw new ToolException("bad_request", $"{what} must be an integer.", hint);
             }
         }
         if (value < min || value > max)
         {
-            throw Bad($"events[{index}].{name} must be between {min} and {max} (got {value}).");
+            throw new ToolException("bad_request", $"{what} must be between {min} and {max} (got {value}).", hint);
         }
         return value;
     }
@@ -449,4 +569,6 @@ public static class GameSequence
     }
 
     private static ToolException Bad(string message) => new("bad_request", message, Shape);
+
+    private static ToolException BadState(string message) => new("bad_request", message, StateShape);
 }

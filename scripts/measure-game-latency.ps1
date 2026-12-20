@@ -3,8 +3,9 @@
 # Category=Latency, skipped unless this script names its output file): at GameTestApp's default window size and
 # borderless full screen on the primary monitor, with the flat scene and the detailed one (--detail), drawn with
 # OpenGL, plus borderless full screen through a Direct3D 11 flip-model swap chain (--dxgi): the stages of a game
-# screenshot (JPEG and PNG) and its tool-call time, frame age, input to state, input to pixel, and the
-# windows_game_input + screenshot loop in-process (with its breakdown) and over stdio.
+# screenshot (JPEG and PNG) and its tool-call time, frame age, input to state, input to pixel, and two
+# windows_game_input + screenshot loops, each in-process (with its breakdown) and over stdio: events (one key tap per
+# call) and state (one key held under a 500 ms dead-man limit per call).
 # Needs an interactive desktop: the game window comes to the front and keys are sent to it.
 # Usage: ./scripts/measure-game-latency.ps1 [-Configuration Debug|Release]
 

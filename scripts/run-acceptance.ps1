@@ -3,7 +3,8 @@
 # M7 (Injector: signed input, pointer speed, Unicode typing, freshness gate, kill chord),
 # M8 (Settle: windows_wait stable speed, screen change reports, x,y hit element, keyboard risky gate),
 # M9 (Game mode against GameTestApp: status, scan-code keys, raw mouse motion, clicks, wheel, text, held keys,
-# client-area capture and its frame strip, game_exited, the watchdog after a kill, change-driven waits).
+# client-area capture and its frame strip, game_exited, the watchdog after a kill, change-driven waits,
+# mouse_to bound to its frame, the state interface and its dead-man limit).
 # Usage: ./scripts/run-acceptance.ps1 [-Milestone M3] [-ContinueOnFailure]
 # Without -ContinueOnFailure the run stops at the first failing milestone; with it every milestone runs, a
 # per-milestone summary is printed and the exit code is non-zero when any of them failed.

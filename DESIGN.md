@@ -463,6 +463,62 @@ desktop client), which can displace a click between `mouse_to` and `click`; a cl
 whose position check fails is run once more and logged, as the tests do for other
 interference from outside.
 
+## State-style game input with a dead-man limit
+
+What: `windows_game_input` takes, instead of `events`, a `state {keys, buttons, tap,
+look: {dx, dy, ms=100}, ttl_ms=1000}`: the complete input the game should have from now
+on. The call applies it and returns at once; a dead-man limit releases everything when
+no new state arrives within `ttl_ms` (100..10000).
+
+Why: a model that drives a game frame by frame (look, decide, act) cannot hold W
+through a sequence, because a sequence blocks until it is done and the model sees no
+frame meanwhile; `keep_held` holds across calls but nothing ends the hold when the
+model stops sending, except the 60 s cap. A state is the opposite contract: it holds
+only as long as the model keeps renewing it.
+
+How (`GameInputState`, core library, behind `GameInput.State`):
+
+- Every state replaces the previous one completely. It is diffed against everything
+  the game path holds (not only what the last state held, so it also replaces what a
+  `keep_held` sequence left down), minus keys still down from a tap: releases first,
+  then presses. A key or button the state lists that is still down from a tap is not
+  pressed again and stays down.
+- `tap` presses each key or button now and releases it 50 ms later on its own timer,
+  without adding it to the held set. A held key cannot also be tapped (bad_request).
+- `look` sends the relative movement on an 8 ms timer, each step everything due by
+  now, so the steps add up to exactly dx, dy by `ms` however late a timer call comes.
+  A new state stops a running look; what it had not sent is reported as
+  `look_dropped`, never sent later.
+- The limit runs on a timer: when it fires (or late; an early call re-arms for the
+  rest), everything held is released and a look stops. An empty state releases
+  everything and arms no limit. Each state with something held renews the 60 s cap
+  of held game input.
+- The timers come from a `TimeProvider` (the system's in the server), so the unit tests
+  run the limit, taps and look on a manual clock at exact milliseconds. They are never
+  the tool call's: the call has returned.
+- A button press or tap is refused whole (`cursor_outside_game`, now checked in the
+  core `GameInput.EnsureCursorOnGame`, which the event path uses too) while the cursor
+  is not over the game; a state that would complete the kill-switch chord with its own
+  modifiers is refused whole. A refused state changes nothing: the previous one stays
+  in force with its limit.
+- With events: a sequence starts from the held set and suspends the state's limit and
+  look while it runs. Without `keep_held` it releases everything at its end, which ends
+  the state; with `keep_held` what it leaves held is under the state's `ttl_ms` again,
+  counted from its end. `state` and `events` are exactly one of per call (bad_request
+  for both or neither); `release_all` is separate; `keep_held`, `max_frame_age_ms` and
+  `verify` are refused with a state.
+- Release paths: everything that releases all game input (the kill switch, the
+  foreground watchdog when the game loses the foreground, `release_all`, a tool timeout
+  or cancellation, server shutdown) goes through `GameInput.ReleaseAll`, which first
+  ends the state (limit, look and pending taps). User activity seen by a state call
+  releases what the previous state held. Held keys stay reported to the input watchdog
+  process as before, so a killed server releases them within its 2 s.
+
+Measured on the development machine (M9, Debug, in-process): a state call with one key
+returned in 0.6 ms; under `ttl_ms` 1000 the game saw the key held 1005–1014 ms; after a
+`keep_held` sequence under `ttl_ms` 400 the key came up 419–429 ms after the call
+returned.
+
 ## Game-loop latency
 
 `scripts/measure-game-latency.ps1` against the test target, 2026-12-19, run back to
@@ -561,6 +617,48 @@ and input to pixel at the default window size are the same within noise (the gam
 frame rate and composition set them, not the capture). On the flat scene JPEG is larger
 than PNG (46,902 against 27,610 bytes at 1280×720); `format: "png"` remains for that.
 
+### Waits, frame binding and the state loop
+
+`scripts/measure-game-latency.ps1`, 2026-12-19, same machine, Debug: "before" is commit
+4af7a4d (before change-driven waits), "after" is the state interface on top of the
+waits and the frame binding. The script now also runs a state loop: `state {keys: ["x"],
+ttl_ms: 500}` + `screenshot: true` per call, back to back, the way a model drives a game
+frame by frame. Cells are median (p90) ms per call, then calls per second.
+
+| Loop | before, in-process | after, in-process | before, stdio | after, stdio |
+|---|---:|---:|---:|---:|
+| events, 1280×720 flat | 115.7 (131.1), 8.58/s | 119.4 (131.0), 8.35/s | 117.4 (129.0), 8.47/s | 119.2 (138.4), 8.13/s |
+| events, 3840×2160 GL flat | 350.6 (358.4), 2.86/s | 352.5 (360.7), 2.83/s | 354.4 (360.3), 2.83/s | 355.4 (358.8), 2.84/s |
+| events, 1280×720 detailed | 118.0 (131.3), 8.44/s | 118.8 (131.7), 8.37/s | 125.0 (135.9), 7.95/s | 130.8 (145.3), 7.68/s |
+| events, 3840×2160 GL detailed | 351.6 (361.2), 2.85/s | 354.8 (368.8), 2.82/s | 357.8 (364.6), 2.80/s | 357.1 (365.0), 2.79/s |
+| events, flip model flat | 132.7 (147.9), 7.57/s | 136.4 (163.3), 7.12/s | 133.8 (148.8), 7.46/s | 139.7 (163.9), 7.01/s |
+| events, flip model detailed | 133.3 (148.0), 7.51/s | 132.9 (150.9), 7.37/s | 142.0 (155.2), 6.97/s | 141.3 (155.7), 6.93/s |
+| state, 1280×720 flat | — | 53.8 (65.3), 18.09/s | — | 56.7 (72.3), 16.97/s |
+| state, 3840×2160 GL flat | — | 282.0 (293.2), 3.52/s | — | 285.6 (292.1), 3.50/s |
+| state, 1280×720 detailed | — | 56.9 (70.1), 17.26/s | — | 50.2 (52.9), 19.22/s |
+| state, 3840×2160 GL detailed | — | 285.9 (292.1), 3.49/s | — | 291.3 (298.2), 3.51/s |
+| state, flip model flat | — | 68.6 (84.6), 13.63/s | — | 69.8 (86.4), 13.55/s |
+| state, flip model detailed | — | 74.6 (84.4), 13.37/s | — | 80.8 (92.8), 12.23/s |
+
+Where a call goes, 1280×720 flat window, in-process: the events call before 63.4 ms
+injection (the 50 ms tap), 45.0 ms waiting for the first frame after it, 5.9 ms capture +
+scale + encode, 0.4 ms rest; after 63.2 / 45.3 / 6.9 / 3.7 ms. The state call 0.0 ms
+applying the state, 43.4 ms waiting for the first frame after it, 6.1 ms capture + scale +
+encode, 3.3 ms rest. A state loop is about twice the events loop's rate because nothing in
+it waits for the input: the key stays down between calls, and only the frame wait (three
+display refreshes after the call) remains. In borderless full screen with OpenGL the
+capture stays frozen, so both loops wait the full 250 ms for a frame that never comes.
+
+What got slower: the rest of the audited call, 0.2–0.8 ms before and 3.3–5.6 ms after
+(the screenshot call alone 7.7 → 10.6 ms at 1280×720, 23.7 → 28.0 ms at 3840×2160). Every
+game screenshot now reduces its image to the 192×120 grid (the `since` baseline of a
+change-driven wait) and to quarter-scale luminance (the patch check of `verify:
+"patch"`), between the scale and encode stages and outside both timings: two passes over
+the image, unoptimised in Debug. In a Release run of the same script (after only) the
+rest is 1.1–2.4 ms; the 1280×720 flat loops run at 116.8 (135.6) ms, 8.32 calls/s for
+events and 49.9 (52.4) ms, 19.65 calls/s for the state loop (19.61 over stdio), and the
+3840×2160 GL state loop at 268.0 (280.5) ms, 3.71 calls/s.
+
 Publish size: the self-contained win-x64 publish (`scripts/publish.ps1`'s command) grew
 from 152,722,039 bytes in 254 files to 179,391,781 bytes in 256 files (+26.7 MB,
 +17.5 %): `Microsoft.Windows.SDK.NET.dll` (the Windows SDK projection, 26 MB) and
@@ -630,7 +728,7 @@ without UI Automation needs to see and drive a window safely: capture and pixels
 `WgcFrameSource` with `Direct3D11` and `FrameScaler`, `Monitors`, `ImageFrame.cs`, the pure
 settle logic `ScreenSettle`/`SettleTracker`/`ScreenChange`, the pure freshness
 comparisons `Freshness`, the change-driven waits `FrameWatcher`/`GameWatch`/`GameGrid`, the frame binding of
-absolute game actions `GameFrameBinder`), input (`Injector`, `HeldInput`,
+absolute game actions `GameFrameBinder`), input (`Injector`, `HeldInput`, the state applier `GameInputState`,
 `KeyChords`, `ScanCodes`, `GameInput`, `GameSequence`, `GameProfiles`,
 `GameProcessTracker`, `WindowActivation`), the safety primitives (`InputWatchdog`,
 `InputWatchdogProcess`, `KillSwitch`, `InputMonitor`, `SafetyState`, `HotkeyParser`,
