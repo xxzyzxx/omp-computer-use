@@ -31,8 +31,17 @@ public sealed class ToolContext
     /// <summary>Process/exe of the window the tool ended up targeting (for the audit log).</summary>
     public string? TargetApp { get; set; }
 
-    /// <summary>SHA-256 of the PNG returned by this call, if any (for the audit log).</summary>
+    /// <summary>SHA-256 of the image (PNG or JPEG) returned by this call, if any (for the audit log).</summary>
     public string? ScreenshotSha256 { get; set; }
+
+    /// <summary>
+    /// <see cref="Stopwatch"/> timestamp at which this call's input sequence ended: a game frame captured for it
+    /// must have been captured after that moment (windows_game_input screenshot=true). Passed on to nested calls.
+    /// </summary>
+    public long? FrameAfter { get; set; }
+
+    /// <summary>Stage timings of a call that captures or encodes an image (for the audit log); null otherwise.</summary>
+    public StageTiming? Timing { get; set; }
 
     /// <summary>Invokes another registered tool with this same context (used by windows_batch).</summary>
     public Func<string, JsonElement?, Task<McpToolResult>>? CallTool { get; internal set; }
@@ -46,24 +55,6 @@ public sealed class ToolContext
                 "Stop. Tell the user the kill switch was engaged and wait for new instructions.");
         }
         Cancel.ThrowIfCancellationRequested();
-    }
-}
-
-/// <summary>
-/// Structured tool failure/status. <see cref="IsError"/>=false produces a normal result whose JSON
-/// carries <c>status</c> (e.g. needs_user_confirmation, user_active) instead of an MCP error.
-/// </summary>
-public class ToolException : Exception
-{
-    public string Code { get; }
-    public string? Next { get; }
-    public bool IsError { get; init; } = true;
-    public object? Payload { get; init; }
-
-    public ToolException(string code, string message, string? next = null) : base(message)
-    {
-        Code = code;
-        Next = next;
     }
 }
 
@@ -130,11 +121,13 @@ public class ToolRegistry
         {
             return ToolBase.ErrorResult($"Unknown tool: {name}", "Use one of the windows_* action tools.");
         }
-        var ctx = new ToolContext { ToolName = name, Cancel = parent.Cancel, Gate = parent.Gate, Config = parent.Config };
-        ctx.CallTool = parent.CallTool;
+        var ctx = new ToolContext { ToolName = name, Cancel = parent.Cancel, Gate = parent.Gate, Config = parent.Config, FrameAfter = parent.FrameAfter };
+        // Calls made by the nested tool are nested under it, so what it sets for them (FrameAfter) reaches them.
+        ctx.CallTool = (innerName, innerArgs) => ExecuteNestedAsync(innerName, innerArgs, ctx);
         var result = await RunAndAuditAsync(tool, arguments, ctx);
         parent.ScreenshotSha256 ??= ctx.ScreenshotSha256;
         parent.TargetApp ??= ctx.TargetApp;
+        if (ctx.Timing is { } nested) (parent.Timing ??= new StageTiming()).AbsorbImage(nested);
         return result;
     }
 
@@ -408,13 +401,13 @@ public abstract class ToolBase
         Content = new List<McpContent> { new() { Type = "text", Text = JsonSerializer.Serialize(payload, McpProtocol.JsonOptions) } }
     };
 
-    /// <summary>JSON header + PNG image (screenshots, zooms, marks).</summary>
-    public static McpToolResult JsonImageResult(object payload, byte[] png) => new()
+    /// <summary>JSON header + image (screenshots, zooms, marks); <paramref name="mimeType"/> must match the encoding of <paramref name="image"/>.</summary>
+    public static McpToolResult JsonImageResult(object payload, byte[] image, string mimeType = "image/png") => new()
     {
         Content = new List<McpContent>
         {
             new() { Type = "text", Text = JsonSerializer.Serialize(payload, McpProtocol.JsonOptions) },
-            new() { Type = "image", Data = Convert.ToBase64String(png), MimeType = "image/png" }
+            new() { Type = "image", Data = Convert.ToBase64String(image), MimeType = mimeType }
         }
     };
 

@@ -140,7 +140,8 @@ public class M6_InputWatchdogTests
 
 /// <summary>
 /// The built server executable on stdio (newline-delimited JSON-RPC), started with a temporary YOLO config
-/// selected through <c>--config</c>. Disposal kills it by PID if it is still running and deletes the config.
+/// selected through <c>--config</c>, optionally with game profiles. Disposal kills it by PID if it is still
+/// running and deletes the config.
 /// </summary>
 internal sealed class McpServerProcess : IAsyncDisposable
 {
@@ -176,7 +177,7 @@ internal sealed class McpServerProcess : IAsyncDisposable
         }
     }
 
-    public static async Task<McpServerProcess> StartAsync()
+    public static async Task<McpServerProcess> StartAsync(params PlaywrightWindows.Mcp.Core.GameProfile[] gameProfiles)
     {
         var exe = FindServerExe() ?? throw new Exception("FlaUI.Mcp.exe not found; build src/FlaUI.Mcp first.");
         var dir = Path.Combine(Path.GetTempPath(), "flaui-mcp-watchdog-" + Guid.NewGuid().ToString("N"));
@@ -190,7 +191,8 @@ internal sealed class McpServerProcess : IAsyncDisposable
             auditDir = "",
             grantsPath = Path.Combine(dir, "grants.json"),
             blockHarnessTerminal = false,
-            inputWatchdog = true
+            inputWatchdog = true,
+            gameProfiles
         }));
         var psi = new ProcessStartInfo(exe)
         {
@@ -344,7 +346,9 @@ internal sealed class McpServerProcess : IAsyncDisposable
         while (dir != null && !Directory.Exists(Path.Combine(dir.FullName, "src"))) dir = dir.Parent;
         if (dir == null) return null;
         var configuration = AppContext.BaseDirectory.Contains($"{Path.DirectorySeparatorChar}Release{Path.DirectorySeparatorChar}") ? "Release" : "Debug";
-        var exe = Path.Combine(dir.FullName, "src", "FlaUI.Mcp", "bin", configuration, "net8.0-windows", "FlaUI.Mcp.exe");
+        // The server and this project share one target framework, so its output folder has this one's name.
+        var framework = Path.GetFileName(AppContext.BaseDirectory.TrimEnd(Path.DirectorySeparatorChar));
+        var exe = Path.Combine(dir.FullName, "src", "FlaUI.Mcp", "bin", configuration, framework, "FlaUI.Mcp.exe");
         return File.Exists(exe) && File.Exists(Path.ChangeExtension(exe, ".dll")) ? exe : null;
     }
 }

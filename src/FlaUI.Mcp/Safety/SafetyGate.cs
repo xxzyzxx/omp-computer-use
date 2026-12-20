@@ -145,7 +145,11 @@ public sealed class SafetyGate
             $"If the covering window is a popup or dialog you meant to use, windows_snapshot it and act on its refs; otherwise move or close it, or call windows_focus window={target.Handle}, then retry.");
     }
 
-    private static bool PointBelongsTo(IntPtr target, System.Drawing.Point physical, out IntPtr hit)
+    /// <summary>
+    /// True when the window under <paramref name="physical"/> is <paramref name="target"/> or a window it owns;
+    /// <paramref name="hit"/> is the top-level window found there.
+    /// </summary>
+    internal static bool PointBelongsTo(IntPtr target, System.Drawing.Point physical, out IntPtr hit)
     {
         var at = Native.WindowFromPoint(new Native.POINT { X = physical.X, Y = physical.Y });
         hit = at != IntPtr.Zero ? Native.GetAncestor(at, Native.GA_ROOT) : IntPtr.Zero;
@@ -330,6 +334,9 @@ public sealed class SafetyGate
         State.ExplicitResume();
     }
 
+    /// <summary>Raised by <see cref="KillSwitch"/> after held input is released (Program stops the game capture sessions).</summary>
+    public event Action? KillSwitchEngaged;
+
     /// <summary>
     /// Kill switch: abort everything in flight, release held input, revoke control grants, drop the control lock
     /// and tell the harness. Safe to call from any thread, including the hotkey message loop.
@@ -344,6 +351,14 @@ public sealed class SafetyGate
         catch (Exception ex)
         {
             Console.Error.WriteLine($"held input release failed: {ex.Message}");
+        }
+        try
+        {
+            KillSwitchEngaged?.Invoke();
+        }
+        catch (Exception ex)
+        {
+            Console.Error.WriteLine($"kill switch cleanup failed: {ex.Message}");
         }
         var revoked = State.RevokeControlGrants();
         State.ReleaseControl();

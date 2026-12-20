@@ -266,6 +266,11 @@ manoeuvre in one call instead of one event per call:
   into an in-game text box that is already open.
 - No snapshot, refs, marks or `windows_wait stable` on a game: use `wait` events,
   then a screenshot, and verify from the picture.
+- You can look at a game while another window covers it (`windows_screenshot`), but
+  input still needs it in front: `windows_game_input` brings it forward first.
+- Game images are JPEG; pass `format: "png"` when you need exact pixels. The
+  `screenshot: true` picture is the first frame after your sequence; `frame.case:
+  "newest_after_wait"` means the screen did not change within 250 ms.
 - After anything that changes the screen (opening or closing a menu, joining a world,
   a loading screen), take a screenshot and confirm where you are before the next
   input. Coordinates and assumptions from the previous screen are stale.

@@ -145,9 +145,9 @@ public sealed class ClickTool : ToolBase
             button = ActionArgs.ButtonName(arguments),
             count,
             element = target.Element != null
-                ? new { role = target.Element.Meta.Role, name = TargetResolver.Truncate(target.Element.Meta.Name, 64) }
+                ? new { role = target.Element.Meta.Role, name = TextLimit.Truncate(target.Element.Meta.Name, 64) }
                 : hit is { } h
-                    ? new { role = h.Role, name = TargetResolver.Truncate(h.Name, 64) }
+                    ? new { role = h.Role, name = TextLimit.Truncate(h.Name, 64) }
                     : null,
             screen = screen?.ToJson()
         });

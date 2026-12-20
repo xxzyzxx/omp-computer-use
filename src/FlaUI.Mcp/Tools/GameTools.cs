@@ -1,6 +1,7 @@
 using System.Diagnostics;
 using System.Text.Json;
 using PlaywrightWindows.Mcp.Core;
+using PlaywrightWindows.Mcp.Safety;
 
 namespace PlaywrightWindows.Mcp.Tools;
 
@@ -196,13 +197,16 @@ public sealed class GameInputTool : ToolBase
         "(tap); mouse_move {dx, dy, ms=0} (RELATIVE mouse counts — turns a mouse-look camera; +dx right, +dy down); " +
         "mouse_to {x, y, image_id?} (absolute, pixels of the latest screenshot — for menus and inventories where " +
         "the cursor is visible); button_down / button_up {button}; click {button=left, hold_ms=50}; scroll " +
-        "{amount} (wheel notches, + = up); text {text} (types into a focused in-game text box); wait {ms}. Keys " +
+        "{amount} (wheel notches, + = up); text {text} (types into a focused in-game text box); wait {ms}. Buttons " +
+        "and the wheel act at the cursor: they are refused (cursor_outside_game) while it is not over the game " +
+        "window, so mouse_to first when the game does not hold the cursor itself. Keys " +
         "are physical positions: a-z, 0-9, f1-f12, space, enter, esc, tab, shift, ctrl, alt, arrows, numpad0-9. " +
         "Up to 200 events / 30 s per call. Everything still held at the end is released unless keep_held=true " +
         "(then it stays down across calls, at most 60 s and only while the game stays in front). release_all=true " +
-        "releases held input and does nothing else. screenshot=true appends a screenshot of the game taken after " +
-        "the sequence. If the game window disappears mid-sequence the result has status game_exited — call " +
-        "windows_game_status for the exit code.";
+        "releases held input and does nothing else. screenshot=true appends a screenshot of the game: the first frame " +
+        "captured after the sequence, or the newest when none comes within 250 ms (a static screen); its frame block " +
+        "gives age_ms and which case applied. format picks its encoding (JPEG by default). If the game window " +
+        "disappears mid-sequence the result has status game_exited — call windows_game_status for the exit code.";
 
     public override object InputSchema => new
     {
@@ -237,7 +241,8 @@ public sealed class GameInputTool : ToolBase
             },
             keep_held = new { type = "boolean", description = "Leave keys/buttons that are still down at the end held (default false)" },
             release_all = new { type = "boolean", description = "Release everything the game path holds and return (no events needed)" },
-            screenshot = new { type = "boolean", description = "Append a screenshot of the game after the sequence (default false)" }
+            screenshot = new { type = "boolean", description = "Append a screenshot of the game after the sequence (default false)" },
+            format = ScreenshotTools.FormatSchema
         }
     };
 
@@ -260,6 +265,8 @@ public sealed class GameInputTool : ToolBase
         }
         var keepHeld = GetBoolArgument(arguments, "keep_held");
         var wantScreenshot = GetBoolArgument(arguments, "screenshot");
+        var format = GetStringArgument(arguments, "format");
+        if (format != null) ImageOps.ResolveFormat(format, game: true, ctx.Config.GameImageFormat); // refuse a bad format before any input
 
         await ctx.Gate.EnsureControlAsync(window, ctx);
         ctx.ThrowIfCancelled();
@@ -271,6 +278,7 @@ public sealed class GameInputTool : ToolBase
         GameInput.Guard(window.Hwnd);
 
         var sw = Stopwatch.StartNew();
+        ctx.Timing = new StageTiming();
         var executed = 0;
         var completed = false;
         var exited = false;
@@ -302,6 +310,7 @@ public sealed class GameInputTool : ToolBase
             {
                 GameInput.ReleaseAll();
             }
+            ctx.Timing.InjectMs = sw.Elapsed.TotalMilliseconds;
         }
 
         var (keys, buttons) = GameInput.Held();
@@ -329,10 +338,11 @@ public sealed class GameInputTool : ToolBase
 
         if (wantScreenshot && ctx.CallTool != null)
         {
-            // Let the last input reach a frame before looking.
-            await Task.Delay(120, ctx.Cancel);
+            // No fixed wait: the screenshot takes the first game frame captured after this moment (a screen copy,
+            // when the capture falls back to one, waits GameCapture.ScreenSettleMs from it instead).
+            ctx.FrameAfter = Stopwatch.GetTimestamp();
             var shot = await ctx.CallTool("windows_screenshot",
-                JsonSerializer.SerializeToElement(new { window = window.Handle }, McpProtocol.JsonOptions));
+                JsonSerializer.SerializeToElement(new { window = window.Handle, format }, McpProtocol.JsonOptions));
             result.Content.AddRange(shot.Content);
         }
         return result;
@@ -410,12 +420,14 @@ public sealed class GameInputTool : ToolBase
                 }
                 break;
             case GameEventKind.ButtonDown:
+                EnsureCursorOnGame(window);
                 GameInput.ButtonDown(ev.Button, ctx.Cancel);
                 break;
             case GameEventKind.ButtonUp:
                 GameInput.ButtonUp(ev.Button);
                 break;
             case GameEventKind.Click:
+                EnsureCursorOnGame(window);
                 GameInput.ButtonDown(ev.Button, ctx.Cancel);
                 try
                 {
@@ -438,6 +450,7 @@ public sealed class GameInputTool : ToolBase
                 for (var notch = 0; notch < Math.Abs(ev.Amount); notch++)
                 {
                     ctx.ThrowIfCancelled();
+                    EnsureCursorOnGame(window);
                     GameInput.ScrollNotch(up: ev.Amount > 0);
                     await Task.Delay(GameSequence.ScrollNotchMs, ctx.Cancel);
                 }
@@ -456,6 +469,24 @@ public sealed class GameInputTool : ToolBase
                 await HoldAsync(ev.Ms, "the wait", ctx);
                 break;
         }
+    }
+
+    /// <summary>
+    /// A button press or wheel notch goes to the window under the cursor, not to the window in front: with the
+    /// cursor elsewhere (another monitor, the taskbar, an app beside a windowed game) it would click or scroll
+    /// that app. Refused before anything is sent; button releases are never refused.
+    /// </summary>
+    private static void EnsureCursorOnGame(WindowInfo window)
+    {
+        if (!Native.GetCursorPos(out var cursor)) return;
+        var point = new System.Drawing.Point(cursor.X, cursor.Y);
+        if (SafetyGate.PointBelongsTo(window.Hwnd, point, out var hit)) return;
+        var over = hit == IntPtr.Zero
+            ? "no window"
+            : $"\"{Native.GetWindowText(hit)}\" ({Native.GetProcessExeName(Native.GetWindowProcessId(hit)) ?? "unknown process"})";
+        throw new ToolException("cursor_outside_game",
+            $"The cursor is at physical ({point.X},{point.Y}) over {over}, not over the game window {window.Handle}; a button or wheel event there would go to that window. It was not sent.",
+            $"Put the cursor on the game first: mouse_to x,y from a windows_screenshot of {window.Handle}, in the same events list, then the click or scroll.");
     }
 
     private static async Task MoveRelativeAsync(GameEvent ev, ToolContext ctx)

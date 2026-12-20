@@ -21,7 +21,7 @@ foreach (var note in startup.Notes)
 var watchdog = config.InputWatchdog && Environment.ProcessPath is { } executable ? new InputWatchdog(executable) : null;
 InputWatchdog.Current = watchdog;
 
-using var audit = new AuditLog(config.AuditDir);
+using var audit = new AuditLog(config.AuditDir, McpProtocol.JsonOptions);
 using var ui = new UiThread();
 var state = new SafetyState(config);
 var policy = new AccessPolicy(config);
@@ -30,7 +30,10 @@ using IOverlay overlay = config.Overlay ? new ControlOverlay(ui, config) : new N
 ScreenCapture.CaptureScope = overlay.HideScope;
 var gate = new SafetyGate(state, policy, prompter, overlay, config);
 using var session = new SessionManager(config);
-var services = new Services(config, session, new ElementRegistry(), new FrameStore(), gate, ui, audit);
+// Game frames from Windows.Graphics.Capture where it exists; its sessions stop on the kill switch and at exit.
+using IGameFrameSource? gameFrames = OperatingSystem.IsWindowsVersionAtLeast(10, 0, 19041) ? new WgcFrameSource() : null;
+if (gameFrames != null) gate.KillSwitchEngaged += gameFrames.StopAll;
+var services = new Services(config, session, new ElementRegistry(), new FrameStore(), gate, ui, audit, gameFrames);
 
 var tools = new ToolRegistry(gate, config, audit);
 tools.RegisterTool(new StatusTool(services));

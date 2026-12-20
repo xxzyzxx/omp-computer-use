@@ -29,7 +29,8 @@ public sealed record ImageFrame(
 
     /// <summary>
     /// <see cref="ImageOps.Thumbnail"/> of <see cref="SourcePhysical"/> at capture time (before redaction and
-    /// marks). The freshness gate recaptures the same scope and compares; null disables the pixel check.
+    /// marks). The freshness gate recaptures the same scope and compares; null disables the pixel check. Null for
+    /// game frames: the gate exempts them, and a captured game frame is never held at physical resolution.
     /// </summary>
     public byte[]? Thumbnail { get; init; }
 
@@ -42,13 +43,17 @@ public sealed record ImageFrame(
     /// </summary>
     public LumaGrid? Luma { get; init; }
 
-    /// <summary>Captured from a game window (config gameProfiles): the freshness gate does not apply.</summary>
+    /// <summary>
+    /// Captured from a game window (config gameProfiles): the freshness gate does not apply, and the frame keeps
+    /// only its mapping (no thumbnail, no luma grid); a zoom of it captures the game window again.
+    /// </summary>
     public bool Game { get; init; }
 
     /// <summary>
-    /// The pixels were drawn by the window itself (PrintWindow), so the image shows <see cref="WindowHandle"/>
-    /// even where another window covers it on screen. An x,y on such a frame is aimed at that window, never
-    /// at whatever lies on top of it. False for screen copies, which show the top window anyway.
+    /// The pixels show the window itself (PrintWindow, or a Windows.Graphics.Capture frame of it), so the image
+    /// shows <see cref="WindowHandle"/> even where another window covers it on screen. An x,y on such a frame is
+    /// aimed at that window, never at whatever lies on top of it. False for screen copies, which show the top
+    /// window anyway.
     /// </summary>
     public bool RenderedByWindow { get; init; }
 
@@ -212,6 +217,38 @@ public static class ImageOps
         return ms.ToArray();
     }
 
+    /// <summary>Image formats a tool can return (its <c>format</c> argument and config <c>gameImageFormat</c>).</summary>
+    public const string Png = "png", Jpeg = "jpeg";
+
+    private static readonly Lazy<ImageCodecInfo> JpegCodec = new(() => ImageCodecInfo.GetImageEncoders().First(c => c.FormatID == ImageFormat.Jpeg.Guid));
+
+    /// <summary>
+    /// The format of an image: <paramref name="requested"/> when given ("png" or "jpeg", else bad_request), otherwise
+    /// <paramref name="gameFormat"/> (config gameImageFormat) for a frame of a game window and PNG for anything else.
+    /// </summary>
+    public static string ResolveFormat(string? requested, bool game, string gameFormat)
+    {
+        if (requested == null) return game ? gameFormat : Png;
+        var format = requested.Trim().ToLowerInvariant();
+        if (format is Png or Jpeg) return format;
+        throw new ToolException("bad_request", $"format must be \"png\" or \"jpeg\", got '{requested}'.",
+            "Omit format (JPEG for game windows, PNG otherwise) or pass \"png\" or \"jpeg\".");
+    }
+
+    /// <summary>The MIME type of an image in <paramref name="format"/>.</summary>
+    public static string MimeType(string format) => format == Jpeg ? "image/jpeg" : "image/png";
+
+    /// <summary>Encodes <paramref name="bitmap"/> as PNG or as JPEG at <paramref name="jpegQuality"/> (50..100).</summary>
+    public static byte[] Encode(Bitmap bitmap, string format, int jpegQuality)
+    {
+        if (format != Jpeg) return ToPng(bitmap);
+        using var ms = new MemoryStream();
+        using var parameters = new EncoderParameters(1);
+        parameters.Param[0] = new EncoderParameter(Encoder.Quality, (long)Math.Clamp(jpegQuality, 50, 100));
+        bitmap.Save(ms, JpegCodec.Value, parameters);
+        return ms.ToArray();
+    }
+
     public static string Sha256Hex(byte[] data) => Convert.ToHexString(SHA256.HashData(data)).ToLowerInvariant();
 
     public const int ThumbnailWidth = 64, ThumbnailHeight = 40;
@@ -225,43 +262,71 @@ public static class ImageOps
     public static byte[] Thumbnail(Bitmap bitmap, int columns = ThumbnailWidth, int rows = ThumbnailHeight)
     {
         var thumbnail = new byte[columns * rows];
+        Thumbnail(bitmap, thumbnail, columns, rows);
+        return thumbnail;
+    }
+
+    /// <summary>
+    /// <see cref="Thumbnail(Bitmap, int, int)"/> written into <paramref name="into"/> (<paramref name="columns"/> x
+    /// <paramref name="rows"/> bytes), so a caller that thumbnails twenty times a second keeps one buffer.
+    /// </summary>
+    public static void Thumbnail(Bitmap bitmap, byte[] into, int columns, int rows)
+    {
         int w = bitmap.Width, h = bitmap.Height;
-        if (w <= 0 || h <= 0) return thumbnail;
+        if (w <= 0 || h <= 0)
+        {
+            Array.Clear(into, 0, columns * rows);
+            return;
+        }
         var data = bitmap.LockBits(new Rectangle(0, 0, w, h), ImageLockMode.ReadOnly, PixelFormat.Format32bppArgb);
         try
         {
             unsafe
             {
-                for (var cy = 0; cy < rows; cy++)
-                {
-                    var y0 = cy * h / rows;
-                    var y1 = Math.Min(h, Math.Max(y0 + 1, (cy + 1) * h / rows));
-                    y0 = Math.Min(y0, h - 1);
-                    for (var cx = 0; cx < columns; cx++)
-                    {
-                        var x0 = cx * w / columns;
-                        var x1 = Math.Min(w, Math.Max(x0 + 1, (cx + 1) * w / columns));
-                        x0 = Math.Min(x0, w - 1);
-                        long sum = 0;
-                        for (var y = y0; y < y1; y++)
-                        {
-                            var p = (byte*)data.Scan0 + (long)y * data.Stride + x0 * 4;
-                            for (var x = x0; x < x1; x++, p += 4)
-                            {
-                                sum += p[0] * 29 + p[1] * 150 + p[2] * 77; // B, G, R
-                            }
-                        }
-                        var count = (long)Math.Max(1, y1 - y0) * Math.Max(1, x1 - x0);
-                        thumbnail[cy * columns + cx] = (byte)(sum / (count * 256));
-                    }
-                }
+                Thumbnail((byte*)data.Scan0, data.Stride, w, h, into, columns, rows);
             }
         }
         finally
         {
             bitmap.UnlockBits(data);
         }
-        return thumbnail;
+    }
+
+    /// <summary>
+    /// The thumbnail arithmetic over <paramref name="w"/> x <paramref name="h"/> BGRA pixels starting at
+    /// <paramref name="scan0"/>, rows <paramref name="stride"/> bytes apart: a bitmap's locked bits or a region of
+    /// any other pixel buffer, with identical results for identical pixels.
+    /// </summary>
+    internal static unsafe void Thumbnail(byte* scan0, int stride, int w, int h, byte[] into, int columns, int rows)
+    {
+        if (w <= 0 || h <= 0)
+        {
+            Array.Clear(into, 0, columns * rows);
+            return;
+        }
+        for (var cy = 0; cy < rows; cy++)
+        {
+            var y0 = cy * h / rows;
+            var y1 = Math.Min(h, Math.Max(y0 + 1, (cy + 1) * h / rows));
+            y0 = Math.Min(y0, h - 1);
+            for (var cx = 0; cx < columns; cx++)
+            {
+                var x0 = cx * w / columns;
+                var x1 = Math.Min(w, Math.Max(x0 + 1, (cx + 1) * w / columns));
+                x0 = Math.Min(x0, w - 1);
+                long sum = 0;
+                for (var y = y0; y < y1; y++)
+                {
+                    var p = scan0 + (long)y * stride + x0 * 4;
+                    for (var x = x0; x < x1; x++, p += 4)
+                    {
+                        sum += p[0] * 29 + p[1] * 150 + p[2] * 77; // B, G, R
+                    }
+                }
+                var count = (long)Math.Max(1, y1 - y0) * Math.Max(1, x1 - x0);
+                into[cy * columns + cx] = (byte)(sum / (count * 256));
+            }
+        }
     }
 
     /// <summary>Physical pixels per side of one <see cref="LumaGrid"/> cell.</summary>

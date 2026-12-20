@@ -1,0 +1,19 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <!--
+    A game-like test target for game mode: an OpenGL window driven by its own frame loop, input read the way
+    games read it (scan codes, Raw Input relative motion), a pixel strip and a shared-memory state side channel.
+    Plain Win32 and OpenGL 1.1 through P/Invoke: no UI framework and no packages. See DESIGN.md, "Game test target".
+  -->
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net8.0-windows</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <AssemblyName>GameTestApp</AssemblyName>
+    <RootNamespace>GameTestApp</RootNamespace>
+    <IsPackable>false</IsPackable>
+  </PropertyGroup>
+
+</Project>

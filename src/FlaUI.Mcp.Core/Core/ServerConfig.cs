@@ -185,11 +185,23 @@ public sealed class ServerConfig
     };
 
     /// <summary>
-    /// Game windows that get the hardware-input path (windows_game_input) and client-area screen capture.
-    /// Empty by default: with no profiles the server behaves exactly as it does for ordinary applications.
+    /// Game windows that get the hardware-input path (windows_game_input) and the game capture (frames of the
+    /// window, client area only). Empty by default: with no profiles the server behaves exactly as it does for
+    /// ordinary applications.
     /// </summary>
     [JsonPropertyName("gameProfiles")]
     public List<GameProfile> GameProfiles { get; set; } = new();
+
+    /// <summary>
+    /// Encoding of game-window images when a call names no <c>format</c>: "jpeg" (a detailed game frame is several
+    /// times smaller and faster to encode than PNG) or "png". Every other image is PNG unless a call asks for JPEG.
+    /// </summary>
+    [JsonPropertyName("gameImageFormat")]
+    public string GameImageFormat { get; set; } = ImageOps.Jpeg;
+
+    /// <summary>JPEG quality, 50..100.</summary>
+    [JsonPropertyName("jpegQuality")]
+    public int JpegQuality { get; set; } = 85;
 
     // Derived from the settings above; never written to or read from config.json.
     [JsonIgnore]
@@ -358,11 +370,24 @@ public static class ConfigLoader
         config.GameProfiles.RemoveAll(p => p == null);
         foreach (var profile in config.GameProfiles)
         {
-            profile.Capture = (profile.Capture ?? "screen").Trim().ToLowerInvariant();
+            profile.Capture = (profile.Capture ?? GameCapture.WgcProfile).Trim().ToLowerInvariant();
             if (profile.Validate() is { } problem)
             {
                 notes.Add($"gameProfiles entry '{profile.DisplayName}' is ignored: {problem}");
             }
+        }
+        var imageFormat = (config.GameImageFormat ?? ImageOps.Jpeg).Trim().ToLowerInvariant();
+        if (imageFormat is not (ImageOps.Jpeg or ImageOps.Png))
+        {
+            notes.Add($"unknown gameImageFormat '{config.GameImageFormat}', using '{ImageOps.Jpeg}'");
+            imageFormat = ImageOps.Jpeg;
+        }
+        config.GameImageFormat = imageFormat;
+        if (config.JpegQuality is < 50 or > 100)
+        {
+            var clamped = Math.Clamp(config.JpegQuality, 50, 100);
+            notes.Add($"jpegQuality {config.JpegQuality} is outside 50..100, using {clamped}");
+            config.JpegQuality = clamped;
         }
         config.MaxScreenshotEdge = Math.Clamp(config.MaxScreenshotEdge, 256, 8192);
         config.SettleMaxMs = Math.Clamp(config.SettleMaxMs, 0, 10000);

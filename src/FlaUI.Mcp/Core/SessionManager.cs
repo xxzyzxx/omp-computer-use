@@ -7,34 +7,6 @@ using FlaUI.UIA3;
 
 namespace PlaywrightWindows.Mcp.Core;
 
-/// <summary>A top-level window as the model sees it. All coordinates are physical pixels.</summary>
-public sealed record WindowInfo(
-    string Handle,
-    IntPtr Hwnd,
-    string Title,
-    uint Pid,
-    string? ProcessName,
-    string? ExePath,
-    Rectangle Bounds,
-    int MonitorId,
-    bool Minimized,
-    bool Focused,
-    string ClassName)
-{
-    public object ToJson() => new
-    {
-        handle = Handle,
-        hwnd = Hwnd.ToInt64(),
-        title = Title,
-        process = ProcessName,
-        pid = Pid,
-        monitor = MonitorId,
-        bounds = new { x = Bounds.X, y = Bounds.Y, width = Bounds.Width, height = Bounds.Height },
-        minimized = Minimized,
-        focused = Focused
-    };
-}
-
 /// <summary>
 /// Resolves window specs to live windows, hands out stable <c>wN</c> handles (one per HWND), picks the UIA
 /// flavour per process (UIA3 by default, UIA2 for configured apps) and launches applications.

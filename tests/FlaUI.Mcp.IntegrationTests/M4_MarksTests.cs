@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text.Json.Nodes;
 
@@ -7,11 +8,18 @@ namespace FlaUI.Mcp.IntegrationTests;
 /// <summary>
 /// M4 — Set-of-marks: a Settings toggle switch is flipped by mark number and the snapshot diff proves it;
 /// an Electron app (VSCodium / VS Code) with a thin UIA tree is operated through marks.
+///
+/// The editor runs as an instance of its own, with a user-data and an extensions directory created for the test
+/// and deleted afterwards. In the user's profile a launch joins the user's running editor (its window then
+/// belongs to the user's process tree, which the cleanup used to kill whole) and restores the user's last
+/// windows, a maximized one among them, which has no Maximize button. Cleanup kills only a process whose
+/// command line names the test's directory.
 /// </summary>
 [Collection("TestApps")]
 public class M4_MarksTests : IDisposable
 {
     private readonly TestAppFixture _f;
+    private readonly string _editorProfile = Path.Combine(Path.GetTempPath(), "flaui-mcp-m4-editor-" + Guid.NewGuid().ToString("N"));
     private uint _settingsPid;
     private Process? _editor;
 
@@ -80,7 +88,12 @@ public class M4_MarksTests : IDisposable
             Assert.Fail("SKIP: neither VSCodium nor VS Code is installed; the Electron marks scenario cannot run here.");
         }
         var exe = Path.GetFileName(editorPath);
-        var baseArgs = new[] { "--new-window", "--disable-workspace-trust", "--disable-extensions" };
+        var baseArgs = new[]
+        {
+            "--new-window", "--disable-workspace-trust", "--disable-extensions",
+            "--user-data-dir", Path.Combine(_editorProfile, "data"), "--extensions-dir", Path.Combine(_editorProfile, "extensions"),
+            "--skip-welcome", "--skip-release-notes", "--disable-telemetry"
+        };
 
         // Phase 1: default launch. Chromium exposes no renderer accessibility, so the tree is thin and the
         // model is told to work by marks; the marks that do exist (caption buttons) must still work.
@@ -199,7 +212,8 @@ public class M4_MarksTests : IDisposable
         }
         try
         {
-            if (_editor is { HasExited: false })
+            // Only the test's own instance: its main process was started with the test's user-data directory.
+            if (_editor is { HasExited: false } && CommandLine.Of(_editor)?.Contains(_editorProfile, StringComparison.OrdinalIgnoreCase) == true)
             {
                 _editor.Kill(entireProcessTree: true);
                 _editor.WaitForExit(5000);
@@ -208,6 +222,55 @@ public class M4_MarksTests : IDisposable
         catch
         {
             // Already gone.
+        }
+        for (var attempt = 0; attempt < 10 && Directory.Exists(_editorProfile); attempt++)
+        {
+            try
+            {
+                Directory.Delete(_editorProfile, recursive: true);
+            }
+            catch (IOException)
+            {
+                Thread.Sleep(500); // the instance's helper processes release their files as they exit
+            }
+            catch (UnauthorizedAccessException)
+            {
+                Thread.Sleep(500);
+            }
+        }
+    }
+}
+
+/// <summary>The command line of another process (NtQueryInformationProcess, ProcessCommandLineInformation).</summary>
+internal static class CommandLine
+{
+    private const int ProcessCommandLineInformation = 60;
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct UNICODE_STRING
+    {
+        public ushort Length;
+        public ushort MaximumLength;
+        public IntPtr Buffer;
+    }
+
+    [DllImport("ntdll.dll")]
+    private static extern int NtQueryInformationProcess(Microsoft.Win32.SafeHandles.SafeProcessHandle process, int informationClass, IntPtr information, int length, out int returnLength);
+
+    public static string? Of(Process process)
+    {
+        NtQueryInformationProcess(process.SafeHandle, ProcessCommandLineInformation, IntPtr.Zero, 0, out var needed);
+        if (needed <= 0) return null;
+        var buffer = Marshal.AllocHGlobal(needed);
+        try
+        {
+            if (NtQueryInformationProcess(process.SafeHandle, ProcessCommandLineInformation, buffer, needed, out _) != 0) return null;
+            var text = Marshal.PtrToStructure<UNICODE_STRING>(buffer);
+            return Marshal.PtrToStringUni(text.Buffer, text.Length / 2);
+        }
+        finally
+        {
+            Marshal.FreeHGlobal(buffer);
         }
     }
 }

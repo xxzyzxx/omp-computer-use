@@ -24,39 +24,11 @@ public sealed record ResolvedTarget(
 /// Coordinates are only as good as the image they came from, so x,y targets pass a freshness gate
 /// (<c>stale_image</c>): the user must not have used the mouse or keyboard since the frame was captured, a
 /// captured window must still be where it was, and a recapture must still look the same at the target.
-/// Refs and marks resolve to live elements and need none of this; game windows are exempt.
+/// Refs and marks resolve to live elements and need none of this; game windows are exempt. The comparisons
+/// themselves and their limits are the core library's <see cref="Freshness"/>.
 /// </summary>
 public static class TargetResolver
 {
-    /// <summary>Mean thumbnail difference (0-255) over the whole frame from which it counts as changed.</summary>
-    public const double GlobalChangeLimit = 12;
-
-    /// <summary>Mean difference over the 3x3 cells around the target from which it counts as changed.</summary>
-    public const double NeighborhoodChangeLimit = 24;
-
-    /// <summary>Difference of the target's own cell from which it counts as changed.</summary>
-    public const int CellChangeLimit = 80;
-
-    // The thumbnail limits above miss a small control that changed at the target: on a 3840x2160 capture one
-    // thumbnail cell covers 60x54 pixels, so a 24x24 control flipping from light to dark moves its cell by
-    // about 40, under CellChangeLimit. The patch check compares a square around each target at quarter scale
-    // (4x4 physical pixels per cell, see ImageFrame.Luma) instead. At 100 % the patch is 16x16 = 256 cells
-    // and that 24x24 control covers 36 of them (14 %), so it is caught. A blinking text caret must not be:
-    // a 2x20 px caret covers 5 cells when it sits on the cell grid, but up to 12 when it straddles a cell
-    // border (6 rows of 2 columns, every one changed by 32 or more). The changed share is therefore 5 %, not
-    // the 3 % (8 cells) first planned, which the straddling caret exceeded: 5 % is 13 cells at 100 %, 20 at
-    // 125 % (caret up to 14), 29 at 150 % (up to 16) and 115 at 300 %, where the patch is 48x48 cells and a
-    // 6x60 px caret covers 30 to 48 while the 24x24 control covers 324.
-
-    /// <summary>Side of the square compared around an x,y target, in logical pixels; times the frame's monitor DPI scale.</summary>
-    public const int PatchLogicalSize = 64;
-
-    /// <summary>Difference (0-255) from which one quarter-scale cell of the patch counts as changed.</summary>
-    public const int PatchCellChangeLimit = 24;
-
-    /// <summary>Share of the patch's cells that must change for the target to be stale (see the reasoning above).</summary>
-    public const double PatchChangedShare = 0.05;
-
     /// <summary>Resolves ref/mark to a live element; null when neither argument is present. Both given → bad_request.</summary>
     public static ResolvedElement? ResolveRefMark(ElementRegistry elements, JsonElement? args)
     {
@@ -158,7 +130,7 @@ public static class TargetResolver
             if (frame.Thumbnail == null) continue;
             var points = group.Select(t => t.Physical!.Value).ToList();
             using var now = Recapture(frame, window);
-            var reason = PixelChange(frame.Thumbnail, ImageOps.Thumbnail(now), frame.SourcePhysical, points);
+            var reason = Freshness.PixelChange(frame.Thumbnail, ImageOps.Thumbnail(now), frame.SourcePhysical, points);
             if (reason != null)
             {
                 throw Stale(frame, "pixels_changed", $"the screen no longer matches it ({reason})");
@@ -167,8 +139,8 @@ public static class TargetResolver
             foreach (var point in points)
             {
                 var scale = DpiScaleOf(frame, point);
-                var cells = PatchCells(frame.SourcePhysical, point, scale, luma.Columns, luma.Rows);
-                var patch = PatchChange(luma, cells, ImageOps.QuarterLuma(now, cells), point, scale);
+                var cells = Freshness.PatchCells(frame.SourcePhysical, point, scale, luma.Columns, luma.Rows);
+                var patch = Freshness.PatchChange(luma, cells, ImageOps.QuarterLuma(now, cells), point, scale);
                 if (patch != null)
                 {
                     throw Stale(frame, "pixels_changed_at_target", $"the screen no longer matches it at the target ({patch})");
@@ -177,106 +149,15 @@ public static class TargetResolver
         }
     }
 
-    /// <summary>Patch side in physical pixels: 64 at 100 %, 96 at 150 %, 192 at 300 %.</summary>
-    public static int PatchSidePixels(double dpiScale) => Math.Max(1, (int)Math.Round(PatchLogicalSize * dpiScale));
-
-    /// <summary>Patch side in quarter-scale cells: 16 at 100 %, 24 at 150 %, 48 at 300 %.</summary>
-    public static int PatchSideCells(double dpiScale)
-        => (PatchSidePixels(dpiScale) + ImageOps.LumaCellSize - 1) / ImageOps.LumaCellSize;
-
-    /// <summary>
-    /// Changed cells from which a target is stale: <see cref="PatchChangedShare"/> of the whole patch, also when
-    /// the frame's edge clips the patch, so a caret near an edge or inside a small zoom is judged like any other.
-    /// </summary>
-    public static int PatchChangeLimit(double dpiScale)
-    {
-        var side = PatchSideCells(dpiScale);
-        return Math.Max(1, (int)Math.Round(side * side * PatchChangedShare, MidpointRounding.AwayFromZero));
-    }
-
-    /// <summary>
-    /// The quarter-scale cells of the patch centred on <paramref name="target"/> (physical) in a frame whose
-    /// source is <paramref name="source"/>, clamped to the frame's grid of <paramref name="columns"/> x
-    /// <paramref name="rows"/> cells. Pure; unit-tested.
-    /// </summary>
-    public static Rectangle PatchCells(Rectangle source, Point target, double dpiScale, int columns, int rows)
-    {
-        var side = PatchSideCells(dpiScale);
-        var cx = (int)Math.Floor((target.X - source.X) / (double)ImageOps.LumaCellSize);
-        var cy = (int)Math.Floor((target.Y - source.Y) / (double)ImageOps.LumaCellSize);
-        return Rectangle.Intersect(new Rectangle(cx - side / 2, cy - side / 2, side, side), new Rectangle(0, 0, columns, rows));
-    }
-
-    /// <summary>
-    /// Null when the patch <paramref name="cells"/> of the frame's quarter-scale copy still matches
-    /// <paramref name="after"/> (the same cells of the recapture, row-major); otherwise how many cells changed
-    /// against <see cref="PatchChangeLimit"/>. Pure; unit-tested.
-    /// </summary>
-    public static string? PatchChange(LumaGrid before, Rectangle cells, byte[] after, Point target, double dpiScale)
-    {
-        var changed = ChangedCells(before, cells, after);
-        var limit = PatchChangeLimit(dpiScale);
-        return changed < limit
-            ? null
-            : $"{changed} of {cells.Width * cells.Height} cells changed around physical ({target.X},{target.Y}), limit {limit}";
-    }
-
-    /// <summary>Cells of the patch whose luminance differs by <see cref="PatchCellChangeLimit"/> or more. Pure; unit-tested.</summary>
-    public static int ChangedCells(LumaGrid before, Rectangle cells, byte[] after)
-    {
-        var changed = 0;
-        for (var y = 0; y < cells.Height; y++)
-        {
-            var row = (cells.Y + y) * before.Columns + cells.X;
-            for (var x = 0; x < cells.Width; x++)
-            {
-                if (Math.Abs(before.Cells[row + x] - after[y * cells.Width + x]) >= PatchCellChangeLimit) changed++;
-            }
-        }
-        return changed;
-    }
-
     /// <summary>DPI scale of the monitor the frame came from; the target's monitor for a capture of all monitors.</summary>
     private static double DpiScaleOf(ImageFrame frame, Point target)
         => (frame.MonitorId > 0 ? Monitors.ById(frame.MonitorId) : null)?.Scale ?? Monitors.For(target)?.Scale ?? 1.0;
-
-    /// <summary>
-    /// Null when a recapture still matches the frame; otherwise which limit was reached: the whole frame, the
-    /// 3x3 cells around a target, or a target's own cell. Pure; unit-tested.
-    /// </summary>
-    public static string? PixelChange(byte[] before, byte[] after, Rectangle source, IEnumerable<Point> targets)
-    {
-        if (before.Length != after.Length) return "the captured area changed size";
-        var global = ImageOps.ThumbnailMeanDifference(before, after);
-        if (global >= GlobalChangeLimit)
-        {
-            return $"mean change {global:0.#} of 255 across the image, limit {GlobalChangeLimit:0}";
-        }
-        foreach (var target in targets)
-        {
-            var (cx, cy) = ImageOps.ThumbnailCell(source, target);
-            var (neighborhood, cell) = ImageOps.ThumbnailDifferenceAt(before, after, cx, cy);
-            if (neighborhood >= NeighborhoodChangeLimit)
-            {
-                return $"mean change {neighborhood:0.#} around physical ({target.X},{target.Y}), limit {NeighborhoodChangeLimit:0}";
-            }
-            if (cell >= CellChangeLimit)
-            {
-                return $"change {cell} at physical ({target.X},{target.Y}), limit {CellChangeLimit}";
-            }
-        }
-        return null;
-    }
-
-    /// <summary>True when the user's last input is newer than the frame. Pure; unit-tested.</summary>
-    public static bool UserInputSince(long frameCreatedTick, long lastUserInputTick)
-        => lastUserInputTick != long.MinValue && lastUserInputTick > frameCreatedTick;
 
     private static void EnsureNoUserInputSince(ImageFrame frame, SafetyState state)
     {
         if (!state.Config.StaleImageOnUserInput) return;
         var last = state.LastUserInputTick;
-        if (!UserInputSince(frame.CreatedTick, last)) return;
+        if (!Freshness.UserInputSince(frame.CreatedTick, last)) return;
         throw Stale(frame, "user_input",
             $"the user used the {state.LastUserInputKind ?? "mouse or keyboard"} {(last - frame.CreatedTick) / 1000.0:0.#} s after it was captured");
     }
@@ -428,10 +309,7 @@ public static class TargetResolver
     }
 
     public static string Describe(ElementMeta meta) =>
-        $"{meta.Ref} ({meta.Role}{(string.IsNullOrEmpty(meta.Name) ? "" : $" \"{Truncate(meta.Name, 64)}\"")})";
-
-    public static string Truncate(string? text, int max) =>
-        text == null ? "" : text.Length <= max ? text : text[..max];
+        $"{meta.Ref} ({meta.Role}{(string.IsNullOrEmpty(meta.Name) ? "" : $" \"{TextLimit.Truncate(meta.Name, 64)}\"")})";
 
     private static string? OptString(JsonElement? args, string name) =>
         args is { ValueKind: JsonValueKind.Object } a && a.TryGetProperty(name, out var p) && p.ValueKind == JsonValueKind.String
