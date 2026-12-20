@@ -107,7 +107,7 @@ substring, or a process name. Targeting order everywhere: `ref` → `mark` → `
 | `windows_wait` | Wait for UI quiet (`stable`: no pixel motion and no UIA structure change for 200 ms), an element state, a title or a delay. Not needed after an action, which settles on its own. On a game window `stable` and `changed` watch the picture (optionally a `region`), and `screenshot: true` returns the frame that satisfied the wait. | `window`, `stable`, `changed`, `element`, `title`, `ms`, `timeout_ms`; games: `quiet_ms`, `tolerance`, `region`, `image_id`, `screenshot` |
 | `windows_batch` | Run 2+ steps in one call, return a final snapshot diff or screenshot. Steps settle on their own and each entry in `results` carries the step's `screen`; `wait_stable_between: false` runs them with `settle: false`. | `steps`, `wait_stable_between`, `return: "snapshot_diff"\|"screenshot"` |
 | `windows_game_status` | Game mode: open game windows (foreground, maximized, responding), which control path applies, exit codes of game processes seen this session. Ungated. | — |
-| `windows_game_input` | Game mode: timed hardware-level input sequence for a game window only (scan-code keys, relative mouse motion, buttons, wheel, text, and waits on the picture: `wait_change`, `wait_still`). `screenshot: true` appends the first frame captured after the sequence. | `events`, `window`, `keep_held`, `screenshot`, `format`, `release_all` |
+| `windows_game_input` | Game mode: timed hardware-level input sequence for a game window only (scan-code keys, relative mouse motion, buttons, wheel, text, and waits on the picture: `wait_change`, `wait_still`). `mouse_to` is bound to the frame its x,y came from. `screenshot: true` appends the first frame captured after the sequence. | `events`, `window`, `keep_held`, `screenshot`, `format`, `release_all`, `max_frame_age_ms`, `verify` |
 | `windows_request_access` | Ask the human for `view`/`control` on exe names, with a one-line reason; a topmost dialog asks. | `apps`, `tier`, `reason` |
 | `windows_list_access` | Current grants and control lock state. | — |
 | `windows_release` | Drop grants and the control lock when done. | — |
@@ -171,8 +171,23 @@ The intended loop, with Minecraft as the example:
 Notes:
 
 - `mouse_move` is **relative** (mouse counts): it turns the camera while the game has
-  grabbed the cursor. `mouse_to` is **absolute** in pixels of the latest screenshot:
-  use it in menus and inventories where the cursor is visible.
+  grabbed the cursor. `mouse_to` is **absolute** in pixels of `image_id` (default the
+  latest image): use it in menus and inventories where the cursor is visible, and
+  pass `image_id` whenever more than one frame may have been produced since you
+  looked. It is bound to that frame: the image pixel becomes a point of the client
+  area through the frame's own geometry, and that point goes to the screen through
+  the window's client origin now, so a window that moved still gets the click at the
+  same place in its client area. Right before the cursor moves it is refused with
+  `stale_image` (`data.reason`) when the frame is missing or of another window
+  (`unknown_frame`), the client area has another size than when the frame was taken
+  (`window_resized`), the frame is older than `max_frame_age_ms` (`frame_too_old`),
+  or, with `verify: "patch"`, the picture around the target changed since the frame
+  (`pixels_changed_at_target`: the freshness gate's patch comparison on the game
+  image, for menus and inventories; in a moving scene it refuses everything, so the
+  default is `verify: "geometry"`). Both options can be set per event or once for the
+  sequence. A refusal stops the sequence at that event, releases what it holds and
+  reports `executed`; the result's `bound` names, per `mouse_to` that ran, the frame
+  and its `age_ms`.
 - Keys are physical positions sent as scan codes (`w`, `space`, `esc`, `f3`, …). The
   Windows keys are not available.
 - Game screenshots are the window's **client area**, taken from a
@@ -264,7 +279,8 @@ the image shows what is on top, and that is what receives the input.
 
 `data.reason` says which (`user_input`, `window_moved`, `window_closed`,
 `pixels_changed`, `pixels_changed_at_target`, `not_capturable`). Refs and marks
-resolve to live elements and are never stale this way; game windows are exempt. Each
+resolve to live elements and are never stale this way. Game windows are exempt:
+their absolute `mouse_to` has its own checks, bound to its frame (see Game mode). Each
 `windows_batch` step is checked on its own, so put a screenshot step before `x,y`
 steps that follow screen changes. The pixel checks cannot see a change smaller than
 their limits or one that happens after they ran, and unrelated motion on a monitor

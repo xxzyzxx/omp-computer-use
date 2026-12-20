@@ -56,7 +56,8 @@ How it runs (`WgcFrameSource`, core library):
   per-frame allocation on the steady path.
 - The crop is the client rectangle within the window's DWM extended frame bounds
   (what the capture item covers), in physical pixels, so image pixels map onto the
-  viewport exactly as the screen copy's did and `mouse_to` / `ImageFrame` are unchanged.
+  viewport exactly as the screen copy's did (see "Absolute game actions are bound to
+  a frame" for how `mouse_to` uses that mapping).
 - The session stops, releasing its pool, textures and device, after 5 s without a
   request, when its window is gone (checked every 500 ms; `GraphicsCaptureItem.Closed`
   did not fire for the test target), on the kill switch (`SafetyGate.KillSwitchEngaged`)
@@ -248,9 +249,9 @@ fallbacks (see "Capture: which path for which window"). Game frames are JPEG unl
 call asks for `format: "png"` (`gameImageFormat`, `jpegQuality`): a real game frame is
 noise to PNG, and on the detailed test scene JPEG was 5–10 times smaller and 10–20
 times faster to encode (see "Game-loop latency"). Game frames carry no freshness
-thumbnail: the `stale_image` gate already exempted game windows, and `mouse_to` takes
-image pixels through the same `ImageFrame` mapping as before. A game screenshot keeps
-the grid of its image instead, the baseline of a later change-driven wait (see
+thumbnail: the `stale_image` gate exempts game windows, and `mouse_to` has checks of its
+own (see "Absolute game actions are bound to a frame"). A game screenshot keeps the
+grid of its image instead, the baseline of a later change-driven wait (see
 "Change-driven waits for game windows").
 
 Button presses and wheel notches act at the cursor, not at the window in front, so
@@ -396,6 +397,71 @@ Measured on the development machine (M9, the 1280×720 window, Debug): from the 
 that drew the panel's new colour to the return of the `windows_game_input` call whose
 `wait_change` watched it, 27–57 ms over three rounds with `wgc`, 19–21 ms through
 screen copies.
+
+## Absolute game actions are bound to a frame
+
+What: `mouse_to {x, y, image_id?}` in `windows_game_input` takes its image pixel from
+one frame, places it in the game's client area through that frame's geometry, and is
+checked against that frame right before the cursor moves.
+
+Why: `image_id` defaults to "latest", and with frames arriving continuously (a
+`screenshot: true` after every sequence, waits that keep frames) "latest" is a race;
+game frames were exempt from every freshness check, so nothing noticed a window that
+changed size or a menu that was gone.
+
+How it mapped before: through the frame's stored screen rectangle. `ImageFrame.ToPhysical`
+is `SourcePhysical.Location + image / Scale`, and a game frame's `SourcePhysical` is the
+client area on screen at capture time, so a window that moved after the screenshot got
+the cursor at the old screen position, in whatever lay there now (the pointer check
+could still let it through when the moved window covered that point).
+
+How it maps now (`GameFrameBinder`, core library): image pixel → client coordinate
+through the bound frame's geometry (`SourcePhysical` relative to the client origin the
+frame recorded, `ImageFrame.ClientOrigin`, divided by the frame's scale) → screen
+through the window's current client origin (`ClientToScreen`). A frame of the whole
+window (the ordinary window capture fallback) or of a clipped client area maps the
+same way, since only its offset from the client origin matters.
+
+The rules, all checked in the core right before the cursor moves, for every absolute
+event (`stale_image` with `data.reason`, nothing of the event sent):
+
+- the bound frame exists and is a game frame of this window, else `unknown_frame`
+  (this replaces the old `unknown_image` / `no_screenshot` errors of `mouse_to`, and an
+  image of another window is no longer mapped onto the game);
+- the client area has the size it had when the frame was taken
+  (`ImageFrame.ClientSize`), else `window_resized`;
+- with `max_frame_age_ms` (per event, or once for the sequence) the frame is not older
+  than that, else `frame_too_old`; the age counts from the refresh a captured frame
+  was composed for (`FrameInfo.Shown`), or from just before a screen copy;
+- with `verify: "patch"` (per event, or once for the sequence; the default
+  `"geometry"` is the two checks above) the freshness gate's patch comparison
+  (`Freshness.PatchCells` / `PatchChange`) runs on the game image: the square of 64
+  logical pixels around the target (the monitor's DPI scale times the frame's scale,
+  in image pixels) of the bound frame against the same cells of a new capture at the
+  same image size; a change is `pixels_changed_at_target`. It is opt-in because a
+  moving scene changes under every target.
+
+A refusal stops the sequence at that event, releases what the sequence holds (the same
+path as every other mid-sequence failure) and reports `executed` and `total` with
+`image_id` and `reason`. The result's `bound` names, per absolute event that ran, the
+frame it was bound to and that frame's age.
+
+What frames retain for this: the client origin and size and the picture's timestamp
+(a few bytes) on every game frame, and for the patch comparison the quarter-scale
+luminance of the returned image (`ImageFrame.ImageLuma`, one byte per 4×4 image
+pixels: 57,600 bytes at 1280×720, 86,632 at 1568×882) on the newest four game
+screenshots only (`FrameStore.GamePatchFrames`; older ones drop it when a newer one
+arrives), so at most about 350 KB at the default edge. `verify: "patch"` on an older
+frame or a zoom is refused as `frame_too_old`: its pixels are no longer kept.
+`ImageLuma` is computed only for images of exactly the client area (Windows.Graphics.
+Capture or the screen copy), like the grid.
+
+M9 moves and resizes the game window it started and reads the clicks from the side
+channel. The development machine's cursor also moved by itself during these runs (14
+one-pixel moves in 5 s with no test running: a hand resting on the mouse or a remote
+desktop client), which can displace a click between `mouse_to` and `click`; a click
+whose position check fails is run once more and logged, as the tests do for other
+interference from outside.
 
 ## Game-loop latency
 
@@ -563,7 +629,8 @@ without UI Automation needs to see and drive a window safely: capture and pixels
 (`ScreenCapture`, `WindowSampler`, `GameCapture`, the game frame source
 `WgcFrameSource` with `Direct3D11` and `FrameScaler`, `Monitors`, `ImageFrame.cs`, the pure
 settle logic `ScreenSettle`/`SettleTracker`/`ScreenChange`, the pure freshness
-comparisons `Freshness`, the change-driven waits `FrameWatcher`/`GameWatch`/`GameGrid`), input (`Injector`, `HeldInput`,
+comparisons `Freshness`, the change-driven waits `FrameWatcher`/`GameWatch`/`GameGrid`, the frame binding of
+absolute game actions `GameFrameBinder`), input (`Injector`, `HeldInput`,
 `KeyChords`, `ScanCodes`, `GameInput`, `GameSequence`, `GameProfiles`,
 `GameProcessTracker`, `WindowActivation`), the safety primitives (`InputWatchdog`,
 `InputWatchdogProcess`, `KillSwitch`, `InputMonitor`, `SafetyState`, `HotkeyParser`,

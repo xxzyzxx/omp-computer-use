@@ -67,7 +67,14 @@ public sealed record FrameRequest(Rectangle Target, int MaxEdge, long? After)
 }
 
 /// <summary>Which frame a capture returned: see <see cref="FrameCases"/>.</summary>
-public sealed record FrameInfo(long Sequence, double AgeMs, string Case);
+public sealed record FrameInfo(long Sequence, double AgeMs, string Case)
+{
+    /// <summary>
+    /// The <see cref="System.Diagnostics.Stopwatch"/> timestamp of the refresh the frame was composed for (no later than
+    /// when it was taken): the time a frame's age is counted from, also after the frame was handed on.
+    /// </summary>
+    public long Shown { get; init; }
+}
 
 /// <summary>The cases a returned game frame can be in, as reported in tool results.</summary>
 public static class FrameCases

@@ -247,13 +247,14 @@ public sealed class FrameWatcher
                     GameGrid.Extract(Sample, Cells, _still.Cells, grid);
                     _tracker ??= new SettleTracker(grid, _startMs, _still.QuietMs, _still.Tolerance);
                     satisfied &= _tracker.Observe(grid, now);
+                    _motionRatio = _tracker.LastMotionRatio;
                 }
                 else
                 {
-                    // No new picture: nothing moved since the last sample.
+                    // No new picture: nothing moved since the last sample. The reported ratio stays that of the last two
+                    // pictures, so a gap in frame delivery at the end of a wait on a moving scene does not report it as still.
                     satisfied &= _tracker.Observe(_tracker.Last!, now);
                 }
-                _motionRatio = _tracker.LastMotionRatio;
             }
             return satisfied;
         }

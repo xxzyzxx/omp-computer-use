@@ -260,8 +260,18 @@ manoeuvre in one call instead of one event per call:
 ```
 
 - `mouse_move {dx, dy}` is relative: it turns the camera while the game holds the
-  cursor. `mouse_to {x, y}` is absolute in pixels of the latest screenshot: use it
-  where a cursor is visible (menus, inventory), followed by `click`.
+  cursor. `mouse_to {x, y, image_id}` is absolute in pixels of that image (default
+  the latest): use it where a cursor is visible (menus, inventory), followed by
+  `click`. Pass the `image_id` you read x,y from whenever more than one frame may
+  have been produced since you looked (`screenshot: true` results, waits, several
+  screenshots). The point lands at the same place of the game's client area even
+  if the window moved; `stale_image` refuses it when the window changed size
+  (`window_resized`), the image is not a recent one of this game
+  (`unknown_frame`), it is older than `max_frame_age_ms` (`frame_too_old`), or,
+  with `verify: "patch"`, the picture around the target changed since
+  (`pixels_changed_at_target`). Use `verify: "patch"` for menu and inventory
+  clicks; in a moving scene it would refuse everything. A refusal stops the
+  sequence there (`data.executed`): take a new screenshot and aim again.
 - Keys are physical names (`w`, `space`, `esc`, `shift`, `f3`, `1`…). `text` types
   into an in-game text box that is already open.
 - No snapshot, refs or marks on a game. Wait on the picture, not the clock: in a

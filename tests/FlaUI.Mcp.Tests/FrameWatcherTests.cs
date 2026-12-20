@@ -202,6 +202,18 @@ public class FrameWatcherTests
     }
 
     [Fact]
+    public void Still_AGapInFrameDeliveryAtTheEnd_StillReportsTheMotionOfTheLastPictures()
+    {
+        var (watcher, clock) = Manual();
+        // A moving scene whose frames stop arriving for the last 100 ms of the wait (shorter than the quiet time).
+        var frames = Enumerable.Range(0, 400).Select(i => Sparkle(Cells / 100, i)).ToArray();
+        var game = new SyntheticGame(clock, frames, t => (int)(Math.Min(t, 900) / 16));
+        var result = watcher.Wait(game, new WatchRequest(1000, null, new StillCondition(GameGrid.All, 200, ScreenSettle.MotionRatio)), null, CancellationToken.None);
+        Assert.False(result.Satisfied);
+        Assert.True(result.MotionRatio > ScreenSettle.MotionRatio, $"Motion ratio {result.MotionRatio}.");
+    }
+
+    [Fact]
     public void Still_OnAFrozenPicture_IsSatisfiedWithoutNewFrames_AndARegionIgnoresMotionElsewhere()
     {
         var (watcher, clock) = Manual();

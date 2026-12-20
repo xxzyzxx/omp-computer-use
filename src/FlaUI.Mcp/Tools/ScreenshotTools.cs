@@ -226,6 +226,8 @@ public sealed class ScreenshotTool : ToolBase
         FrameInfo? frameInfo = null;
         string? fallback = null;
         Rectangle? client = null;
+        ClientGeometry? clientGeometry = null;
+        long? pictureTimestamp = null;
         ScreenCapture.Captured captured;
         var timing = new StageTiming();
         if (windowSpec != null)
@@ -246,6 +248,8 @@ public sealed class ScreenshotTool : ToolBase
                     ?? GameCapture.Capture(profile, _s.GameFrames, window, new GameCapture.Request(maxEdge, null, ctx.FrameAfter), ctx.Cancel);
                 captured = shot.Captured;
                 client = GameCapture.ClientRectOnScreen(window.Hwnd);
+                clientGeometry = ClientGeometry.Of(window.Hwnd);
+                pictureTimestamp = shot.Frame?.Shown ?? captureStart;
                 frameInfo = shot.Frame;
                 fallback = shot.Fallback;
                 ScreenshotTools.Note(timing, shot, captureStart);
@@ -356,7 +360,12 @@ public sealed class ScreenshotTool : ToolBase
             CreatedTick = capturedTick, WindowRect = windowRect, Thumbnail = thumbnail, Luma = luma, Game = game,
             RenderedByWindow = captured.Method is ScreenCapture.WindowMethod or GameCapture.WgcMethod,
             Client = game ? (gameGrid != null ? physical : client) : null,
-            Grid = gameGrid
+            Grid = gameGrid,
+            // What a mouse_to bound to this frame checks: its client geometry and time, and (newest few only) its pixels.
+            ClientOrigin = clientGeometry?.Origin,
+            ClientSize = clientGeometry?.Size,
+            PictureTimestamp = pictureTimestamp,
+            ImageLuma = gameGrid != null ? ImageOps.QuarterLuma(image) : null
         };
         try
         {
@@ -579,11 +588,15 @@ public sealed class ZoomTool : ToolBase
         ScreenCapture.Captured captured;
         var timing = new StageTiming();
         var captureStart = Stopwatch.GetTimestamp();
+        ClientGeometry? clientGeometry = null;
+        long? pictureTimestamp = null;
         if (sourceWindow != null && profile != null)
         {
             // A game window is captured again the way its screenshots are, cropped to the zoom region at physical size.
             var shot = GameCapture.Capture(profile, _s.GameFrames, sourceWindow, new GameCapture.Request(0, physical, null), ctx.Cancel);
             captured = shot.Captured;
+            clientGeometry = ClientGeometry.Of(sourceWindow.Hwnd);
+            pictureTimestamp = shot.Frame?.Shown ?? captureStart;
             ScreenshotTools.Note(timing, shot, captureStart);
             if (captured.Method is ("bitblt-fallback" or GameCapture.ScreenClientMethod) && !_s.Config.IsBlockedAppsAllowed)
             {
@@ -658,7 +671,10 @@ public sealed class ZoomTool : ToolBase
             Luma = luma,
             Game = game,
             RenderedByWindow = captured.Method is ScreenCapture.WindowMethod or GameCapture.WgcMethod,
-            Client = game ? GameCapture.ClientRectOnScreen(sourceWindow!.Hwnd) : null
+            Client = game ? GameCapture.ClientRectOnScreen(sourceWindow!.Hwnd) : null,
+            ClientOrigin = clientGeometry?.Origin,
+            ClientSize = clientGeometry?.Size,
+            PictureTimestamp = pictureTimestamp
         };
         try
         {

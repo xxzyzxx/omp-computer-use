@@ -517,9 +517,11 @@ internal sealed unsafe class WgcSession
             var bitmap = new Bitmap(size.Width, size.Height, size.Width * 4, System.Drawing.Imaging.PixelFormat.Format32bppArgb, (IntPtr)pixels);
             bitmap.SetResolution(96, 96);
             // A frame's time is the refresh it is shown at, which can still be ahead: age 0 then.
-            var age = Math.Max(0, SystemTicks(Stopwatch.GetTimestamp()) - held.Time) / (double)TimeSpan.TicksPerMillisecond;
+            var now = Stopwatch.GetTimestamp();
+            var age = Math.Max(0, SystemTicks(now) - held.Time) / (double)TimeSpan.TicksPerMillisecond;
             var captured = new ScreenCapture.Captured(bitmap, held.Physical, GameCapture.WgcMethod) { Owner = lease };
-            return new WindowFrame(captured, new FrameInfo(held.Sequence, Math.Round(age, 1), frameCase), waitMs, held.CopyMs, scaleMs);
+            var info = new FrameInfo(held.Sequence, Math.Round(age, 1), frameCase) { Shown = now - (long)(age * Stopwatch.Frequency / 1000) };
+            return new WindowFrame(captured, info, waitMs, held.CopyMs, scaleMs);
         }
         finally
         {

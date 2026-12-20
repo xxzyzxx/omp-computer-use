@@ -51,6 +51,10 @@ public sealed record GameEvent(GameEventKind Kind)
     public int QuietMs { get; init; } = ScreenSettle.QuietMs;
     /// <summary>WaitStill: share of the region's cells that may change between samples without counting as motion.</summary>
     public double Tolerance { get; init; } = ScreenSettle.MotionRatio;
+    /// <summary>MouseTo: refuse a frame older than this; null leaves it to the sequence's max_frame_age_ms.</summary>
+    public int? MaxFrameAgeMs { get; init; }
+    /// <summary>MouseTo: <see cref="GameSequence.VerifyPatch"/> or <see cref="GameSequence.VerifyGeometry"/>; null leaves it to the sequence's verify.</summary>
+    public string? Verify { get; init; }
     /// <summary>Wheel notches, positive = up/away from the user (Scroll).</summary>
     public int Amount { get; init; }
     public string? Text { get; init; }
@@ -98,10 +102,14 @@ public static class GameSequence
     public const int DefaultTapMs = 50;
     public const int TextCharMs = 12;
     public const int ScrollNotchMs = 15;
+    public const int MaxFrameAgeLimitMs = 600_000;
+
+    /// <summary>Values of <c>verify</c>: the frame's geometry only (default), or also the picture around the target.</summary>
+    public const string VerifyGeometry = "geometry", VerifyPatch = "patch";
 
     private const string Shape =
         "Each event is {\"do\": ...}: key_down/key_up {key}; key {key, hold_ms}; mouse_move {dx, dy, ms}; " +
-        "mouse_to {x, y, image_id}; button_down/button_up {button}; click {button, hold_ms}; scroll {amount}; " +
+        "mouse_to {x, y, image_id, max_frame_age_ms, verify}; button_down/button_up {button}; click {button, hold_ms}; scroll {amount}; " +
         "text {text}; wait {ms}; wait_change {timeout_ms, region, image_id, min_change, since}; " +
         "wait_still {timeout_ms, quiet_ms, region, image_id, tolerance}.";
 
@@ -214,7 +222,9 @@ public static class GameSequence
                 {
                     X = Dbl(item, "x", index),
                     Y = Dbl(item, "y", index),
-                    ImageId = Str(item, "image_id")
+                    ImageId = Str(item, "image_id"),
+                    MaxFrameAgeMs = item.TryGetProperty("max_frame_age_ms", out _) ? Int(item, "max_frame_age_ms", 0, 1, MaxFrameAgeLimitMs, index) : null,
+                    Verify = ParseVerify(Str(item, "verify"), $"events[{index}].verify")
                 };
             case "button_down":
                 return new GameEvent(GameEventKind.ButtonDown) { Button = Button(item, index) };
@@ -264,6 +274,37 @@ public static class GameSequence
             default:
                 throw Bad($"events[{index}] has unknown do='{verb ?? ""}'.");
         }
+    }
+
+    /// <summary>
+    /// The sequence's own <c>max_frame_age_ms</c> and <c>verify</c>, which apply to every absolute event that does not set
+    /// its own. bad_request for values out of range.
+    /// </summary>
+    public static (int? MaxFrameAgeMs, string? Verify) ParseBinding(JsonElement? arguments)
+    {
+        if (arguments is not { ValueKind: JsonValueKind.Object } a) return (null, null);
+        int? maxAge = null;
+        if (a.TryGetProperty("max_frame_age_ms", out var p) && p.ValueKind is not (JsonValueKind.Null or JsonValueKind.Undefined))
+        {
+            if (p.ValueKind != JsonValueKind.Number || !p.TryGetInt32(out var value) || value < 1 || value > MaxFrameAgeLimitMs)
+            {
+                throw Bad($"max_frame_age_ms must be an integer between 1 and {MaxFrameAgeLimitMs}.");
+            }
+            maxAge = value;
+        }
+        return (maxAge, ParseVerify(Str(a, "verify"), "verify"));
+    }
+
+    /// <summary>What an absolute event is checked with: its own options, else the sequence's (geometry only by default).</summary>
+    public static BindOptions BindingOf(GameEvent ev, (int? MaxFrameAgeMs, string? Verify) sequence)
+        => new(ev.MaxFrameAgeMs ?? sequence.MaxFrameAgeMs, (ev.Verify ?? sequence.Verify) == VerifyPatch);
+
+    private static string? ParseVerify(string? value, string what)
+    {
+        if (value == null) return null;
+        var verify = value.Trim().ToLowerInvariant();
+        if (verify is VerifyGeometry or VerifyPatch) return verify;
+        throw Bad($"{what} must be \"{VerifyGeometry}\" or \"{VerifyPatch}\" (got '{value}').");
     }
 
     private static int Timeout(JsonElement item, int index)

@@ -65,6 +65,29 @@ public sealed record ImageFrame(
     public byte[]? Grid { get; init; }
 
     /// <summary>
+    /// Game frames: where the client area's top-left corner was on screen when the frame was taken. An x,y on a game
+    /// frame goes to the same point of the client area wherever the window is now (<see cref="GameFrameBinder"/>), so
+    /// this is the frame's own reference, not the screen.
+    /// </summary>
+    public Point? ClientOrigin { get; init; }
+
+    /// <summary>Game frames: the client area's size when the frame was taken; an x,y is refused once the window has another size.</summary>
+    public Size? ClientSize { get; init; }
+
+    /// <summary>
+    /// Game frames: the <see cref="System.Diagnostics.Stopwatch"/> timestamp of the picture, when a captured frame was
+    /// composed (just before the pixels were read for a screen copy); <c>max_frame_age_ms</c> counts from it.
+    /// </summary>
+    public long? PictureTimestamp { get; init; }
+
+    /// <summary>
+    /// The newest few game screenshots (<see cref="FrameStore.GamePatchFrames"/>): <see cref="ImageOps.QuarterLuma(Bitmap)"/>
+    /// of the returned image, one byte per 4x4 image pixels (57,600 bytes at 1280x720, 86,632 at 1568x882), what
+    /// <c>verify: "patch"</c> compares around a target. Null on older game frames, zooms and every other frame.
+    /// </summary>
+    public LumaGrid? ImageLuma { get; init; }
+
+    /// <summary>
     /// The pixels show the window itself (PrintWindow, or a Windows.Graphics.Capture frame of it), so the image
     /// shows <see cref="WindowHandle"/> even where another window covers it on screen. An x,y on such a frame is
     /// aimed at that window, never at whatever lies on top of it. False for screen copies, which show the top
@@ -117,10 +140,18 @@ public sealed record ImageFrame(
 /// </summary>
 public sealed record LumaGrid(int Columns, int Rows, byte[] Cells);
 
-/// <summary>Remembers recent frames so actions can resolve image coordinates.</summary>
+/// <summary>
+/// Remembers recent frames so actions can resolve image coordinates. Only the newest <see cref="GamePatchFrames"/> game
+/// screenshots keep their <see cref="ImageFrame.ImageLuma"/>, so what verify "patch" needs costs at most four quarter-scale
+/// images (about 350 KB at the default 1568-pixel edge), not one per remembered frame.
+/// </summary>
 public sealed class FrameStore
 {
     private const int MaxFrames = 24;
+
+    /// <summary>How many of the newest game screenshots keep the pixels verify "patch" compares.</summary>
+    public const int GamePatchFrames = 4;
+
     private readonly object _lock = new();
     private readonly List<ImageFrame> _frames = new();
     private int _counter;
@@ -141,6 +172,12 @@ public sealed class FrameStore
             if (_frames.Count > MaxFrames)
             {
                 _frames.RemoveAt(0);
+            }
+            if (frame.ImageLuma == null) return;
+            var kept = 0;
+            for (var i = _frames.Count - 1; i >= 0; i--)
+            {
+                if (_frames[i].ImageLuma != null && ++kept > GamePatchFrames) _frames[i] = _frames[i] with { ImageLuma = null };
             }
         }
     }

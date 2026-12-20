@@ -195,8 +195,16 @@ public sealed class GameInputTool : ToolBase
         "gameProfiles in config.json; any other window is refused with not_game_window — use windows_click/" +
         "windows_key there). events is an array of {\"do\": ...}: key_down / key_up {key}; key {key, hold_ms=50} " +
         "(tap); mouse_move {dx, dy, ms=0} (RELATIVE mouse counts — turns a mouse-look camera; +dx right, +dy down); " +
-        "mouse_to {x, y, image_id?} (absolute, pixels of the latest screenshot — for menus and inventories where " +
-        "the cursor is visible); button_down / button_up {button}; click {button=left, hold_ms=50}; scroll " +
+        "mouse_to {x, y, image_id?, max_frame_age_ms?, verify?} (absolute, pixels of image_id, default the latest " +
+        "image — for menus and inventories where the cursor is visible; pass image_id whenever more than one frame may " +
+        "have been produced since you looked). mouse_to is bound to that frame: the pixel is placed in the game's client " +
+        "area as the frame showed it, wherever the window is now, and refused with stale_image (data.reason) when the " +
+        "frame is not a recent image of this game (unknown_frame), the client area changed size (window_resized), it is " +
+        "older than max_frame_age_ms (frame_too_old) or, with verify=\"patch\", the picture around the target changed " +
+        "since (pixels_changed_at_target; for menu and inventory clicks, not a moving scene, where it refuses everything; " +
+        "the default \"geometry\" checks only the first two). A refusal stops the sequence there, releases what it " +
+        "holds and reports executed. max_frame_age_ms and verify can also be given once for the whole sequence. The " +
+        "result's bound lists, per mouse_to, the frame it used and its age_ms. button_down / button_up {button}; click {button=left, hold_ms=50}; scroll " +
         "{amount} (wheel notches, + = up); text {text} (types into a focused in-game text box); wait {ms}; " +
         "wait_change {timeout_ms, region?, min_change=0.02, since?} (until the picture, or region {x,y,width,height} in " +
         "pixels of image_id, differs in at least min_change of its grid cells from the frame when the wait starts, or " +
@@ -237,6 +245,8 @@ public sealed class GameInputTool : ToolBase
                         dy = new { type = "integer", description = "mouse_move: relative counts, + = down" },
                         x = new { type = "number", description = "mouse_to: image pixel x" },
                         y = new { type = "number", description = "mouse_to: image pixel y" },
+                        max_frame_age_ms = new { type = "integer", description = "mouse_to: refuse the frame (stale_image frame_too_old) when it is older than this" },
+                        verify = new { type = "string", @enum = new[] { GameSequence.VerifyGeometry, GameSequence.VerifyPatch }, description = "mouse_to: \"patch\" also refuses when the picture around the target changed since the frame (menus, inventories); default \"geometry\"" },
                         image_id = new { type = "string", description = "mouse_to: frame the x,y refer to; wait_change/wait_still: frame the region refers to (default latest image)" },
                         ms = new { type = "integer", description = "wait: delay; mouse_move: spread the motion over this long" },
                         hold_ms = new { type = "integer", description = "key/click: how long it is held (default 50)" },
@@ -258,6 +268,8 @@ public sealed class GameInputTool : ToolBase
                     required = new[] { "do" }
                 }
             },
+            max_frame_age_ms = new { type = "integer", description = "Every mouse_to without its own: refuse a frame older than this" },
+            verify = new { type = "string", @enum = new[] { GameSequence.VerifyGeometry, GameSequence.VerifyPatch }, description = "Every mouse_to without its own: \"geometry\" (default) or \"patch\"" },
             keep_held = new { type = "boolean", description = "Leave keys/buttons that are still down at the end held (default false)" },
             release_all = new { type = "boolean", description = "Release everything the game path holds and return (no events needed)" },
             screenshot = new { type = "boolean", description = "Append a screenshot of the game after the sequence (default false)" },
@@ -286,7 +298,8 @@ public sealed class GameInputTool : ToolBase
         var wantScreenshot = GetBoolArgument(arguments, "screenshot");
         var format = GetStringArgument(arguments, "format");
         if (format != null) ImageOps.ResolveFormat(format, game: true, ctx.Config.GameImageFormat); // refuse a bad format before any input
-        var run = new SequenceRun(window, profile, ctx, WatchSpecs(events, window));
+        var run = new SequenceRun(window, profile, ctx, WatchSpecs(events, window), GameSequence.ParseBinding(arguments),
+            GameFrameBinder.For(profile, _s.GameFrames, window, ctx.Cancel));
 
         await ctx.Gate.EnsureControlAsync(window, ctx);
         ctx.ThrowIfCancelled();
@@ -329,6 +342,14 @@ public sealed class GameInputTool : ToolBase
                     exited = true;
                     break;
                 }
+                catch (StaleImageException stale)
+                {
+                    // Nothing of this event was sent; the finally below releases what the sequence holds.
+                    throw new ToolException(stale.Code, stale.Message, stale.Next)
+                    {
+                        Payload = new { image_id = stale.ImageId, reason = stale.Reason, executed, total = events.Count }
+                    };
+                }
                 executed++;
             }
             completed = !exited;
@@ -364,7 +385,8 @@ public sealed class GameInputTool : ToolBase
             executed,
             duration_ms = (int)sw.ElapsedMilliseconds,
             held = new { keys, buttons },
-            waits = run.Waits.Count > 0 ? run.Waits : null
+            waits = run.Waits.Count > 0 ? run.Waits : null,
+            bound = run.Bound.Count > 0 ? run.Bound : null
         });
 
         if (wantScreenshot && ctx.CallTool != null)
@@ -429,10 +451,15 @@ public sealed class GameInputTool : ToolBase
         return (window, profile);
     }
 
-    /// <summary>One sequence's window, profile and call, the prepared waits by event index, and what its waits reported.</summary>
-    private sealed record SequenceRun(WindowInfo Window, GameProfile Profile, ToolContext Ctx, Dictionary<int, GameWatch.Spec> Watches)
+    /// <summary>
+    /// One sequence's window, profile and call, the prepared waits by event index, the sequence's own frame-binding options
+    /// and the binder that checks them; what its waits and absolute events reported.
+    /// </summary>
+    private sealed record SequenceRun(WindowInfo Window, GameProfile Profile, ToolContext Ctx, Dictionary<int, GameWatch.Spec> Watches,
+        (int? MaxFrameAgeMs, string? Verify) Binding, GameFrameBinder Binder)
     {
         public List<object> Waits { get; } = new();
+        public List<object> Bound { get; } = new();
     }
 
     /// <summary>
@@ -516,7 +543,7 @@ public sealed class GameInputTool : ToolBase
                 await MoveRelativeAsync(ev, ctx);
                 break;
             case GameEventKind.MouseTo:
-                MoveTo(ev, window, ctx);
+                MoveTo(ev, index, run);
                 // Give the game a frame to see the new cursor position before a following click.
                 await Task.Delay(30, ctx.Cancel);
                 break;
@@ -597,18 +624,17 @@ public sealed class GameInputTool : ToolBase
         }
     }
 
-    private void MoveTo(GameEvent ev, WindowInfo window, ToolContext ctx)
+    /// <summary>
+    /// Moves the cursor to an image pixel of the frame the event names (default the latest image), checked and placed by
+    /// <see cref="GameFrameBinder"/> right before the cursor moves.
+    /// </summary>
+    private void MoveTo(GameEvent ev, int index, SequenceRun run)
     {
-        var frame = _s.Frames.Require(ev.ImageId);
-        if (!frame.ContainsImagePoint(ev.X, ev.Y))
-        {
-            throw new ToolException("bad_coordinates",
-                $"({ev.X:0},{ev.Y:0}) is outside image {frame.Id} ({frame.Width}x{frame.Height}).",
-                "Take a new windows_screenshot of the game window and use x,y from that image.");
-        }
-        var physical = frame.ToPhysical(ev.X, ev.Y);
-        ctx.Gate.EnsurePointerTarget(window, physical, activate: false);
-        Native.SetCursorPos(physical.X, physical.Y);
+        var frame = string.IsNullOrWhiteSpace(ev.ImageId) ? _s.Frames.Last : _s.Frames.Get(ev.ImageId);
+        var bound = run.Binder.Bind(frame, ev.ImageId, run.Window, ev.X, ev.Y, GameSequence.BindingOf(ev, run.Binding));
+        run.Ctx.Gate.EnsurePointerTarget(run.Window, bound.Screen, activate: false);
+        Native.SetCursorPos(bound.Screen.X, bound.Screen.Y);
+        run.Bound.Add(new { @event = index, image_id = bound.ImageId, age_ms = bound.AgeMs });
     }
 
     /// <summary>Cancellable wait in short slices that yields (releasing held input in the caller) on user activity.</summary>
