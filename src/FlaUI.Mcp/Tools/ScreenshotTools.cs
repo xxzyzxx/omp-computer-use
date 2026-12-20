@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Drawing;
 using System.Text.Json;
 using PlaywrightWindows.Mcp.Core;
@@ -194,6 +195,7 @@ public sealed class ScreenshotTool : ToolBase
         byte[] thumbnail;
         LumaGrid? luma = null;
         ScreenCapture.Captured captured;
+        var timing = new StageTiming();
         if (windowSpec != null)
         {
             window = _s.Session.ResolveWindow(windowSpec);
@@ -202,7 +204,9 @@ public sealed class ScreenshotTool : ToolBase
             // Game windows (config gameProfiles) are copied from the screen while they are in front:
             // PrintWindow returns blank or stale frames for OpenGL/DirectX surfaces. Null = not a game window
             // (or not in front), so every other window keeps the PrintWindow path.
+            var captureStart = Stopwatch.GetTimestamp();
             captured = GameCapture.TryClientArea(_s.Config, window) ?? ScreenCapture.Window(window);
+            timing.CaptureMs = StageTiming.Since(captureStart);
             physical = captured.Physical;
             monitorId = Monitors.ForWindow(window.Hwnd)?.Id ?? 0;
             frameWindow = window.Handle;
@@ -227,6 +231,7 @@ public sealed class ScreenshotTool : ToolBase
                 ctx.TargetApp = fg.ProcessName;
             }
 
+            var captureStart = Stopwatch.GetTimestamp();
             if (region != null)
             {
                 physical = region.Value.Space == "image"
@@ -263,6 +268,7 @@ public sealed class ScreenshotTool : ToolBase
                 captured = ScreenCapture.Monitor(monitor);
                 monitorId = monitor.Id;
             }
+            timing.CaptureMs = StageTiming.Since(captureStart);
 
             // Before redaction, so the freshness gate compares like with like when it recaptures.
             thumbnail = ImageOps.Thumbnail(captured.Bitmap);
@@ -284,7 +290,10 @@ public sealed class ScreenshotTool : ToolBase
             }
         }
 
+        var scaleStart = Stopwatch.GetTimestamp();
         var (image, scale) = ImageOps.FitLongEdge(captured.Bitmap, maxEdge);
+        timing.ScaleMs = StageTiming.Since(scaleStart);
+        timing.Method = captured.Method;
         var frame = new ImageFrame(_s.Frames.NextId("screenshot"), "screenshot", physical, image.Width, image.Height,
             scale, monitorId, frameWindow, DateTime.UtcNow)
         {
@@ -305,7 +314,11 @@ public sealed class ScreenshotTool : ToolBase
                 }
             }
 
+            var encodeStart = Stopwatch.GetTimestamp();
             var png = ImageOps.ToPng(image);
+            timing.EncodeMs = StageTiming.Since(encodeStart);
+            timing.ImageBytes = png.Length;
+            ctx.Timing = timing;
             ctx.ScreenshotSha256 = ImageOps.Sha256Hex(png);
             _s.Frames.Add(frame);
             return JsonImageResult(new
@@ -499,6 +512,8 @@ public sealed class ZoomTool : ToolBase
         byte[] thumbnail;
         LumaGrid? luma = null;
         ScreenCapture.Captured captured;
+        var timing = new StageTiming();
+        var captureStart = Stopwatch.GetTimestamp();
         if (sourceWindow != null)
         {
             var whole = GameCapture.TryClientArea(_s.Config, sourceWindow) ?? ScreenCapture.Window(sourceWindow);
@@ -510,6 +525,7 @@ public sealed class ZoomTool : ToolBase
             {
                 whole.Bitmap.Dispose();
             }
+            timing.CaptureMs = StageTiming.Since(captureStart);
             // The crop covers exactly the zoom frame's physical rectangle, so its copy is that rectangle's.
             thumbnail = ImageOps.Thumbnail(captured.Bitmap);
             if (!game) luma = ImageOps.QuarterLuma(captured.Bitmap);
@@ -522,6 +538,7 @@ public sealed class ZoomTool : ToolBase
         else
         {
             captured = ScreenCapture.Region(physical);
+            timing.CaptureMs = StageTiming.Since(captureStart);
             thumbnail = ImageOps.Thumbnail(captured.Bitmap);
             luma = ImageOps.QuarterLuma(captured.Bitmap);
             if (!_s.Config.IsBlockedAppsAllowed)
@@ -551,7 +568,10 @@ public sealed class ZoomTool : ToolBase
                 "Use a smaller scale, or rely on scale=\"auto\".");
         }
 
+        var scaleStart = Stopwatch.GetTimestamp();
         var (image, appliedScale) = ImageOps.ScaleTo(captured.Bitmap, scale);
+        timing.ScaleMs = StageTiming.Since(scaleStart);
+        timing.Method = captured.Method;
         var zoomFrame = new ImageFrame(_s.Frames.NextId("zoom"), "zoom", captured.Physical, image.Width, image.Height,
             appliedScale, Monitors.For(captured.Physical)?.Id ?? 0,
             refMeta?.WindowHandle ?? frame.WindowHandle, DateTime.UtcNow)
@@ -581,7 +601,11 @@ public sealed class ZoomTool : ToolBase
                 }
             }
 
+            var encodeStart = Stopwatch.GetTimestamp();
             var png = ImageOps.ToPng(image);
+            timing.EncodeMs = StageTiming.Since(encodeStart);
+            timing.ImageBytes = png.Length;
+            ctx.Timing = timing;
             ctx.ScreenshotSha256 = ImageOps.Sha256Hex(png);
             _s.Frames.Add(zoomFrame);
             return JsonImageResult(new

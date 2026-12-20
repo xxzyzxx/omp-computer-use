@@ -151,9 +151,14 @@ leave W down in the launcher.
 Capture is a screen copy of the client area while the game is in front. `PrintWindow`
 can return blank or stale frames for OpenGL/DirectX surfaces (it did not for the WGL
 test target, see "Game test target"), and its blank-detection
-fallback cannot see "stale". The compositor's output is right for windowed, maximized
-and borderless games. It is not right for an occluded game or exclusive fullscreen;
-those need Windows.Graphics.Capture / Desktop Duplication, which is not implemented.
+fallback cannot see "stale". The compositor's output is right for windowed and
+maximized games. It is not right for an occluded game or exclusive fullscreen, and,
+measured with the test target, not for a borderless window covering its monitor
+either: DWM then lets the game flip its frames straight to the display and stops
+composing, so both the screen copy and `PrintWindow` keep returning the frame shown
+when the window went full screen (the strip stayed on frame 10 while the game drew
+400 more). Those cases need Windows.Graphics.Capture / Desktop Duplication, which is
+not implemented.
 
 Button presses and wheel notches act at the cursor, not at the window in front, so
 they are refused (`cursor_outside_game`) unless the cursor is over the game window:
@@ -205,6 +210,46 @@ is what the user sees by definition, and M9 checks it.
 M9 also showed that a screen copy taken in the first few hundred milliseconds after a
 window appears can catch DWM's open animation (the window faded and scaled over what
 was behind it); the tests wait until the strip reads back from the screen.
+
+## Game-loop latency baseline
+
+`scripts/measure-game-latency.ps1` against the test target, recorded 2026-12-19 at
+the end of phase 2 (Debug build, the script's default). Phase 3 is judged against it.
+
+Machine: AMD Ryzen 9 9950X3D (16 cores), 94 GB RAM, NVIDIA GeForce RTX 5090 (driver
+32.0.16.2114, 60 Hz), also an AMD Radeon iGPU and a Parsec virtual display adapter;
+Windows 11 Pro 10.0.26300; .NET 9.0.124 SDK building net8.0. Displays: two 3840×2160
+monitors at 288 dpi (300 %), the primary at (0,0). A person was logged in, with other
+applications open.
+
+Input to state and input to pixel are measured from the core `GameInput.KeyDown` call
+(the injection itself); screenshot stages come from the new audit `timing`; frame age
+is the time from the QPC stamp in the captured frame's strip to the return of the tool
+call; the loops run a `key` tap (50 ms hold) plus `screenshot: true` back to back for at
+least 5 s and 30 calls.
+
+| Measurement | 1280x720 median | p90 | n | 3840x2160 median | p90 | n |
+|---|---:|---:|---:|---:|---:|---:|
+| screenshot: capture (ms) | 16.0 | 21.6 | 30 | 55.6 | 61.8 | 30 |
+| screenshot: scale (ms) | 0.0 | 0.0 | 30 | 72.0 | 116.4 | 30 |
+| screenshot: PNG encode (ms) | 6.3 | 6.5 | 30 | 9.0 | 15.3 | 30 |
+| screenshot: image bytes | 27,876 | 28,290 | 30 | 34,339 | 34,339 | 30 |
+| screenshot: whole tool call, in-process (ms) | 25.1 | 30.5 | 30 | 154.0 | 220.6 | 30 |
+| frame age at return (strip QPC stamp to call return) (ms) | 28.0 | 30.0 | 30 | 3849.0 | 5936.0 | 30 |
+| frames behind the game at return | 1 | 1 | 30 | 225 | 350 | 30 |
+| input to state (key_down sent to side channel shows it) (ms) | 1.0 | 1.4 | 30 | 1.0 | 1.4 | 30 |
+| input to pixel (key_down sent to a client-area capture showing it) (ms) | 22.4 | 33.3 | 30 | never: the game drew the change, no capture showed it within 2 s (frozen capture) | | 0 |
+| loop in-process: ms per call (ms) | 216.8 | 231.4 | 30 | 344.6 | 373.8 | 30 |
+| loop in-process: inject_ms of the sequence (one 50 ms tap) (ms) | 62.3 | 73.8 | 30 | 64.4 | 71.2 | 30 |
+| loop stdio (server exe, JSON + base64): ms per call (ms) | 216.3 | 229.0 | 30 | 343.5 | 361.7 | 30 |
+
+Loop rate: 4.62 calls/s in-process and 4.64 over stdio at 1280×720; 2.88 and 2.90 at
+3840×2160. Reading it: at the default size a loop iteration is the 50 ms tap, the
+fixed 120 ms wait before the screenshot, and about 25 ms of screenshot; stdio adds
+nothing measurable at this image size. At full screen the screenshot grows to about
+150 ms, half of it scaling 3840×2160 down to 1568 px, and the full-screen frame age and
+lag show the frozen capture described in "Game mode is a second path": the image is
+seconds old, and input to pixel cannot be measured through it at all.
 
 ## `windows_list_windows` is ungated
 

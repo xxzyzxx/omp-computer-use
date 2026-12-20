@@ -206,6 +206,9 @@ public class TestAppFixture : IAsyncLifetime
         WindowClass = "^" + GameTestApp.GameStateBlock.WindowClass + "$"
     };
 
+    /// <summary>Directory of the fixture's audit log; both graphs append to the same daily file there.</summary>
+    public string AuditDirectory => _tempDir;
+
     public Window? GetWinFormsWindow() => SafetySession.GetWindow(WinFormsHandle);
     public Window? GetWpfWindow() => SafetySession.GetWindow(WpfHandle);
 

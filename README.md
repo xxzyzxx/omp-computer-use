@@ -472,7 +472,11 @@ use an isolated account or machine when that distinction matters.
   still prohibit typing passwords when YOLO disables that server-side guard.
 - **Audit log.** Append-only JSONL of every tool call in `auditDir`; typed text,
   clipboard content and key/chord sequences are redacted, including nested batches.
-  Read the timeline with `./scripts/replay-audit.ps1`.
+  A call that captures or encodes an image (screenshot, zoom, clipboard image,
+  `windows_game_input` with `screenshot`) adds `timing`: `capture_ms`, `scale_ms`,
+  `encode_ms`, `image_bytes` and the capture `method`, omitting what does not apply;
+  `windows_game_input` adds `inject_ms` for the input sequence itself. Tool results do
+  not carry it. Read the timeline with `./scripts/replay-audit.ps1`.
 - **Timeouts.** `timeout`, `cancelled` and `aborted` responses cancel the worker
   before returning. A blocked native provider may finish later, but subsequent
   input remains cancellation-guarded. Abort responses preserve a cooperative
@@ -585,6 +589,20 @@ dotnet test tests/FlaUI.Mcp.IntegrationTests  # needs an interactive desktop ses
 ```
 
 Without `-ContinueOnFailure` the run stops at the first failing milestone.
+
+```powershell
+./scripts/measure-game-latency.ps1        # game-loop latency against GameTestApp, one Markdown table
+```
+
+It builds, starts `GameTestApp` at its default window size and then borderless full
+screen on the primary monitor, and measures (median and p90 over at least 30
+samples): the stages of a game screenshot and the whole tool call, the age of the
+captured frame when the call returns, input to state (a key sent until the game's
+side channel shows it), input to pixel (until a capture shows the reaction square
+change), and `windows_game_input` with a key tap and `screenshot: true` back to back,
+in-process and over stdio against the built server. The measurement is an
+integration test with the trait `Category=Latency`, skipped unless the script runs it.
+The current baseline is in `DESIGN.md`, "Game-loop latency baseline".
 
 Desktop scenarios cover Calculator refs, Notepad File → Save as, the Settings
 snapshot budget, screenshot-coordinate hits, Settings/Electron marks, Explorer's

@@ -29,7 +29,7 @@ public static class ToolAudit
             }
         }
 
-        audit.Write(new JsonObject
+        var entry = new JsonObject
         {
             ["ts"] = DateTime.UtcNow.ToString("o"),
             ["session"] = audit.SessionId,
@@ -45,7 +45,9 @@ public static class ToolAudit
             ["images"] = result.Content.Count(c => c.Type == "image"),
             ["screenshot_sha256"] = ctx.ScreenshotSha256,
             ["duration_ms"] = (int)elapsed.TotalMilliseconds
-        });
+        };
+        if (ctx.Timing is { } timing) entry["timing"] = timing.ToJson();
+        audit.Write(entry);
     }
 
     private static string Summarize(string text)

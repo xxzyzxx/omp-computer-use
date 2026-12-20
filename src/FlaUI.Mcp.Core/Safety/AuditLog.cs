@@ -7,7 +7,8 @@ namespace PlaywrightWindows.Mcp.Safety;
 
 /// <summary>
 /// Append-only JSONL audit log, one file per day: timestamp, tool, target app, arguments with typed text
-/// redacted, result summary and the SHA-256 of any screenshot returned. <c>scripts/replay-audit.ps1</c> renders it.
+/// redacted, result summary, the SHA-256 of any screenshot returned and, for calls that capture or encode an
+/// image, the stage timings. <c>scripts/replay-audit.ps1</c> renders it.
 /// Every running server instance appends to the same file, so a record is written whole or not at all: see
 /// <see cref="OpenForAppend"/>. The tool-call record is built by the host (the MCP server's
 /// <c>ToolAudit.Record</c>) and appended with <see cref="Write"/>.

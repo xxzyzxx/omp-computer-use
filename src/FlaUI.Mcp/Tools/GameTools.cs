@@ -274,6 +274,7 @@ public sealed class GameInputTool : ToolBase
         GameInput.Guard(window.Hwnd);
 
         var sw = Stopwatch.StartNew();
+        ctx.Timing = new StageTiming();
         var executed = 0;
         var completed = false;
         var exited = false;
@@ -305,6 +306,7 @@ public sealed class GameInputTool : ToolBase
             {
                 GameInput.ReleaseAll();
             }
+            ctx.Timing.InjectMs = sw.Elapsed.TotalMilliseconds;
         }
 
         var (keys, buttons) = GameInput.Held();

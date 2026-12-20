@@ -38,9 +38,13 @@ public sealed class ClipboardReadTool : ToolBase
             case "image":
             {
                 using var bmp = bitmap!;
+                var scaleStart = System.Diagnostics.Stopwatch.GetTimestamp();
                 var (scaled, _) = ImageOps.FitLongEdge(bmp, _s.Config.MaxScreenshotEdge);
+                var scaleMs = StageTiming.Since(scaleStart);
                 using var scaledDisposer = scaled;
+                var encodeStart = System.Diagnostics.Stopwatch.GetTimestamp();
                 var png = ImageOps.ToPng(scaled);
+                ctx.Timing = new StageTiming { ScaleMs = scaleMs, EncodeMs = StageTiming.Since(encodeStart), ImageBytes = png.Length, Method = "clipboard" };
                 ctx.ScreenshotSha256 = ImageOps.Sha256Hex(png);
                 return JsonImageResult(new
                 {

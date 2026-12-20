@@ -34,6 +34,9 @@ public sealed class ToolContext
     /// <summary>SHA-256 of the PNG returned by this call, if any (for the audit log).</summary>
     public string? ScreenshotSha256 { get; set; }
 
+    /// <summary>Stage timings of a call that captures or encodes an image (for the audit log); null otherwise.</summary>
+    public StageTiming? Timing { get; set; }
+
     /// <summary>Invokes another registered tool with this same context (used by windows_batch).</summary>
     public Func<string, JsonElement?, Task<McpToolResult>>? CallTool { get; internal set; }
 
@@ -117,6 +120,7 @@ public class ToolRegistry
         var result = await RunAndAuditAsync(tool, arguments, ctx);
         parent.ScreenshotSha256 ??= ctx.ScreenshotSha256;
         parent.TargetApp ??= ctx.TargetApp;
+        if (ctx.Timing is { } nested) (parent.Timing ??= new StageTiming()).AbsorbImage(nested);
         return result;
     }
 
