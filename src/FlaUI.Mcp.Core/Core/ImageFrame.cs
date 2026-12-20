@@ -29,7 +29,8 @@ public sealed record ImageFrame(
 
     /// <summary>
     /// <see cref="ImageOps.Thumbnail"/> of <see cref="SourcePhysical"/> at capture time (before redaction and
-    /// marks). The freshness gate recaptures the same scope and compares; null disables the pixel check.
+    /// marks). The freshness gate recaptures the same scope and compares; null disables the pixel check. Null for
+    /// game frames: the gate exempts them, and a captured game frame is never held at physical resolution.
     /// </summary>
     public byte[]? Thumbnail { get; init; }
 
@@ -42,13 +43,17 @@ public sealed record ImageFrame(
     /// </summary>
     public LumaGrid? Luma { get; init; }
 
-    /// <summary>Captured from a game window (config gameProfiles): the freshness gate does not apply.</summary>
+    /// <summary>
+    /// Captured from a game window (config gameProfiles): the freshness gate does not apply, and the frame keeps
+    /// only its mapping (no thumbnail, no luma grid); a zoom of it captures the game window again.
+    /// </summary>
     public bool Game { get; init; }
 
     /// <summary>
-    /// The pixels were drawn by the window itself (PrintWindow), so the image shows <see cref="WindowHandle"/>
-    /// even where another window covers it on screen. An x,y on such a frame is aimed at that window, never
-    /// at whatever lies on top of it. False for screen copies, which show the top window anyway.
+    /// The pixels show the window itself (PrintWindow, or a Windows.Graphics.Capture frame of it), so the image
+    /// shows <see cref="WindowHandle"/> even where another window covers it on screen. An x,y on such a frame is
+    /// aimed at that window, never at whatever lies on top of it. False for screen copies, which show the top
+    /// window anyway.
     /// </summary>
     public bool RenderedByWindow { get; init; }
 
@@ -209,6 +214,38 @@ public static class ImageOps
     {
         using var ms = new MemoryStream();
         bitmap.Save(ms, ImageFormat.Png);
+        return ms.ToArray();
+    }
+
+    /// <summary>Image formats a tool can return (its <c>format</c> argument and config <c>gameImageFormat</c>).</summary>
+    public const string Png = "png", Jpeg = "jpeg";
+
+    private static readonly Lazy<ImageCodecInfo> JpegCodec = new(() => ImageCodecInfo.GetImageEncoders().First(c => c.FormatID == ImageFormat.Jpeg.Guid));
+
+    /// <summary>
+    /// The format of an image: <paramref name="requested"/> when given ("png" or "jpeg", else bad_request), otherwise
+    /// <paramref name="gameFormat"/> (config gameImageFormat) for a frame of a game window and PNG for anything else.
+    /// </summary>
+    public static string ResolveFormat(string? requested, bool game, string gameFormat)
+    {
+        if (requested == null) return game ? gameFormat : Png;
+        var format = requested.Trim().ToLowerInvariant();
+        if (format is Png or Jpeg) return format;
+        throw new ToolException("bad_request", $"format must be \"png\" or \"jpeg\", got '{requested}'.",
+            "Omit format (JPEG for game windows, PNG otherwise) or pass \"png\" or \"jpeg\".");
+    }
+
+    /// <summary>The MIME type of an image in <paramref name="format"/>.</summary>
+    public static string MimeType(string format) => format == Jpeg ? "image/jpeg" : "image/png";
+
+    /// <summary>Encodes <paramref name="bitmap"/> as PNG or as JPEG at <paramref name="jpegQuality"/> (50..100).</summary>
+    public static byte[] Encode(Bitmap bitmap, string format, int jpegQuality)
+    {
+        if (format != Jpeg) return ToPng(bitmap);
+        using var ms = new MemoryStream();
+        using var parameters = new EncoderParameters(1);
+        parameters.Param[0] = new EncoderParameter(Encoder.Quality, (long)Math.Clamp(jpegQuality, 50, 100));
+        bitmap.Save(ms, JpegCodec.Value, parameters);
         return ms.ToArray();
     }
 

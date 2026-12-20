@@ -1,13 +1,31 @@
 namespace GameTestApp;
 
 /// <summary>
-/// Draws one frame with OpenGL 1.1 flat quads in client pixels (origin top-left): a world grid that scrolls
-/// with the accumulated Raw Input motion (mouse-look), a bar that moves every frame (consecutive frames always
-/// differ), the marker at the last click, the reaction square and, on top of everything, the frame strip.
+/// Presents a <see cref="Scene"/> with OpenGL 1.1 in client pixels (origin top-left): the detail texture as one
+/// textured quad when there is one, then every rectangle as a flat quad.
 /// </summary>
 internal static class Renderer
 {
-    public static void Draw(int w, int h, uint frame, long stampMs, long rawDx, long rawDy, bool reactionDown, (int X, int Y)? click)
+    /// <summary>Uploads <see cref="Scene.DetailPixels"/> as a repeating, unfiltered texture.</summary>
+    public static unsafe uint CreateDetailTexture()
+    {
+        var pixels = Scene.DetailPixels();
+        uint texture;
+        Gl.glGenTextures(1, &texture);
+        Gl.glBindTexture(Gl.TEXTURE_2D, texture);
+        Gl.glTexParameteri(Gl.TEXTURE_2D, Gl.TEXTURE_MIN_FILTER, (int)Gl.NEAREST);
+        Gl.glTexParameteri(Gl.TEXTURE_2D, Gl.TEXTURE_MAG_FILTER, (int)Gl.NEAREST);
+        Gl.glTexParameteri(Gl.TEXTURE_2D, Gl.TEXTURE_WRAP_S, (int)Gl.REPEAT);
+        Gl.glTexParameteri(Gl.TEXTURE_2D, Gl.TEXTURE_WRAP_T, (int)Gl.REPEAT);
+        fixed (byte* p = pixels)
+        {
+            Gl.glTexImage2D(Gl.TEXTURE_2D, 0, (int)Gl.RGBA, Scene.DetailSize, Scene.DetailSize, 0, Gl.RGBA, Gl.UNSIGNED_BYTE, p);
+        }
+        Gl.glBindTexture(Gl.TEXTURE_2D, 0);
+        return texture;
+    }
+
+    public static void Draw(int w, int h, uint frame, IReadOnlyList<SceneRect> rects, uint detailTexture)
     {
         Gl.glViewport(0, 0, w, h);
         Gl.glMatrixMode(Gl.PROJECTION);
@@ -15,57 +33,41 @@ internal static class Renderer
         Gl.glOrtho(0, w, h, 0, -1, 1);
         Gl.glMatrixMode(Gl.MODELVIEW);
         Gl.glLoadIdentity();
-        Gl.glClearColor(0.10f, 0.12f, 0.18f, 1f);
+        Gl.glClearColor(Scene.Background.R / 255f, Scene.Background.G / 255f, Scene.Background.B / 255f, 1f);
         Gl.glClear(Gl.COLOR_BUFFER_BIT);
+        if (detailTexture != 0) DrawDetail(w, h, frame, detailTexture);
 
-        var c = FrameLayout.Cell(w);
         Gl.glBegin(Gl.QUADS);
-
-        // World grid, shifted against the mouse-look motion.
-        var spacing = Math.Max(32, w / 12);
-        var line = Math.Max(1.0, c / 8);
-        Gl.glColor3ub(45, 55, 80);
-        for (var x = Mod(-rawDx, spacing); x < w; x += spacing) Quad(x, 0, line, h);
-        for (var y = Mod(-rawDy, spacing); y < h; y += spacing) Quad(0, y, w, line);
-
-        // A bar sweeping across the frame.
-        var barWidth = Math.Max(4, w / 40);
-        Gl.glColor3ub(110, 120, 140);
-        Quad((frame * 7L) % Math.Max(1, w - barWidth), 4 * c, barWidth, h - 14 * c);
-
-        if (click is { } p)
+        foreach (var r in rects)
         {
-            var arm = 2 * c;
-            var thick = Math.Max(2.0, c / 5);
-            Gl.glColor3ub(255, 220, 0);
-            Quad(p.X - arm, p.Y - thick / 2, 2 * arm, thick);
-            Quad(p.X - thick / 2, p.Y - arm, thick, 2 * arm);
+            Gl.glColor3ub(r.R, r.G, r.B);
+            Gl.glVertex2d(r.X, r.Y);
+            Gl.glVertex2d(r.X + r.W, r.Y);
+            Gl.glVertex2d(r.X + r.W, r.Y + r.H);
+            Gl.glVertex2d(r.X, r.Y + r.H);
         }
-
-        var (sx, sy, size) = FrameLayout.ReactionSquare(w, h);
-        var colour = reactionDown ? FrameLayout.ReactionDown : FrameLayout.ReactionUp;
-        Gl.glColor3ub(colour.R, colour.G, colour.B);
-        Quad(sx, sy, size, size);
-
-        var bits = FrameLayout.Encode(frame, stampMs);
-        for (var i = 0; i < bits.Length; i++)
-        {
-            var (x, y, cw, ch) = FrameLayout.StripCell(i, w);
-            var v = bits[i] ? (byte)255 : (byte)0;
-            Gl.glColor3ub(v, v, v);
-            Quad(x, y, cw, ch);
-        }
-
         Gl.glEnd();
     }
 
-    private static long Mod(long value, long modulus) => ((value % modulus) + modulus) % modulus;
-
-    private static void Quad(double x, double y, double w, double h)
+    /// <summary>The detail texture over the whole client area, one texel per pixel, from this frame's offset.</summary>
+    private static void DrawDetail(int w, int h, uint frame, uint texture)
     {
-        Gl.glVertex2d(x, y);
-        Gl.glVertex2d(x + w, y);
-        Gl.glVertex2d(x + w, y + h);
-        Gl.glVertex2d(x, y + h);
+        var (u, v) = Scene.DetailOffset(frame);
+        double size = Scene.DetailSize;
+        Gl.glEnable(Gl.TEXTURE_2D);
+        Gl.glBindTexture(Gl.TEXTURE_2D, texture);
+        Gl.glColor3ub(255, 255, 255);
+        Gl.glBegin(Gl.QUADS);
+        Gl.glTexCoord2d(u / size, v / size);
+        Gl.glVertex2d(0, 0);
+        Gl.glTexCoord2d((u + w) / size, v / size);
+        Gl.glVertex2d(w, 0);
+        Gl.glTexCoord2d((u + w) / size, (v + h) / size);
+        Gl.glVertex2d(w, h);
+        Gl.glTexCoord2d(u / size, (v + h) / size);
+        Gl.glVertex2d(0, h);
+        Gl.glEnd();
+        Gl.glBindTexture(Gl.TEXTURE_2D, 0);
+        Gl.glDisable(Gl.TEXTURE_2D);
     }
 }

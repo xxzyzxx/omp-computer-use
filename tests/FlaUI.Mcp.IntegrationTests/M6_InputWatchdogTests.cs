@@ -346,7 +346,9 @@ internal sealed class McpServerProcess : IAsyncDisposable
         while (dir != null && !Directory.Exists(Path.Combine(dir.FullName, "src"))) dir = dir.Parent;
         if (dir == null) return null;
         var configuration = AppContext.BaseDirectory.Contains($"{Path.DirectorySeparatorChar}Release{Path.DirectorySeparatorChar}") ? "Release" : "Debug";
-        var exe = Path.Combine(dir.FullName, "src", "FlaUI.Mcp", "bin", configuration, "net8.0-windows", "FlaUI.Mcp.exe");
+        // The server and this project share one target framework, so its output folder has this one's name.
+        var framework = Path.GetFileName(AppContext.BaseDirectory.TrimEnd(Path.DirectorySeparatorChar));
+        var exe = Path.Combine(dir.FullName, "src", "FlaUI.Mcp", "bin", configuration, framework, "FlaUI.Mcp.exe");
         return File.Exists(exe) && File.Exists(Path.ChangeExtension(exe, ".dll")) ? exe : null;
     }
 }

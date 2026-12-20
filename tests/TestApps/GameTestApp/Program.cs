@@ -17,6 +17,13 @@ namespace GameTestApp;
 ///   --grab-cursor         while in front, hide the cursor, confine it to the client area and re-centre it every
 ///                         frame, like a mouse-look game
 ///   --reaction-key HEX    scan code of the reaction key (default 39, Space; add 100 for an extended key)
+///   --detail              fill the background with fine, high-entropy detail that changes every frame, so a
+///                         captured frame compresses like a real game frame (the strip and the reaction square
+///                         stay on top and decodable)
+///   --freeze-after N      stop drawing after frame N: the window keeps showing that frame (a static screen, which
+///                         produces no new captured frames); input is still handled and published
+///   --dxgi                present through a Direct3D 11 flip-model swap chain, as current Direct3D games do,
+///                         instead of OpenGL (same scene, same strip)
 /// </summary>
 internal static class Program
 {
@@ -39,11 +46,12 @@ internal static class Program
     }
 }
 
-internal sealed record GameOptions(int Width, int Height, int? X, int? Y, int? FullscreenMonitor, int Fps, bool GrabCursor, int ReactionSlot)
+internal sealed record GameOptions(int Width, int Height, int? X, int? Y, int? FullscreenMonitor, int Fps, bool GrabCursor, int ReactionSlot,
+    bool Detail, long? FreezeAfter, bool Dxgi)
 {
     public static GameOptions Parse(string[] args)
     {
-        var options = new GameOptions(1280, 720, null, null, null, 60, false, FrameLayout.DefaultReactionScanCode);
+        var options = new GameOptions(1280, 720, null, null, null, 60, false, FrameLayout.DefaultReactionScanCode, false, null, false);
         for (var i = 0; i < args.Length; i++)
         {
             string Next() => i + 1 < args.Length ? args[++i] : throw new FormatException($"{args[i]} needs a value.");
@@ -69,6 +77,15 @@ internal sealed record GameOptions(int Width, int Height, int? X, int? Y, int? F
                     break;
                 case "--reaction-key":
                     options = options with { ReactionSlot = int.Parse(Next(), NumberStyles.HexNumber, CultureInfo.InvariantCulture) & 0x1FF };
+                    break;
+                case "--detail":
+                    options = options with { Detail = true };
+                    break;
+                case "--freeze-after":
+                    options = options with { FreezeAfter = Math.Max(1, Int(Next())) };
+                    break;
+                case "--dxgi":
+                    options = options with { Dxgi = true };
                     break;
                 default:
                     throw new FormatException($"Unknown argument {args[i]}.");

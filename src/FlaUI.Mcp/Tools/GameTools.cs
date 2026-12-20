@@ -203,9 +203,10 @@ public sealed class GameInputTool : ToolBase
         "are physical positions: a-z, 0-9, f1-f12, space, enter, esc, tab, shift, ctrl, alt, arrows, numpad0-9. " +
         "Up to 200 events / 30 s per call. Everything still held at the end is released unless keep_held=true " +
         "(then it stays down across calls, at most 60 s and only while the game stays in front). release_all=true " +
-        "releases held input and does nothing else. screenshot=true appends a screenshot of the game taken after " +
-        "the sequence. If the game window disappears mid-sequence the result has status game_exited — call " +
-        "windows_game_status for the exit code.";
+        "releases held input and does nothing else. screenshot=true appends a screenshot of the game: the first frame " +
+        "captured after the sequence, or the newest when none comes within 250 ms (a static screen); its frame block " +
+        "gives age_ms and which case applied. format picks its encoding (JPEG by default). If the game window " +
+        "disappears mid-sequence the result has status game_exited — call windows_game_status for the exit code.";
 
     public override object InputSchema => new
     {
@@ -240,7 +241,8 @@ public sealed class GameInputTool : ToolBase
             },
             keep_held = new { type = "boolean", description = "Leave keys/buttons that are still down at the end held (default false)" },
             release_all = new { type = "boolean", description = "Release everything the game path holds and return (no events needed)" },
-            screenshot = new { type = "boolean", description = "Append a screenshot of the game after the sequence (default false)" }
+            screenshot = new { type = "boolean", description = "Append a screenshot of the game after the sequence (default false)" },
+            format = ScreenshotTools.FormatSchema
         }
     };
 
@@ -263,6 +265,8 @@ public sealed class GameInputTool : ToolBase
         }
         var keepHeld = GetBoolArgument(arguments, "keep_held");
         var wantScreenshot = GetBoolArgument(arguments, "screenshot");
+        var format = GetStringArgument(arguments, "format");
+        if (format != null) ImageOps.ResolveFormat(format, game: true, ctx.Config.GameImageFormat); // refuse a bad format before any input
 
         await ctx.Gate.EnsureControlAsync(window, ctx);
         ctx.ThrowIfCancelled();
@@ -334,10 +338,11 @@ public sealed class GameInputTool : ToolBase
 
         if (wantScreenshot && ctx.CallTool != null)
         {
-            // Let the last input reach a frame before looking.
-            await Task.Delay(120, ctx.Cancel);
+            // No fixed wait: the screenshot takes the first game frame captured after this moment (a screen copy,
+            // when the capture falls back to one, waits GameCapture.ScreenSettleMs from it instead).
+            ctx.FrameAfter = Stopwatch.GetTimestamp();
             var shot = await ctx.CallTool("windows_screenshot",
-                JsonSerializer.SerializeToElement(new { window = window.Handle }, McpProtocol.JsonOptions));
+                JsonSerializer.SerializeToElement(new { window = window.Handle, format }, McpProtocol.JsonOptions));
             result.Content.AddRange(shot.Content);
         }
         return result;

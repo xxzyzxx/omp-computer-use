@@ -13,9 +13,16 @@ using PlaywrightWindows.Mcp.Tools;
 namespace FlaUI.Mcp.IntegrationTests;
 
 /// <summary>
-/// Result of one MCP tool call made through the registry.
+/// Result of one MCP tool call made through the registry. <see cref="Png"/> holds the decoded image whatever its
+/// encoding; <see cref="ImageMimeType"/> says which.
 /// </summary>
-public sealed record ToolCallResult(JsonNode? Header, string? Untrusted, bool IsError, byte[]? Png, string? RawText);
+public sealed record ToolCallResult(JsonNode? Header, string? Untrusted, bool IsError, byte[]? Png, string? RawText)
+{
+    public string? ImageMimeType { get; init; }
+
+    /// <summary>Every text block, in order (windows_game_input screenshot=true appends the screenshot's header as the second).</summary>
+    public IReadOnlyList<string> Texts { get; init; } = Array.Empty<string>();
+}
 
 /// <summary>
 /// Shared fixture that launches the WinForms and WPF test apps once per test collection and
@@ -55,10 +62,14 @@ public class TestAppFixture : IAsyncLifetime
     public string WinFormsHandle { get; private set; } = "";
     public string WpfHandle { get; private set; } = "";
 
+    /// <summary>The game frame source both graphs share, as Program.cs has one per process.</summary>
+    public WgcFrameSource GameFrames { get; private set; } = null!;
+
     private Process? _winFormsProcess;
     private Process? _wpfProcess;
     private string _tempDir = "";
     private string _tempGrantsPath = "";
+    private readonly List<AuditLog> _extraAudits = new();
 
     public async Task InitializeAsync()
     {
@@ -98,6 +109,7 @@ public class TestAppFixture : IAsyncLifetime
         };
 
         Ui = new UiThread();
+        GameFrames = new WgcFrameSource();
 
         // One window/element/frame state shared by both graphs so handles and refs mean the same thing
         // whichever registry a test calls; only config, gate and tool registry differ.
@@ -105,9 +117,9 @@ public class TestAppFixture : IAsyncLifetime
         var elements = new ElementRegistry();
         var frames = new FrameStore();
         (FunctionalSession, FunctionalRegistry, FunctionalServices, FunctionalGate, FunctionalState, FunctionalAudit) =
-            BuildGraph(FunctionalConfig, shared, elements, frames, state => new DenyPrompter());
+            BuildGraph(FunctionalConfig, shared, elements, frames, GameFrames, state => new DenyPrompter());
         (SafetySession, SafetyRegistry, SafetyServices, SafetyGateInstance, SafetyState, SafetyAudit) =
-            BuildGraph(SafetyConfig, shared, elements, frames, state => SafetyPrompter = new SwitchablePrompter(state));
+            BuildGraph(SafetyConfig, shared, elements, frames, GameFrames, state => SafetyPrompter = new SwitchablePrompter(state));
 
         _winFormsProcess = LaunchTestApp(winFormsPath);
         _wpfProcess = LaunchTestApp(wpfPath);
@@ -143,6 +155,7 @@ public class TestAppFixture : IAsyncLifetime
     {
         CloseProcess(_winFormsProcess);
         CloseProcess(_wpfProcess);
+        GameFrames.Dispose();
         try
         {
             FunctionalSession.Dispose(); // shared with the safety graph
@@ -159,6 +172,10 @@ public class TestAppFixture : IAsyncLifetime
         {
             // best effort — the UI thread may already be dead.
         }
+        // The audit logs keep their files open; closed here, the folder can go (it used to stay behind every run).
+        FunctionalAudit.Dispose();
+        SafetyAudit.Dispose();
+        foreach (var extra in _extraAudits) extra.Dispose();
         try
         {
             if (Directory.Exists(_tempDir))
@@ -166,11 +183,50 @@ public class TestAppFixture : IAsyncLifetime
                 Directory.Delete(_tempDir, recursive: true);
             }
         }
-        catch
+        catch (IOException ex)
         {
-            // best effort.
+            Console.Error.WriteLine($"Could not delete {_tempDir}: {ex.Message}");
         }
         return Task.CompletedTask;
+    }
+
+    /// <summary>
+    /// A YOLO graph over the shared window state with its own game profile and game frame source, for tests that
+    /// need another capture setting or a frame source that fails. Its audit log is closed with the fixture.
+    /// </summary>
+    public (ToolRegistry Registry, AuditLog Audit) GameGraph(GameProfile profile, IGameFrameSource? frames)
+    {
+        var config = new ServerConfig
+        {
+            Yolo = true,
+            Overlay = false,
+            AuditDir = _tempDir,
+            GrantsPath = _tempGrantsPath,
+            Prompts = "deny",
+            UserActiveWaitMs = 500,
+            IdleResumeSeconds = 5,
+            GameProfiles = { profile },
+        };
+        var (_, registry, _, _, _, audit) = BuildGraph(config, FunctionalSession, FunctionalServices.Elements, FunctionalServices.Frames, frames, _ => new DenyPrompter());
+        _extraAudits.Add(audit);
+        return (registry, audit);
+    }
+
+    /// <summary>The audit records one graph's log has written so far (the files stay open for appending, hence the sharing mode).</summary>
+    public List<JsonNode> AuditRecords(AuditLog audit)
+    {
+        var records = new List<JsonNode>();
+        foreach (var file in Directory.GetFiles(_tempDir, "audit-*.jsonl").OrderBy(f => f))
+        {
+            using var stream = new FileStream(file, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
+            using var reader = new StreamReader(stream);
+            while (reader.ReadLine() is { } line)
+            {
+                var record = JsonNode.Parse(line)!;
+                if ((string?)record["session"] == audit.SessionId) records.Add(record);
+            }
+        }
+        return records;
     }
 
     /// <summary>
@@ -178,7 +234,7 @@ public class TestAppFixture : IAsyncLifetime
     /// services, tool registry and the five Register calls. Test-controlled config and prompter per fixture use.
     /// </summary>
     private (SessionManager, ToolRegistry, Services, SafetyGate, SafetyState, AuditLog) BuildGraph(
-        ServerConfig config, SessionManager session, ElementRegistry elements, FrameStore frames,
+        ServerConfig config, SessionManager session, ElementRegistry elements, FrameStore frames, IGameFrameSource? gameFrames,
         Func<SafetyState, IUserPrompter> prompterFor)
     {
         var audit = new AuditLog(config.AuditDir);
@@ -188,7 +244,8 @@ public class TestAppFixture : IAsyncLifetime
         IOverlay overlay = config.Overlay ? new ControlOverlay(Ui, config) : new NullOverlay();
         ScreenCapture.CaptureScope = overlay.HideScope;
         var gate = new SafetyGate(state, policy, prompter, overlay, config);
-        var services = new Services(config, session, elements, frames, gate, Ui, audit);
+        if (gameFrames != null) gate.KillSwitchEngaged += gameFrames.StopAll;
+        var services = new Services(config, session, elements, frames, gate, Ui, audit, gameFrames);
         var tools = new ToolRegistry(gate, config, audit);
         tools.RegisterTool(new StatusTool(services));
         SnapshotTools.Register(tools, services);
@@ -198,7 +255,7 @@ public class TestAppFixture : IAsyncLifetime
         return (session, tools, services, gate, state, audit);
     }
 
-    /// <summary>The game profile of GameTestApp (M9): its process and its window class, client-area screen capture.</summary>
+    /// <summary>The game profile of GameTestApp (M9): its process and its window class, the default capture ("wgc").</summary>
     public static GameProfile GameProfile() => new()
     {
         Name = "gametestapp",
@@ -242,6 +299,7 @@ public class TestAppFixture : IAsyncLifetime
         JsonNode? header = null;
         string? untrusted = null;
         byte[]? png = null;
+        string? mimeType = null;
         string? raw = null;
 
         foreach (var content in result.Content)
@@ -270,6 +328,7 @@ public class TestAppFixture : IAsyncLifetime
             }
             if (content.Type == "image" && content.Data is { } data)
             {
+                mimeType = content.MimeType;
                 try
                 {
                     png = Convert.FromBase64String(data);
@@ -282,7 +341,11 @@ public class TestAppFixture : IAsyncLifetime
         }
         var firstText = result.Content.FirstOrDefault(c => c.Type == "text" && c.Text is { })?.Text;
         raw = firstText ?? result.Content.FirstOrDefault(c => c.Type == "image")?.Data;
-        return new ToolCallResult(header, untrusted, result.IsError == true, png, raw);
+        return new ToolCallResult(header, untrusted, result.IsError == true, png, raw)
+        {
+            ImageMimeType = mimeType,
+            Texts = result.Content.Where(c => c.Type == "text" && c.Text != null).Select(c => c.Text!).ToList()
+        };
     }
 
     /// <summary>

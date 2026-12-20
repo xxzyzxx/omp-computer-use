@@ -6,8 +6,8 @@ namespace PlaywrightWindows.Mcp.Core;
 /// <summary>
 /// One entry of <c>gameProfiles</c> in config.json. A top-level window is a "game window" when its process
 /// matches <see cref="Process"/> and — when given — its title and window class match the regexes. Only game
-/// windows accept <c>windows_game_input</c> and get the client-area screen capture; every other window keeps
-/// the UI Automation path untouched. With no profiles configured the server behaves exactly as before.
+/// windows accept <c>windows_game_input</c> and get the game capture (<see cref="GameCapture"/>); every other
+/// window keeps the UI Automation path untouched. With no profiles configured the server behaves exactly as before.
 /// </summary>
 public sealed class GameProfile
 {
@@ -32,11 +32,12 @@ public sealed class GameProfile
     public string? WindowClass { get; set; }
 
     /// <summary>
-    /// "screen": copy the window's client area from the screen while it is in the foreground (works for
-    /// OpenGL/DirectX windows that PrintWindow returns blank or stale for). "printwindow": keep the default path.
+    /// "wgc" (default): frames of the window from Windows.Graphics.Capture, also while it is covered or borderless
+    /// full screen. "screen": copy the client area from the screen while the game is in front. "printwindow": the
+    /// ordinary window capture. Unavailable methods fall back in that order (see <see cref="GameCapture"/>).
     /// </summary>
     [JsonPropertyName("capture")]
-    public string Capture { get; set; } = "screen";
+    public string Capture { get; set; } = GameCapture.WgcProfile;
 
     /// <summary>Show the "agent is driving" overlay while this game holds the control lock.</summary>
     [JsonPropertyName("overlay")]
@@ -107,9 +108,9 @@ public sealed class GameProfile
             _error = "process is required";
             return;
         }
-        if (Capture is not ("screen" or "printwindow"))
+        if (Capture is not (GameCapture.WgcProfile or GameCapture.ScreenProfile or GameCapture.PrintWindowProfile))
         {
-            _error = $"capture must be \"screen\" or \"printwindow\", got \"{Capture}\"";
+            _error = $"capture must be \"wgc\", \"screen\" or \"printwindow\", got \"{Capture}\"";
             return;
         }
         try

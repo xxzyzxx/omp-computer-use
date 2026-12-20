@@ -16,7 +16,7 @@ for the [OMP](https://github.com/can1357/oh-my-pi) harness.
 ```
 Agent (main model) ── stdio MCP ──► FlaUI.Mcp.exe (.NET 8, FlaUI 5)
   snapshot → click ref → verify        │ UIA3 / UIA2 trees, refs w1e5
-                                       │ PNG screenshots + numbered marks
+                                       │ PNG/JPEG screenshots + numbered marks
                                        │ SafetyGate: grants, kill switch, overlay,
                                        │   user-input yield, confirm dialogs, audit
                                        ▼
@@ -91,8 +91,8 @@ substring, or a process name. Targeting order everywhere: `ref` → `mark` → `
 | `windows_snapshot` | Pruned UIA tree with refs `w1e5`, roles, names, bounds, a generation number for diffing. | `window`, `interactive_only`, `diff_since` |
 | `windows_find` | Search element names in a window; returns refs. | `window`, name filter |
 | `windows_get_text` | Text content of an element, in an `<untrusted_screen_text>` block. | `ref` |
-| `windows_screenshot` | PNG of a window/monitor (or `monitor: "all"`); `marks: true` overlays numbered marks for interactive elements. Returns `image` mapping with `image_id`. | `window`, `monitor`, `marks` |
-| `windows_zoom` | Magnified crop around a point/region of the latest image; for small or dense areas. | `x`, `y`, `image_id`, `window` |
+| `windows_screenshot` | PNG of a window/monitor (or `monitor: "all"`); `marks: true` overlays numbered marks for interactive elements. A game window gives the client area of its newest captured frame, as JPEG by default. Returns `image` mapping with `image_id`. | `window`, `monitor`, `marks`, `format` |
+| `windows_zoom` | Magnified crop around a point/region of the latest image; for small or dense areas. JPEG by default for game windows. | `x`, `y`, `image_id`, `window`, `format` |
 | `windows_click` | Click via Invoke/Toggle/Selection patterns, else a real click: an eased pointer move (50–150 ms, interruptible) and the press. `count: 0` hovers. Mouse input refuses (`occluded`) when another app's window covers the target; `x,y` refuses (`stale_image`) when its image is out of date. Returns after the window settles, with `screen`; an `x,y` click also returns the `element` it hit. | `ref` \| `mark` \| `x,y`(+`image_id`), `button`, `count`, `settle` |
 | `windows_type` | Type text into the focused element (or a ref it focuses first) as layout-independent Unicode input; stops with `focus_changed` if another element takes the focus. `mode: "keys"` uses the layout's virtual keys instead. Returns after the window settles, with `screen`. | `ref`, `text`, `mode`, `submit`, `settle` |
 | `windows_fill` | Clear and fill a field. Returns after the window settles, with `screen`. | `ref`, `value`, `settle` |
@@ -107,7 +107,7 @@ substring, or a process name. Targeting order everywhere: `ref` → `mark` → `
 | `windows_wait` | Wait for UI quiet (`stable`: no pixel motion and no UIA structure change for 200 ms), an element state, a title or a delay. Not needed after an action, which settles on its own. | `window`, `stable`, `element`, `title`, `ms`, `timeout_ms` |
 | `windows_batch` | Run 2+ steps in one call, return a final snapshot diff or screenshot. Steps settle on their own and each entry in `results` carries the step's `screen`; `wait_stable_between: false` runs them with `settle: false`. | `steps`, `wait_stable_between`, `return: "snapshot_diff"\|"screenshot"` |
 | `windows_game_status` | Game mode: open game windows (foreground, maximized, responding), which control path applies, exit codes of game processes seen this session. Ungated. | — |
-| `windows_game_input` | Game mode: timed hardware-level input sequence for a game window only (scan-code keys, relative mouse motion, buttons, wheel, text). | `events`, `window`, `keep_held`, `screenshot`, `release_all` |
+| `windows_game_input` | Game mode: timed hardware-level input sequence for a game window only (scan-code keys, relative mouse motion, buttons, wheel, text). `screenshot: true` appends the first frame captured after the sequence. | `events`, `window`, `keep_held`, `screenshot`, `format`, `release_all` |
 | `windows_request_access` | Ask the human for `view`/`control` on exe names, with a one-line reason; a topmost dialog asks. | `apps`, `tier`, `reason` |
 | `windows_list_access` | Current grants and control lock state. | — |
 | `windows_release` | Drop grants and the control lock when done. | — |
@@ -175,10 +175,28 @@ Notes:
   use it in menus and inventories where the cursor is visible.
 - Keys are physical positions sent as scan codes (`w`, `space`, `esc`, `f3`, …). The
   Windows keys are not available.
-- Game screenshots are the window's **client area** copied from the screen
-  (`method: "screen-client"`), so the game must be in front; otherwise the capture
-  falls back to the normal window path. Exclusive fullscreen is not supported — use
-  a maximized or borderless window.
+- Game screenshots are the window's **client area**, taken from a
+  Windows.Graphics.Capture session of the game window (`method: "wgc"`, profile
+  `capture: "wgc"`, the default). The game does not have to be in front to be looked
+  at — another window may cover it — but input still brings it to the front first.
+  The session starts with the first screenshot, keeps only the newest frame and stops
+  after 5 s without a screenshot (also on the kill switch and when the game closes).
+  The result's `frame` block says which frame you got: `age_ms`, and `case`
+  `newest`, `after_input` or `newest_after_wait`.
+- `screenshot: true` returns the **first frame captured after the sequence ended**
+  (at least three display refreshes after it, so a frame the game presented just
+  before the end cannot be it); when none arrives within 250 ms — a static screen
+  produces none — it returns the newest frame with `case: "newest_after_wait"`.
+- When the capture is not available (before Windows 10 2004, or it cannot start, or
+  no frame arrives), the screenshot falls back to the client-area screen copy while
+  the game is in front (`method: "screen-client"`), then to the ordinary window
+  capture; the result's `fallback` says why. `capture: "screen"` always uses the
+  screen copy (game in front), `capture: "printwindow"` the ordinary window capture.
+- Game images are JPEG (`gameImageFormat`, quality `jpegQuality`); pass
+  `format: "png"` for a lossless one. Everything else stays PNG unless asked.
+- Exclusive fullscreen is not supported, and an OpenGL game in **borderless full
+  screen** may not be capturable at all (see Known limits): use a window, or a
+  maximized one.
 - Keys still held when a call ends are released unless `keep_held: true`. Held input
   is always released by the kill switch, a tool timeout, the game losing focus, or
   after 60 s.
@@ -376,7 +394,9 @@ CLI flags and environment variables override the file.
 | `passwordGuard` | `true` | Refuse to type into UIA password fields. Off under YOLO. | — |
 | `auditDir` | `%LOCALAPPDATA%\WindowsComputerUse\audit` | Append-only JSONL audit log; empty disables. | `--audit-dir` / `--no-audit` |
 | `grantsPath` | `%LOCALAPPDATA%\WindowsComputerUse\grants.json` | Persisted "always" grants. | — |
-| `gameProfiles` | `[]` | Game windows that get `windows_game_input` and client-area capture: `{name, process, title?, windowClass?, capture, overlay, ignoreMouseMoveYield}`. See Game mode. | — |
+| `gameProfiles` | `[]` | Game windows that get `windows_game_input` and the game capture: `{name, process, title?, windowClass?, capture, overlay, ignoreMouseMoveYield}`. `capture`: `"wgc"` (default: Windows.Graphics.Capture frames of the window, also while it is covered), `"screen"` (client area copied from the screen while the game is in front) or `"printwindow"` (the ordinary window capture). See Game mode. | — |
+| `gameImageFormat` | `"jpeg"` | Encoding of game-window images when a call names no `format`: `"jpeg"` or `"png"`. Every other image is PNG unless a call asks for `format: "jpeg"`. | — |
+| `jpegQuality` | `85` | JPEG quality, 50–100 (values outside are clamped, with a `[config]` note). | — |
 | `electronApps` | see example | Electron/Chromium hosts that get the thin-tree hint. | — |
 
 ## Safety model
@@ -473,10 +493,13 @@ use an isolated account or machine when that distinction matters.
 - **Audit log.** Append-only JSONL of every tool call in `auditDir`; typed text,
   clipboard content and key/chord sequences are redacted, including nested batches.
   A call that captures or encodes an image (screenshot, zoom, clipboard image,
-  `windows_game_input` with `screenshot`) adds `timing`: `capture_ms`, `scale_ms`,
-  `encode_ms`, `image_bytes` and the capture `method`, omitting what does not apply;
-  `windows_game_input` adds `inject_ms` for the input sequence itself. Tool results do
-  not carry it. Read the timeline with `./scripts/replay-audit.ps1`.
+  `windows_game_input` with `screenshot`) adds `timing`: `capture_ms`, `wait_ms` (waiting
+  for a game frame, or for a screen copy to settle after input), `scale_ms`,
+  `encode_ms`, `image_bytes`, `format`, the capture `method`, `fallback` when a game
+  capture did not use the profile's first choice, and `frame_age_ms` / `frame` for a
+  captured game frame, omitting what does not apply; `windows_game_input` adds
+  `inject_ms` for the input sequence itself. Tool results do not carry it. Read the
+  timeline with `./scripts/replay-audit.ps1`.
 - **Timeouts.** `timeout`, `cancelled` and `aborted` responses cancel the worker
   before returning. A blocked native provider may finish later, but subsequent
   input remains cancellation-guarded. Abort responses preserve a cooperative
@@ -507,9 +530,20 @@ audit log, and the overlay (disable the overlay separately with `--no-overlay`).
 
 ## Known limits
 
-- No `Windows.Graphics.Capture` path; window capture uses `PrintWindow`
-  (PW_RENDERFULLCONTENT) with a bitblt fallback. Some DirectX-exclusive apps come
-  back blank.
+- Ordinary windows are captured with `PrintWindow` (PW_RENDERFULLCONTENT) with a
+  bitblt fallback; some DirectX-exclusive apps come back blank. Only game windows use
+  Windows.Graphics.Capture.
+- Game capture: an OpenGL game in borderless full screen could not be captured by
+  any method on the development machine (NVIDIA RTX 5090, driver 32.0.16.2114): the
+  driver takes the display for it, and Windows.Graphics.Capture, the screen copy,
+  PrintWindow and Desktop Duplication all keep showing the frame from before it went
+  full screen (`age_ms` keeps growing). A Direct3D flip-model game in borderless full
+  screen is captured. Run such a GL game in a window, or set the NVIDIA control panel's
+  "Vulkan/OpenGL present method" to "Prefer layered on DXGI swapchain".
+- Game capture keeps its limits: content the game protects from capture
+  (`SetWindowDisplayAffinity`, DRM video) comes back black, a minimized game has no
+  frames (`window_minimized`), and on Windows 10 before build 20348 the OS draws a
+  yellow capture border around the game while a session runs.
 - No guarantees over remote-session software (Parsec, RDP with GPU remoting, …);
   untested there.
 - Screen-based captures redact blocked-app windows, including window-capture and
@@ -563,6 +597,9 @@ audit log, and the overlay (disable the overlay separately with `--no-overlay`).
 | A shortcut does nothing in my applications while the server runs | It is your `killSwitchHotkey`, and Windows does not pass a registered hotkey on. Change `killSwitchHotkey` / `--hotkey` to a chord nothing else uses. |
 | `hotkeyRegistered: false` | Another process, usually an earlier instance of this server, owns the system hotkey. The keyboard-hook path still stops this instance (`killChordHook: "active"`, `killSwitchArmed: true`). Only if `killSwitchArmed` is false is there no kill switch: check `killSwitchHotkey` and the stderr banner. |
 | Blank screenshots | The app renders via DirectX/hardware overlay; try `windows_snapshot` instead, or focus the window first. |
+| A game screenshot does not change (`frame.age_ms` keeps growing) | The game's frames no longer reach the compositor; see Known limits (OpenGL in borderless full screen). Switch the game to windowed mode. A paused game legitimately shows `case: "newest_after_wait"` after input. |
+| A game screenshot has `fallback` | Windows.Graphics.Capture was not used; `fallback` and the audit `timing` say why. `screen-client` needs the game in front, so with the capture unavailable a covered game falls back to the ordinary window capture. |
+| A yellow border around the game | Windows 10 before build 20348 draws it while a capture session runs; it is not in the image and goes away 5 s after the last screenshot. |
 | Filename looks changed but Save uses its old name | Some common-dialog providers display a UIA-set value without committing it. Focus the filename ref, use `windows_key` Ctrl+A and `windows_type`, then confirm and verify the resulting file. |
 | Server blocked from automating your terminal | That is `blockHarnessTerminal`; launch omp from a different terminal than the one you want automated, or set it to `false` deliberately. |
 
@@ -591,18 +628,21 @@ dotnet test tests/FlaUI.Mcp.IntegrationTests  # needs an interactive desktop ses
 Without `-ContinueOnFailure` the run stops at the first failing milestone.
 
 ```powershell
-./scripts/measure-game-latency.ps1        # game-loop latency against GameTestApp, one Markdown table
+./scripts/measure-game-latency.ps1        # game-loop latency against GameTestApp, Markdown tables
 ```
 
-It builds, starts `GameTestApp` at its default window size and then borderless full
-screen on the primary monitor, and measures (median and p90 over at least 30
-samples): the stages of a game screenshot and the whole tool call, the age of the
-captured frame when the call returns, input to state (a key sent until the game's
-side channel shows it), input to pixel (until a capture shows the reaction square
-change), and `windows_game_input` with a key tap and `screenshot: true` back to back,
-in-process and over stdio against the built server. The measurement is an
-integration test with the trait `Category=Latency`, skipped unless the script runs it.
-The current baseline is in `DESIGN.md`, "Game-loop latency baseline".
+It builds, starts `GameTestApp` at its default window size and in borderless full
+screen on the primary monitor, with the flat scene and the detailed one (`--detail`),
+drawn with OpenGL, and in borderless full screen through a Direct3D 11 flip-model swap
+chain (`--dxgi`), and measures (median and p90 over at least 30 samples): the stages
+of a game screenshot (JPEG and PNG) and the whole tool call, the age of the captured
+frame when the call returns, input to state (a key sent until the game's side channel
+shows it), input to pixel (until a capture shows the reaction square change), and
+`windows_game_input` with a key tap and `screenshot: true` back to back, in-process
+(with where its time goes) and over stdio against the built server. The measurement
+is an integration test with the trait `Category=Latency`, skipped unless the script
+runs it. The current numbers, before and after Windows.Graphics.Capture, are in
+`DESIGN.md`, "Game-loop latency".
 
 Desktop scenarios cover Calculator refs, Notepad File → Save as, the Settings
 snapshot budget, screenshot-coordinate hits, Settings/Electron marks, Explorer's
@@ -617,13 +657,20 @@ reaching two hook instances;
 wait timeout message, `screen` reports for ref, `x,y` and batch clicks and for a
 window that opens, `settle: false`, the element an `x,y` click hit, and the
 risky-name confirmation for Enter, Space, `submit: true` and a default button;
-and (M9) game mode against `tests/TestApps/GameTestApp`, an OpenGL window that reads
-input the way games do and reports what it received through shared memory:
+and (M9) game mode against `tests/TestApps/GameTestApp`, an OpenGL window (or, with
+`--dxgi`, a Direct3D 11 flip-model swap chain) that reads input the way games do and
+reports what it received through shared memory:
 `windows_game_status`, scan-code keys held for the requested time, raw mouse deltas,
 `mouse_to` + `click` coordinates, wheel and text (refused while the cursor is off the
 game), `keep_held` / `release_all` / release on focus loss, `screenshot: true` and the
-`screen-client` capture checked against the frame number drawn into every frame,
-`game_exited`, and the watchdog releasing a game key after the server is killed.
+Windows.Graphics.Capture frames checked against the frame number drawn into every frame
+(the first frame after the sequence; on a frozen game the newest after the 250 ms
+wait), a covered game still captured while input still needs the foreground, JPEG by
+default and PNG on request, `capture: "screen"` and a forced capture failure falling
+back, advancing frames in borderless full screen (Direct3D flip model), capture
+sessions stopping when idle, on the kill switch and when the game closes without
+leaking handles or memory, `game_exited`, and the watchdog releasing a game key after
+the server is killed.
 The snapshot body budget is 24,000 characters (roughly 6,000 tokens, a heuristic
 rather than tokenizer accounting), with a 600-node cap and explicit truncation.
 

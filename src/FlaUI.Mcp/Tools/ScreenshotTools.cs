@@ -106,7 +106,7 @@ public static class ScreenshotTools
         return map;
     }
 
-    /// <summary>Disposes the working bitmap and (when different) the captured source bitmap.</summary>
+    /// <summary>Disposes the working bitmap, (when different) the captured source bitmap, then the owner of its pixels.</summary>
     internal static void DisposeCaptured(Bitmap? working, ScreenCapture.Captured? captured)
     {
         working?.Dispose();
@@ -114,12 +114,37 @@ public static class ScreenshotTools
         {
             captured.Bitmap.Dispose();
         }
+        captured?.Owner?.Dispose();
+    }
+
+    /// <summary>The <c>format</c> argument of the image tools.</summary>
+    internal static object FormatSchema => new
+    {
+        type = "string",
+        @enum = new[] { ImageOps.Png, ImageOps.Jpeg },
+        description = "Image encoding: \"jpeg\" (default for game windows) or \"png\" (default otherwise)."
+    };
+
+    /// <summary>Header block of a captured game frame: which frame it is, how old, and which case of the wait applied.</summary>
+    internal static object? Describe(FrameInfo? frame)
+        => frame == null ? null : new { sequence = frame.Sequence, age_ms = frame.AgeMs, @case = frame.Case };
+
+    /// <summary>Copies the capture outcome of a game window into the call's stage timings.</summary>
+    internal static void Note(StageTiming timing, GameCapture.Shot shot, long captureStart)
+    {
+        timing.CaptureMs = StageTiming.Since(captureStart) - shot.WaitMs - shot.ScaleMs;
+        timing.WaitMs = shot.WaitMs;
+        timing.ScaleMs = shot.ScaleMs;
+        timing.Fallback = shot.Fallback;
+        timing.FrameAgeMs = shot.Frame?.AgeMs;
+        timing.FrameCase = shot.Frame?.Case;
     }
 }
 
 /// <summary>
 /// windows_screenshot: window (occlusion-safe), monitor, "all", or region capture with an exact
 /// physical-pixel mapping, optional set-of-marks numbering, and redaction of blocked apps on screen captures.
+/// Game windows get the game capture (<see cref="GameCapture"/>) and JPEG by default.
 /// </summary>
 public sealed class ScreenshotTool : ToolBase
 {
@@ -132,9 +157,10 @@ public sealed class ScreenshotTool : ToolBase
     public override bool ObservesScreen => true;
 
     public override string Description =>
-        "Capture pixels and get a PNG plus a coordinate mapping (image_id): every later x,y you pass to action tools " +
+        "Capture pixels and get an image plus a coordinate mapping (image_id): every later x,y you pass to action tools " +
         "is a pixel of the returned image; physical = origin + xy/scale. Targets, most specific wins: window (captured " +
-        "via PrintWindow, works when occluded), region {x,y,width,height} (space \"physical\" screen pixels, or \"image\" " +
+        "via PrintWindow, works when occluded; a game window gives its client area as JPEG, also while covered), " +
+        "region {x,y,width,height} (space \"physical\" screen pixels, or \"image\" " +
         "pixels of image_id / the latest image), monitor (id, or \"all\" for the whole virtual screen). With nothing " +
         "given: the monitor containing the foreground window (fallback primary) - captures never span monitors unless " +
         "monitor=\"all\". marks=true numbers the interactive elements of the target window on the image (set-of-marks); " +
@@ -166,12 +192,14 @@ public sealed class ScreenshotTool : ToolBase
             max_edge = new { type = "integer", description = "Long edge of the returned image in px (default 1568)." },
             marks = new { type = "boolean", description = "Number interactive elements on the image; address them as mark=N (default false)." },
             marks_window = new { type = "string", description = "Window whose elements get marked when capturing a monitor/region (default: window, else the foreground window)." },
-            max_marks = new { type = "integer", description = "Cap on marked elements; the largest ones are kept (default 120)." }
+            max_marks = new { type = "integer", description = "Cap on marked elements; the largest ones are kept (default 120)." },
+            format = ScreenshotTools.FormatSchema
         }
     };
 
     public override async Task<McpToolResult> ExecuteAsync(JsonElement? arguments, ToolContext ctx)
     {
+        var requestedFormat = GetStringArgument(arguments, "format");
         var maxEdge = GetIntArgument(arguments, "max_edge", _s.Config.MaxScreenshotEdge);
         if (maxEdge < 16) maxEdge = _s.Config.MaxScreenshotEdge;
         var wantMarks = GetBoolArgument(arguments, "marks");
@@ -192,8 +220,11 @@ public sealed class ScreenshotTool : ToolBase
         var capturedTick = Environment.TickCount64;
         Rectangle? windowRect = null;
         var game = false;
-        byte[] thumbnail;
+        string format;
+        byte[]? thumbnail = null;
         LumaGrid? luma = null;
+        FrameInfo? frameInfo = null;
+        string? fallback = null;
         ScreenCapture.Captured captured;
         var timing = new StageTiming();
         if (windowSpec != null)
@@ -201,27 +232,43 @@ public sealed class ScreenshotTool : ToolBase
             window = _s.Session.ResolveWindow(windowSpec);
             ctx.Gate.EnsureView(window);
             ctx.TargetApp = window.ProcessName;
-            // Game windows (config gameProfiles) are copied from the screen while they are in front:
-            // PrintWindow returns blank or stale frames for OpenGL/DirectX surfaces. Null = not a game window
-            // (or not in front), so every other window keeps the PrintWindow path.
+            var profile = _s.Config.MatchGame(window);
+            game = profile != null;
+            format = ImageOps.ResolveFormat(requestedFormat, game, _s.Config.GameImageFormat);
             var captureStart = Stopwatch.GetTimestamp();
-            captured = GameCapture.TryClientArea(_s.Config, window) ?? ScreenCapture.Window(window);
-            timing.CaptureMs = StageTiming.Since(captureStart);
+            if (profile != null)
+            {
+                // Game windows (config gameProfiles): frames of the window itself, scaled to max_edge as they are
+                // read, client area only; falls back to a screen copy and the ordinary window capture.
+                var shot = GameCapture.Capture(profile, _s.GameFrames, window, new GameCapture.Request(maxEdge, null, ctx.FrameAfter), ctx.Cancel);
+                captured = shot.Captured;
+                frameInfo = shot.Frame;
+                fallback = shot.Fallback;
+                ScreenshotTools.Note(timing, shot, captureStart);
+            }
+            else
+            {
+                captured = ScreenCapture.Window(window);
+                timing.CaptureMs = StageTiming.Since(captureStart);
+            }
             physical = captured.Physical;
             monitorId = Monitors.ForWindow(window.Hwnd)?.Id ?? 0;
             frameWindow = window.Handle;
-            game = _s.Config.MatchGame(window) != null;
             windowRect = TargetResolver.WindowRect(window.Hwnd);
-            thumbnail = ImageOps.Thumbnail(captured.Bitmap);
-            if (!game) luma = ImageOps.QuarterLuma(captured.Bitmap);
-            if (captured.Method is ("bitblt-fallback" or GameCapture.Method) && !_s.Config.IsBlockedAppsAllowed)
+            if (!game)
             {
-                // PrintWindow failed, so the pixels are a screen copy that may show overlapping blocked apps.
+                thumbnail = ImageOps.Thumbnail(captured.Bitmap);
+                luma = ImageOps.QuarterLuma(captured.Bitmap);
+            }
+            if (captured.Method is ("bitblt-fallback" or GameCapture.ScreenClientMethod) && !_s.Config.IsBlockedAppsAllowed)
+            {
+                // The pixels are a screen copy that may show overlapping blocked apps.
                 redacted = ScreenshotTools.RedactBlocked(_s, captured.Bitmap, captured.Physical);
             }
         }
         else
         {
+            format = ImageOps.ResolveFormat(requestedFormat, false, _s.Config.GameImageFormat);
             // Monitor or region capture: the pixels show whatever is on screen, so gate the foreground
             // window (when there is one) and black out blocked apps.
             var fg = _s.Session.ForegroundWindow();
@@ -291,14 +338,16 @@ public sealed class ScreenshotTool : ToolBase
         }
 
         var scaleStart = Stopwatch.GetTimestamp();
-        var (image, scale) = ImageOps.FitLongEdge(captured.Bitmap, maxEdge);
-        timing.ScaleMs = StageTiming.Since(scaleStart);
+        // A game frame arrives already scaled to max_edge; anything else is scaled here.
+        var (image, _) = ImageOps.FitLongEdge(captured.Bitmap, maxEdge);
+        var scale = (double)image.Width / physical.Width;
+        timing.ScaleMs = (timing.ScaleMs ?? 0) + StageTiming.Since(scaleStart);
         timing.Method = captured.Method;
         var frame = new ImageFrame(_s.Frames.NextId("screenshot"), "screenshot", physical, image.Width, image.Height,
             scale, monitorId, frameWindow, DateTime.UtcNow)
         {
             CreatedTick = capturedTick, WindowRect = windowRect, Thumbnail = thumbnail, Luma = luma, Game = game,
-            RenderedByWindow = captured.Method == ScreenCapture.WindowMethod
+            RenderedByWindow = captured.Method is ScreenCapture.WindowMethod or GameCapture.WgcMethod
         };
         try
         {
@@ -315,11 +364,12 @@ public sealed class ScreenshotTool : ToolBase
             }
 
             var encodeStart = Stopwatch.GetTimestamp();
-            var png = ImageOps.ToPng(image);
+            var encoded = ImageOps.Encode(image, format, _s.Config.JpegQuality);
             timing.EncodeMs = StageTiming.Since(encodeStart);
-            timing.ImageBytes = png.Length;
+            timing.ImageBytes = encoded.Length;
+            timing.Format = format;
             ctx.Timing = timing;
-            ctx.ScreenshotSha256 = ImageOps.Sha256Hex(png);
+            ctx.ScreenshotSha256 = ImageOps.Sha256Hex(encoded);
             _s.Frames.Add(frame);
             return JsonImageResult(new
             {
@@ -328,9 +378,11 @@ public sealed class ScreenshotTool : ToolBase
                 window = frameWindow != null ? window?.ToJson() : null,
                 monitor = monitorId,
                 method = captured.Method,
+                frame = ScreenshotTools.Describe(frameInfo),
+                fallback,
                 marks = wantMarks ? new { count = map?.Count ?? 0, image_id = frame.Id, map = map ?? new Dictionary<int, string>() } : null,
                 redacted = redacted.Count > 0 ? redacted : null
-            }, png);
+            }, encoded, ImageOps.MimeType(format));
         }
         finally
         {
@@ -411,7 +463,8 @@ public sealed class ZoomTool : ToolBase
         "(default: the latest screenshot or zoom - zooming a zoom is allowed), or ref/mark to zoom to that element's live " +
         "bounds plus padding physical px (default 12). scale \"auto\" (default) magnifies so the crop's long edge becomes " +
         "min(max_edge, 4x its physical size); pass a number for a fixed scale. marks=true numbers the interactive elements " +
-        "inside the crop. Returns a PNG whose image_id you use for subsequent x,y coordinates.";
+        "inside the crop. Returns an image (JPEG for game windows unless format=\"png\") whose image_id you use for " +
+        "subsequent x,y coordinates.";
 
     public override object InputSchema => new
     {
@@ -429,7 +482,8 @@ public sealed class ZoomTool : ToolBase
             scale = new { description = "\"auto\" (default) or a fixed scale factor (image px per physical px)." },
             max_edge = new { type = "integer", description = "Long-edge cap for scale=\"auto\" (default 1568)." },
             marks = new { type = "boolean", description = "Number interactive elements inside the crop." },
-            max_marks = new { type = "integer", description = "Cap on marked elements (default 120)." }
+            max_marks = new { type = "integer", description = "Cap on marked elements (default 120)." },
+            format = ScreenshotTools.FormatSchema
         }
     };
 
@@ -508,15 +562,28 @@ public sealed class ZoomTool : ToolBase
 
         List<object> redacted = new();
         var capturedTick = Environment.TickCount64;
-        var game = sourceWindow != null && _s.Config.MatchGame(sourceWindow) != null;
-        byte[] thumbnail;
+        var profile = sourceWindow != null ? _s.Config.MatchGame(sourceWindow) : null;
+        var game = profile != null;
+        var format = ImageOps.ResolveFormat(GetStringArgument(arguments, "format"), game, _s.Config.GameImageFormat);
+        byte[]? thumbnail = null;
         LumaGrid? luma = null;
         ScreenCapture.Captured captured;
         var timing = new StageTiming();
         var captureStart = Stopwatch.GetTimestamp();
-        if (sourceWindow != null)
+        if (sourceWindow != null && profile != null)
         {
-            var whole = GameCapture.TryClientArea(_s.Config, sourceWindow) ?? ScreenCapture.Window(sourceWindow);
+            // A game window is captured again the way its screenshots are, cropped to the zoom region at physical size.
+            var shot = GameCapture.Capture(profile, _s.GameFrames, sourceWindow, new GameCapture.Request(0, physical, null), ctx.Cancel);
+            captured = shot.Captured;
+            ScreenshotTools.Note(timing, shot, captureStart);
+            if (captured.Method is ("bitblt-fallback" or GameCapture.ScreenClientMethod) && !_s.Config.IsBlockedAppsAllowed)
+            {
+                redacted = ScreenshotTools.RedactBlocked(_s, captured.Bitmap, captured.Physical);
+            }
+        }
+        else if (sourceWindow != null)
+        {
+            var whole = ScreenCapture.Window(sourceWindow);
             try
             {
                 captured = ScreenCapture.Crop(whole, physical);
@@ -528,8 +595,8 @@ public sealed class ZoomTool : ToolBase
             timing.CaptureMs = StageTiming.Since(captureStart);
             // The crop covers exactly the zoom frame's physical rectangle, so its copy is that rectangle's.
             thumbnail = ImageOps.Thumbnail(captured.Bitmap);
-            if (!game) luma = ImageOps.QuarterLuma(captured.Bitmap);
-            if (captured.Method is ("bitblt-fallback" or GameCapture.Method) && !_s.Config.IsBlockedAppsAllowed)
+            luma = ImageOps.QuarterLuma(captured.Bitmap);
+            if (captured.Method is "bitblt-fallback" && !_s.Config.IsBlockedAppsAllowed)
             {
                 // PrintWindow failed, so the pixels are a screen copy that may show overlapping blocked apps.
                 redacted = ScreenshotTools.RedactBlocked(_s, captured.Bitmap, captured.Physical);
@@ -562,7 +629,7 @@ public sealed class ZoomTool : ToolBase
         var scaledH = Math.Max(1, (int)Math.Round(captured.Bitmap.Height * scale));
         if (Math.Max(scaledW, scaledH) > MaxZoomEdge)
         {
-            captured.Bitmap.Dispose();
+            ScreenshotTools.DisposeCaptured(null, captured);
             throw new ToolException("bad_request",
                 $"scale {scale:0.###} would produce a {scaledW}x{scaledH} image (max edge {MaxZoomEdge}).",
                 "Use a smaller scale, or rely on scale=\"auto\".");
@@ -570,7 +637,7 @@ public sealed class ZoomTool : ToolBase
 
         var scaleStart = Stopwatch.GetTimestamp();
         var (image, appliedScale) = ImageOps.ScaleTo(captured.Bitmap, scale);
-        timing.ScaleMs = StageTiming.Since(scaleStart);
+        timing.ScaleMs = (timing.ScaleMs ?? 0) + StageTiming.Since(scaleStart);
         timing.Method = captured.Method;
         var zoomFrame = new ImageFrame(_s.Frames.NextId("zoom"), "zoom", captured.Physical, image.Width, image.Height,
             appliedScale, Monitors.For(captured.Physical)?.Id ?? 0,
@@ -581,7 +648,7 @@ public sealed class ZoomTool : ToolBase
             Thumbnail = thumbnail,
             Luma = luma,
             Game = game,
-            RenderedByWindow = captured.Method == ScreenCapture.WindowMethod
+            RenderedByWindow = captured.Method is ScreenCapture.WindowMethod or GameCapture.WgcMethod
         };
         try
         {
@@ -602,11 +669,12 @@ public sealed class ZoomTool : ToolBase
             }
 
             var encodeStart = Stopwatch.GetTimestamp();
-            var png = ImageOps.ToPng(image);
+            var encoded = ImageOps.Encode(image, format, _s.Config.JpegQuality);
             timing.EncodeMs = StageTiming.Since(encodeStart);
-            timing.ImageBytes = png.Length;
+            timing.ImageBytes = encoded.Length;
+            timing.Format = format;
             ctx.Timing = timing;
-            ctx.ScreenshotSha256 = ImageOps.Sha256Hex(png);
+            ctx.ScreenshotSha256 = ImageOps.Sha256Hex(encoded);
             _s.Frames.Add(zoomFrame);
             return JsonImageResult(new
             {
@@ -614,9 +682,10 @@ public sealed class ZoomTool : ToolBase
                 image = zoomFrame.Mapping,
                 source_image_id = frame.Id,
                 region_physical = new { x = captured.Physical.X, y = captured.Physical.Y, width = captured.Physical.Width, height = captured.Physical.Height },
+                method = game ? captured.Method : null,
                 marks = map == null ? null : new { count = map.Count, image_id = zoomFrame.Id, map },
                 redacted = redacted.Count > 0 ? redacted : null
-            }, png);
+            }, encoded, ImageOps.MimeType(format));
         }
         finally
         {

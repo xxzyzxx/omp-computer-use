@@ -15,7 +15,14 @@ public static class ScreenCapture
     /// <summary>Optional scope entered around every capture (used by the overlay to hide while pixels are read).</summary>
     public static Func<IDisposable>? CaptureScope { get; set; }
 
-    public sealed record Captured(Bitmap Bitmap, Rectangle Physical, string Method);
+    public sealed record Captured(Bitmap Bitmap, Rectangle Physical, string Method)
+    {
+        /// <summary>
+        /// Owner of the memory <see cref="Bitmap"/>'s pixels live in when it does not own them (a game frame drawn
+        /// into a buffer the frame source reuses); disposed after the bitmap to hand the buffer back.
+        /// </summary>
+        public IDisposable? Owner { get; init; }
+    }
 
     /// <summary>Capture method of pixels drawn by the window itself (PrintWindow): they show it even where it is covered.</summary>
     public const string WindowMethod = "printwindow";

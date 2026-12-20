@@ -5,8 +5,15 @@
     watchdog, the kill switch and the user-input monitor. No MCP layer and no UI Automation, so every executable
     that sees and drives windows shares this one copy (see DESIGN.md, "Two projects").
   -->
+  <!--
+    The Windows-versioned target framework brings the WinRT projection (Windows.Graphics.Capture) through CsWinRT;
+    22621 is the first SDK whose projection has GraphicsCaptureSession.IsBorderRequired. The declared minimum OS
+    stays where net8.0-windows put it (Windows 7.0): the capture is used only after a version check and
+    GraphicsCaptureSession.IsSupported(). Every project that references this one needs the same target framework.
+  -->
   <PropertyGroup>
-    <TargetFramework>net8.0-windows</TargetFramework>
+    <TargetFramework>net8.0-windows10.0.22621.0</TargetFramework>
+    <SupportedOSPlatformVersion>7.0</SupportedOSPlatformVersion>
     <ImplicitUsings>enable</ImplicitUsings>
     <Nullable>enable</Nullable>
     <UseWindowsForms>true</UseWindowsForms>

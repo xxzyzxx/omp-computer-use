@@ -334,6 +334,9 @@ public sealed class SafetyGate
         State.ExplicitResume();
     }
 
+    /// <summary>Raised by <see cref="KillSwitch"/> after held input is released (Program stops the game capture sessions).</summary>
+    public event Action? KillSwitchEngaged;
+
     /// <summary>
     /// Kill switch: abort everything in flight, release held input, revoke control grants, drop the control lock
     /// and tell the harness. Safe to call from any thread, including the hotkey message loop.
@@ -348,6 +351,14 @@ public sealed class SafetyGate
         catch (Exception ex)
         {
             Console.Error.WriteLine($"held input release failed: {ex.Message}");
+        }
+        try
+        {
+            KillSwitchEngaged?.Invoke();
+        }
+        catch (Exception ex)
+        {
+            Console.Error.WriteLine($"kill switch cleanup failed: {ex.Message}");
         }
         var revoked = State.RevokeControlGrants();
         State.ReleaseControl();

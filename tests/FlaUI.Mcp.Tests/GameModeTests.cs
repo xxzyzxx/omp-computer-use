@@ -70,7 +70,7 @@ public class GameModeTests
         var match = config.MatchGame("javaw.exe", "Minecraft 1.20.1", "GLFW30");
         Assert.NotNull(match);
         Assert.Equal("minecraft", match!.DisplayName);
-        Assert.Equal("screen", match.Capture);
+        Assert.Equal("wgc", match.Capture);
         Assert.True(match.IgnoreMouseMoveYield);
         Assert.True(config.IsOverlaySuppressedFor("javaw.exe"));
         Assert.False(config.IsOverlaySuppressedFor("notepad.exe"));

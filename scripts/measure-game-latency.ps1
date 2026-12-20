@@ -1,8 +1,10 @@
-# measure-game-latency.ps1 — game-loop latency of game mode against GameTestApp, printed as one Markdown table.
+# measure-game-latency.ps1 — game-loop latency of game mode against GameTestApp, printed as Markdown tables.
 # Builds the solution (incrementally), then runs the integration test GameLatencyMeasurements (trait
 # Category=Latency, skipped unless this script names its output file): at GameTestApp's default window size and
-# borderless full screen on the primary monitor, the stages of a game screenshot and its tool-call time, frame
-# age, input to state, input to pixel, and the windows_game_input + screenshot loop in-process and over stdio.
+# borderless full screen on the primary monitor, with the flat scene and the detailed one (--detail), drawn with
+# OpenGL, plus borderless full screen through a Direct3D 11 flip-model swap chain (--dxgi): the stages of a game
+# screenshot (JPEG and PNG) and its tool-call time, frame age, input to state, input to pixel, and the
+# windows_game_input + screenshot loop in-process (with its breakdown) and over stdio.
 # Needs an interactive desktop: the game window comes to the front and keys are sent to it.
 # Usage: ./scripts/measure-game-latency.ps1 [-Configuration Debug|Release]
 
@@ -34,7 +36,7 @@ if ($build.ExitCode -ne 0) {
 $output = Join-Path ([IO.Path]::GetTempPath()) ("game-latency-" + [Guid]::NewGuid().ToString("N") + ".md")
 $env:GAME_LATENCY_OUT = $output
 try {
-    Write-Host "=== Measuring (about two minutes; leave the mouse and keyboard alone) ==="
+    Write-Host "=== Measuring (about five minutes; leave the mouse and keyboard alone) ==="
     $run = Invoke-Dotnet test $integrationTests --no-build --nologo -c $Configuration --filter "Category=Latency"
     if ($run.ExitCode -ne 0 -or -not (Test-Path $output)) {
         Write-Host ($run.Output -join [Environment]::NewLine)

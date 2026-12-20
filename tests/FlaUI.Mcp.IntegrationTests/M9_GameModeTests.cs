@@ -1,8 +1,10 @@
 using System.Diagnostics;
 using System.Drawing;
 using System.Runtime.InteropServices;
+using System.Text.Json.Nodes;
 using GameTestApp;
 using PlaywrightWindows.Mcp.Core;
+using Xunit.Abstractions;
 
 namespace FlaUI.Mcp.IntegrationTests;
 
@@ -21,12 +23,19 @@ public class M9_GameModeTests
         SlotUp = GameStateBlock.KeySlot(0x48, true), SlotNumpad8 = GameStateBlock.KeySlot(0x48, false);
 
     private readonly TestAppFixture _f;
+    private readonly ITestOutputHelper _output;
 
-    public M9_GameModeTests(TestAppFixture fixture) => _f = fixture;
+    public M9_GameModeTests(TestAppFixture fixture, ITestOutputHelper output)
+    {
+        _f = fixture;
+        _output = output;
+    }
 
     [DllImport("user32.dll")] private static extern short GetAsyncKeyState(int vKey);
     [DllImport("user32.dll")] private static extern bool SetCursorPos(int x, int y);
     [DllImport("user32.dll")] private static extern bool GetWindowRect(IntPtr hwnd, out RECT rect);
+    [DllImport("user32.dll")] private static extern IntPtr WindowFromPoint(Point point);
+    [DllImport("user32.dll")] private static extern IntPtr GetAncestor(IntPtr hwnd, uint flags);
 
     [StructLayout(LayoutKind.Sequential)]
     private struct RECT
@@ -86,7 +95,7 @@ public class M9_GameModeTests
             Assert.Equal(game.Process.Id, entry["pid"]!.GetValue<int>());
             Assert.True(entry["foreground"]!.GetValue<bool>());
             Assert.True(entry["responding"]!.GetValue<bool>());
-            Assert.Equal("screen", entry["capture"]!.GetValue<string>());
+            Assert.Equal("wgc", entry["capture"]!.GetValue<string>());
             Assert.Equal(1280, entry["client"]!["width"]!.GetValue<int>());
             Assert.Equal(720, entry["client"]!["height"]!.GetValue<int>());
 
@@ -174,6 +183,7 @@ public class M9_GameModeTests
         {
             var shot = await _f.Call("windows_screenshot", new { window = handle });
             AssertOk(shot, "windows_screenshot");
+            Assert.Equal(GameCapture.WgcMethod, shot.Header!["method"]!.GetValue<string>());
             var image = shot.Header!["image"]!;
             var imageId = image["image_id"]!.GetValue<string>();
             var scale = image["scale"]!.GetValue<double>();
@@ -323,7 +333,7 @@ public class M9_GameModeTests
             var shot = await _f.Call("windows_screenshot", new { window = handle });
             var last = game.State.Read().FrameCounter;
             AssertOk(shot, "windows_screenshot");
-            Assert.Equal(GameCapture.Method, shot.Header!["method"]!.GetValue<string>());
+            Assert.Equal(GameCapture.WgcMethod, shot.Header!["method"]!.GetValue<string>());
             Assert.Equal(1280, shot.Header["image"]!["size"]!["width"]!.GetValue<int>());
             Assert.Equal(720, shot.Header["image"]!["size"]!["height"]!.GetValue<int>());
             var decoded = StripDecoder.Decode(shot.Png!);
@@ -408,5 +418,322 @@ public class M9_GameModeTests
                 McpServerProcess.KillById(watchdog);
             }
         }
+    }
+
+    // ----- Windows.Graphics.Capture (capture "wgc", the default) -----
+
+    private static (uint Frame, long TimeMs) Decoded(ToolCallResult result, string what)
+    {
+        Assert.NotNull(result.Png);
+        return StripDecoder.Decode(result.Png!) ?? throw new Xunit.Sdk.XunitException($"The strip of {what} did not decode.");
+    }
+
+    private static string FrameCase(ToolCallResult result) => result.Header!["frame"]!["case"]!.GetValue<string>();
+
+    private static bool IsJpeg(byte[] image) => image is [0xFF, 0xD8, 0xFF, ..];
+
+    private static bool IsPng(byte[] image) => image is [0x89, 0x50, 0x4E, 0x47, ..];
+
+    [Fact]
+    public async Task WgcScreenshot_ReportsTheFrame_DefaultsToJpegWhoseStripDecodes_AndFormatPngGivesPng()
+    {
+        var (game, handle) = await StartGameAsync();
+        using (game)
+        {
+            var first = game.State.Read().FrameCounter;
+            var shot = await _f.Call("windows_screenshot", new { window = handle });
+            AssertOk(shot, "windows_screenshot");
+            Assert.Equal(GameCapture.WgcMethod, shot.Header!["method"]!.GetValue<string>());
+            Assert.Null(shot.Header["fallback"]);
+            Assert.Equal(FrameCases.Newest, FrameCase(shot));
+            Assert.InRange(shot.Header["frame"]!["age_ms"]!.GetValue<double>(), 0, 250);
+            Assert.Equal("image/jpeg", shot.ImageMimeType);
+            Assert.True(IsJpeg(shot.Png!), "The default game image is not a JPEG.");
+            var decoded = Decoded(shot, "the JPEG screenshot");
+            Assert.True(decoded.Frame >= first - 2, $"The screenshot shows frame {decoded.Frame}; the game had drawn {first} before the call.");
+
+            var png = await _f.Call("windows_screenshot", new { window = handle, format = "png" });
+            AssertOk(png, "windows_screenshot format=png");
+            Assert.Equal("image/png", png.ImageMimeType);
+            Assert.True(IsPng(png.Png!), "format=png did not return a PNG.");
+            Assert.True(Decoded(png, "the PNG screenshot").Frame >= decoded.Frame, "The PNG screenshot shows an earlier frame.");
+
+            // A zoom of a game frame captures the window again and defaults to JPEG too.
+            var zoom = await _f.Call("windows_zoom", new { x = 0, y = 0, width = 400, height = 200, image_id = png.Header!["image"]!["image_id"]!.GetValue<string>() });
+            AssertOk(zoom, "windows_zoom");
+            Assert.Equal(GameCapture.WgcMethod, zoom.Header!["method"]!.GetValue<string>());
+            Assert.Equal("image/jpeg", zoom.ImageMimeType);
+        }
+    }
+
+    [Fact]
+    public async Task CoveredGame_IsStillCaptured_WhileInputStillNeedsTheForeground()
+    {
+        var winForms = _f.FunctionalSession.ResolveWindow(_f.WinFormsHandle);
+        var position = new Point(winForms.Bounds.X + 150, winForms.Bounds.Y + 200);
+        var (game, handle) = await StartGameAsync("--size", "640x360", "--pos", $"{position.X},{position.Y}");
+        using (game)
+        {
+            try
+            {
+                AssertOk(await _f.Call("windows_focus", new { window = _f.WinFormsHandle }), "windows_focus WinForms");
+                var (behind, _) = await game.State.WaitAsync(s => s.Foreground == 0, 2000);
+                Assert.True(behind, "The game stayed in front.");
+                var client = GameCapture.ClientRectOnScreen(game.Hwnd)!.Value;
+                var centre = new Point(client.X + client.Width / 2, client.Y + client.Height / 4);
+                Assert.True(TopWindowIs(winForms.Hwnd, centre), $"Precondition: the WinForms window does not cover the game at {centre}.");
+
+                var first = await _f.Call("windows_screenshot", new { window = handle });
+                AssertOk(first, "windows_screenshot of the covered game");
+                Assert.Equal(GameCapture.WgcMethod, first.Header!["method"]!.GetValue<string>());
+                var a = Decoded(first, "the covered game");
+                await Task.Delay(150);
+                var second = await _f.Call("windows_screenshot", new { window = handle });
+                var b = Decoded(second, "the covered game, again");
+                Assert.True(b.Frame > a.Frame, $"The covered game's frames did not advance ({a.Frame} -> {b.Frame}).");
+                Assert.Equal(0, game.State.Read().Foreground);
+
+                // Input is refused without a control grant, and nothing reaches the game...
+                var before = game.State.Read();
+                var refused = await _f.Call("windows_game_input", new { window = handle, events = new object[] { new { @do = "key", key = "w" } } }, safety: true);
+                Assert.True(refused.IsError, $"Expected a refusal: {refused.RawText}");
+                Assert.Equal("access_denied", refused.Header?["code"]?.GetValue<string>());
+                await Task.Delay(100);
+                Assert.Equal(before.Downs(SlotW), game.State.Read().Downs(SlotW));
+                Assert.Equal(0, game.State.Read().Foreground);
+
+                // ...and with one, the game is brought to the front first, as before.
+                AssertOk(await GameInputAsync(handle, new object[] { new { @do = "key", key = "w" } }), "key w on the covered game");
+                var (seen, after) = await game.State.WaitAsync(s => s.Ups(SlotW) == before.Ups(SlotW) + 1, 1000);
+                Assert.True(seen, "W never arrived.");
+                Assert.Equal(1, after.Foreground);
+            }
+            finally
+            {
+                GameInput.ReleaseAll();
+            }
+        }
+    }
+
+    /// <summary>True when the top-level window at physical <paramref name="point"/> is <paramref name="hwnd"/>.</summary>
+    private static bool TopWindowIs(IntPtr hwnd, Point point)
+    {
+        var hit = WindowFromPoint(point);
+        return hit != IntPtr.Zero && GetAncestor(hit, 2 /* GA_ROOT */) == hwnd;
+    }
+
+    [Fact]
+    public async Task ScreenshotTrue_IsTheFirstFrameAfterTheSequence_AndOnAFrozenGameTheNewestAfterTheWait()
+    {
+        var (game, handle) = await StartGameAsync();
+        using (game)
+        {
+            // The session is running: its newest frame at the end of a sequence predates the sequence.
+            AssertOk(await _f.Call("windows_screenshot", new { window = handle }), "windows_screenshot");
+            for (var i = 0; i < 10; i++)
+            {
+                var result = await GameInputAsync(handle, new object[]
+                {
+                    new { @do = "key", key = "w", hold_ms = 50 }, new { @do = "mouse_move", dx = 5, dy = 0 }
+                }, screenshot: true);
+                AssertOk(result, "game input with screenshot");
+                var state = game.State.Read();
+                var image = ImageHeader(result);
+                Assert.Equal(GameCapture.WgcMethod, image["method"]!.GetValue<string>());
+                Assert.Equal(FrameCases.AfterInput, image["frame"]!["case"]!.GetValue<string>());
+                var decoded = Decoded(result, $"screenshot {i}");
+                Assert.True(decoded.Frame > state.LastInputFrame,
+                    $"Screenshot {i} shows frame {decoded.Frame}; the last event arrived after frame {state.LastInputFrame}.");
+            }
+        }
+
+        var (frozen, frozenHandle) = await StartGameAsync("--freeze-after", "30");
+        using (frozen)
+        {
+            var (still, _) = await frozen.State.WaitAsync(s => s.FrameCounter == 30, 3000);
+            Assert.True(still, "The game did not stop at frame 30.");
+            AssertOk(await _f.Call("windows_screenshot", new { window = frozenHandle }), "windows_screenshot of the frozen game");
+            var sw = Stopwatch.StartNew();
+            var result = await GameInputAsync(frozenHandle, new object[] { new { @do = "key", key = "w", hold_ms = 20 } }, screenshot: true);
+            sw.Stop();
+            AssertOk(result, "game input with screenshot on the frozen game");
+            var image = ImageHeader(result);
+            Assert.Equal(FrameCases.NewestAfterWait, image["frame"]!["case"]!.GetValue<string>());
+            Assert.True(image["frame"]!["age_ms"]!.GetValue<double>() >= FrameRequest.WaitMs, $"The frozen frame is reported {image["frame"]!["age_ms"]} ms old.");
+            Assert.True(sw.ElapsedMilliseconds >= FrameRequest.WaitMs, $"The call returned after {sw.ElapsedMilliseconds} ms, before the {FrameRequest.WaitMs} ms wait.");
+            Assert.Equal(30u, Decoded(result, "the frozen game").Frame);
+        }
+    }
+
+    /// <summary>The header of the screenshot a windows_game_input screenshot=true appended (its second text block).</summary>
+    private static JsonNode ImageHeader(ToolCallResult result) => JsonNode.Parse(result.Texts[1])!;
+
+    [Fact]
+    public async Task CaptureScreen_StillCopiesTheScreen_AndAFailingFrameSourceFallsBackAndSaysSo()
+    {
+        var (game, handle) = await StartGameAsync();
+        using (game)
+        {
+            var screenProfile = TestAppFixture.GameProfile();
+            screenProfile.Capture = GameCapture.ScreenProfile;
+            var (screen, _) = _f.GameGraph(screenProfile, _f.GameFrames);
+            var copy = await _f.Call("windows_screenshot", new { window = handle }, screen);
+            AssertOk(copy, "windows_screenshot with capture screen");
+            Assert.Equal(GameCapture.ScreenClientMethod, copy.Header!["method"]!.GetValue<string>());
+            Assert.Null(copy.Header["fallback"]);
+            Assert.Null(copy.Header["frame"]);
+            Decoded(copy, "the screen copy");
+
+            using var failing = new FailingFrameSource();
+            var (fallback, audit) = _f.GameGraph(TestAppFixture.GameProfile(), failing);
+            var inFront = await _f.Call("windows_screenshot", new { window = handle }, fallback);
+            AssertOk(inFront, "windows_screenshot with a failing frame source");
+            Assert.Equal(GameCapture.ScreenClientMethod, inFront.Header!["method"]!.GetValue<string>());
+            Assert.Contains(FailingFrameSource.Reason, inFront.Header["fallback"]!.GetValue<string>());
+            Decoded(inFront, "the fallback screen copy");
+
+            AssertOk(await _f.Call("windows_focus", new { window = _f.WinFormsHandle }), "windows_focus WinForms");
+            Assert.True((await game.State.WaitAsync(s => s.Foreground == 0, 2000)).Met, "The game stayed in front.");
+            var behind = await _f.Call("windows_screenshot", new { window = handle }, fallback);
+            AssertOk(behind, "windows_screenshot with a failing frame source, game behind");
+            Assert.Equal(ScreenCapture.WindowMethod, behind.Header!["method"]!.GetValue<string>());
+            var reason = behind.Header["fallback"]!.GetValue<string>();
+            Assert.Contains(FailingFrameSource.Reason, reason);
+            Assert.Contains("not in front", reason);
+
+            var timings = _f.AuditRecords(audit).Where(r => (string?)r["tool"] == "windows_screenshot").Select(r => r["timing"]!).ToList();
+            Assert.Equal(2, timings.Count);
+            Assert.All(timings, t => Assert.Contains(FailingFrameSource.Reason, (string)t["fallback"]!));
+            Assert.Equal(new[] { GameCapture.ScreenClientMethod, ScreenCapture.WindowMethod }, timings.Select(t => (string)t["method"]!));
+        }
+    }
+
+    /// <summary>
+    /// The game presents through a Direct3D 11 flip-model swap chain here, as current Direct3D games do. The OpenGL
+    /// variant cannot be captured in borderless full screen on the development machine by any capture API (see
+    /// DESIGN.md, "Capture: which path for which window"), so it is not a test of the capture.
+    /// </summary>
+    [Fact]
+    public async Task BorderlessFullScreen_WgcFramesAdvance_AndScreenshotTrueIsNewerThanTheLastEvent()
+    {
+        var (game, handle) = await StartGameAsync("--dxgi", "--fullscreen", "1");
+        using (game)
+        {
+            var primary = Monitors.Primary()!;
+            Assert.Equal(primary.Bounds, GameCapture.ClientRectOnScreen(game.Hwnd));
+            uint previous = 0;
+            for (var i = 0; i < 4; i++)
+            {
+                var shot = await _f.Call("windows_screenshot", new { window = handle });
+                AssertOk(shot, $"full-screen screenshot {i}");
+                Assert.Equal(GameCapture.WgcMethod, shot.Header!["method"]!.GetValue<string>());
+                var decoded = Decoded(shot, $"full-screen screenshot {i}");
+                Assert.True(decoded.Frame > previous, $"Full-screen screenshot {i} shows frame {decoded.Frame}, not later than {previous}.");
+                Assert.True(game.State.Read().FrameCounter - decoded.Frame <= 10,
+                    $"Full-screen screenshot {i} shows frame {decoded.Frame}; the game is at {game.State.Read().FrameCounter}.");
+                previous = decoded.Frame;
+                await Task.Delay(100);
+            }
+
+            for (var i = 0; i < 5; i++)
+            {
+                var result = await GameInputAsync(handle, new object[] { new { @do = "key", key = "w", hold_ms = 50 } }, screenshot: true);
+                AssertOk(result, "full-screen game input with screenshot");
+                var state = game.State.Read();
+                Assert.Equal(FrameCases.AfterInput, ImageHeader(result)["frame"]!["case"]!.GetValue<string>());
+                var after = Decoded(result, $"full-screen screenshot {i} after input");
+                Assert.True(after.Frame > state.LastInputFrame, $"Screenshot {i} shows frame {after.Frame}; the last event arrived after frame {state.LastInputFrame}.");
+            }
+        }
+    }
+
+    [Fact]
+    public async Task CaptureSessions_StopWhenIdle_OnTheKillSwitch_AndWhenTheWindowCloses_WithoutLeaking()
+    {
+        var (game, handle) = await StartGameAsync();
+        using (game)
+        {
+            async Task Screenshots(int count)
+            {
+                for (var i = 0; i < count; i++)
+                {
+                    var shot = await _f.Call("windows_screenshot", new { window = handle });
+                    AssertOk(shot, $"windows_screenshot {i}");
+                    Assert.Equal(GameCapture.WgcMethod, shot.Header!["method"]!.GetValue<string>());
+                }
+            }
+
+            async Task WaitForNoSession(int timeoutMs, string when)
+            {
+                var sw = Stopwatch.StartNew();
+                while (_f.GameFrames.ActiveSessions > 0 && sw.ElapsedMilliseconds < timeoutMs) await Task.Delay(50);
+                Assert.True(_f.GameFrames.ActiveSessions == 0, $"A capture session is still running {when}.");
+            }
+
+            // Warm-up: the first session loads the graphics driver and the encoders; that is not a leak.
+            await Screenshots(5);
+            await WaitForNoSession(WgcFrameSource.IdleMs + 5000, "after the idle timeout (warm-up)");
+            var (handlesBefore, bytesBefore) = ProcessUse();
+
+            await Screenshots(50);
+            Assert.Equal(1, _f.GameFrames.ActiveSessions);
+            await WaitForNoSession(WgcFrameSource.IdleMs + 5000, "after the idle timeout");
+            var (handlesAfter, bytesAfter) = ProcessUse();
+            _output.WriteLine($"Handles {handlesBefore} -> {handlesAfter} ({handlesAfter - handlesBefore:+0;-0;0}); private bytes {bytesBefore:N0} -> {bytesAfter:N0} ({bytesAfter - bytesBefore:+#,0;-#,0;0}).");
+            Assert.True(handlesAfter - handlesBefore <= LeakHandleTolerance,
+                $"Handles: {handlesBefore} before 50 screenshots, {handlesAfter} after the session stopped (tolerance {LeakHandleTolerance}).");
+            Assert.True(bytesAfter - bytesBefore <= LeakBytesTolerance,
+                $"Private bytes: {bytesBefore:N0} before 50 screenshots, {bytesAfter:N0} after the session stopped (tolerance {LeakBytesTolerance:N0}).");
+
+            await Screenshots(1);
+            Assert.Equal(1, _f.GameFrames.ActiveSessions);
+            try
+            {
+                _f.SafetyGateInstance.KillSwitch("test");
+                Assert.Equal(0, _f.GameFrames.ActiveSessions);
+            }
+            finally
+            {
+                _f.SafetyState.ClearAbortIfStale(0);
+            }
+
+            await Screenshots(1);
+            Assert.Equal(1, _f.GameFrames.ActiveSessions);
+            Assert.True(game.Close(), "The game did not exit on WM_CLOSE.");
+            await WaitForNoSession(2000, "after the window closed");
+        }
+    }
+
+    /// <summary>Leak tolerances over 50 screenshots: a leak of one handle or of one 1280x720 output buffer per screenshot exceeds them.</summary>
+    private const int LeakHandleTolerance = 25;
+    private const long LeakBytesTolerance = 32L * 1024 * 1024;
+
+    private static (int Handles, long PrivateBytes) ProcessUse()
+    {
+        GC.Collect();
+        GC.WaitForPendingFinalizers();
+        GC.Collect();
+        using var process = Process.GetCurrentProcess();
+        return (process.HandleCount, process.PrivateMemorySize64);
+    }
+}
+
+/// <summary>A game frame source whose every capture fails, to force the fallback path.</summary>
+internal sealed class FailingFrameSource : IGameFrameSource
+{
+    public const string Reason = "forced failure (test)";
+
+    public bool IsSupported => true;
+
+    public int ActiveSessions => 0;
+
+    public WindowFrame Capture(IntPtr hwnd, FrameRequest request, CancellationToken cancel) => throw new FrameSourceException(Reason);
+
+    public void StopAll()
+    {
+    }
+
+    public void Dispose()
+    {
     }
 }

@@ -244,6 +244,24 @@ internal static class Native
     [DllImport("user32.dll")] public static extern uint MapVirtualKeyW(uint uCode, uint uMapType);
     [DllImport("dwmapi.dll")] public static extern int DwmGetWindowAttribute(IntPtr hwnd, int dwAttribute, out RECT pvAttribute, int cbAttribute);
     [DllImport("dwmapi.dll")] public static extern int DwmGetWindowAttribute(IntPtr hwnd, int dwAttribute, out int pvAttribute, int cbAttribute);
+    [DllImport("dwmapi.dll")] private static extern unsafe int DwmGetCompositionTimingInfo(IntPtr hwnd, byte* timingInfo);
+
+    /// <summary>
+    /// The compositor's refresh period in QPC ticks (DWM_TIMING_INFO.qpcRefreshPeriod), or that of 60 Hz when DWM
+    /// does not say. DWM_TIMING_INFO is byte-packed and 292 bytes long; the period follows cbSize and rateRefresh.
+    /// </summary>
+    public static unsafe long CompositionRefreshPeriod()
+    {
+        const int size = 292, periodOffset = 12;
+        var info = stackalloc byte[size];
+        new Span<byte>(info, size).Clear();
+        *(uint*)info = size;
+        var fallback = System.Diagnostics.Stopwatch.Frequency / 60;
+        if (DwmGetCompositionTimingInfo(IntPtr.Zero, info) != 0) return fallback;
+        var period = *(long*)(info + periodOffset);
+        return period > 0 && period < System.Diagnostics.Stopwatch.Frequency / 10 ? period : fallback;
+    }
+
     [DllImport("kernel32.dll", SetLastError = true)] public static extern IntPtr OpenProcess(uint dwDesiredAccess, bool bInheritHandle, uint dwProcessId);
     [DllImport("kernel32.dll", SetLastError = true)] public static extern bool CloseHandle(IntPtr hObject);
     [DllImport("kernel32.dll")] public static extern IntPtr GetStdHandle(int nStdHandle);

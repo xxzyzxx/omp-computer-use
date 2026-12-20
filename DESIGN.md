@@ -3,16 +3,110 @@
 Decisions and deviations from the obvious implementation, with reasons. The tool
 surface and config keys are documented in the README; this file explains the *why*.
 
-## Capture: PrintWindow, not Windows.Graphics.Capture
+## Capture: which path for which window
 
-Window capture first uses `PrintWindow` with `PW_RENDERFULLCONTENT`, which can
+**Ordinary windows** use `PrintWindow` with `PW_RENDERFULLCONTENT`, which can
 capture an occluded window without focusing it. A failed or nearly black result
 falls back to a BitBlt of that window's visible screen rectangle, reported as
 `bitblt-fallback`. The fallback can include other windows covering the target;
-blocked windows are therefore redacted in both screenshot and zoom paths.
-Windows.Graphics.Capture is not implemented: the current native path covers the
-Win32, WinForms, WPF and Chromium applications exercised here. DirectX-exclusive
-and capture-protected surfaces remain limits rather than promised support.
+blocked windows are therefore redacted in both screenshot and zoom paths. They do not
+use Windows.Graphics.Capture: the native path covers the Win32, WinForms, WPF and
+Chromium applications exercised here, and a capture session started for a window
+looked at every few seconds would cost more than the one `PrintWindow` call.
+DirectX-exclusive and capture-protected surfaces remain limits rather than promised
+support.
+
+**Game windows** (a `gameProfiles` match) are looked at many times a second, in a
+loop that waits on every picture, and their frames are what the loop acts on. The
+profile's `capture` picks the order, which always ends with the ordinary window
+capture; a method that cannot apply is skipped and the reason recorded:
+
+| `capture` | Tried in order | `method` |
+|---|---|---|
+| `"wgc"` (default) | Windows.Graphics.Capture; the client-area screen copy if the game is in front; the ordinary window capture | `wgc`, `screen-client`, `printwindow` / `bitblt-fallback` |
+| `"screen"` | the client-area screen copy if the game is in front; the ordinary window capture | `screen-client`, `printwindow` / `bitblt-fallback` |
+| `"printwindow"` | the ordinary window capture | `printwindow` / `bitblt-fallback` |
+
+`wgc` is skipped when the OS has no capture (before Windows 10 2004, or
+`GraphicsCaptureSession.IsSupported()` false) and on a minimized window, and left when
+the session cannot be created or no frame arrives within 250 ms. When the method used
+is not the profile's first, the result header and the audit `timing` carry `fallback`
+with every reason, so a slow or frozen screenshot can be traced to the path that took
+it.
+
+Why Windows.Graphics.Capture for games: it is the compositor's copy of that one window,
+so it works while another window covers the game and does not need the game in front
+(input still does); every frame carries the time it was composed (`SystemRelativeTime`,
+QPC based), so "the first frame after the input" is decidable; and the steady path is a
+GPU copy, not a GDI read of the screen.
+
+How it runs (`WgcFrameSource`, core library):
+
+- One session per game window, started by the first request: an item from
+  `IGraphicsCaptureItemInterop.CreateForWindow`, a free-threaded frame pool of two
+  B8G8R8A8 buffers on a Direct3D 11 device of its own, cursor capture off, the capture
+  border off (`IsBorderRequired = false`) on builds 20348 and later when Windows grants
+  it. While it runs, each arriving frame replaces the held one (its sequence number,
+  time and texture); no frame is copied until a request needs it.
+- A request copies only the needed region of the newest frame (client area or zoom
+  region) into a staging texture that is kept and grown, maps it and scales straight
+  from the mapped memory to the output size (`FrameScaler`: area averaging in 14-bit
+  fixed point, vectorised, bands in parallel) into an
+  output buffer that is reused until the image is encoded. No full-size bitmap; no
+  per-frame allocation on the steady path.
+- The crop is the client rectangle within the window's DWM extended frame bounds
+  (what the capture item covers), in physical pixels, so image pixels map onto the
+  viewport exactly as the screen copy's did and `mouse_to` / `ImageFrame` are unchanged.
+- The session stops, releasing its pool, textures and device, after 5 s without a
+  request, when its window is gone (checked every 500 ms; `GraphicsCaptureItem.Closed`
+  did not fire for the test target), on the kill switch (`SafetyGate.KillSwitchEngaged`)
+  and at shutdown.
+- The capture item of a window is kept for the window's lifetime and reused by later
+  sessions: on build 26300 every `CreateForWindow` call left one handle behind for good,
+  even when the item was disposed, which over a day of idle-stopped sessions is a leak.
+- Direct3D 11 is reached through hand-written COM vtable calls (`Direct3D11`: device
+  creation, the frame's DXGI surface, texture description, staging texture,
+  `CopySubresourceRegion`, `Map` / `Unmap`, about ten calls). The alternative,
+  Vortice.Direct3D11, would add five assemblies for the same ten calls.
+- The WinRT projection comes from the target framework
+  `net8.0-windows10.0.22621.0` on the core, the server and the tests (22621 is the
+  first SDK projection with `IsBorderRequired`). The declared minimum OS stays Windows
+  7.0 (`SupportedOSPlatformVersion`); the frame source is created only on Windows 10
+  2004 and later and used only where `IsSupported()` says so.
+
+"After the input" (`windows_game_input` with `screenshot: true`): the result is the
+first frame whose capture time is at least three display refresh periods (DWM's
+composition period, 16.7 ms at 60 Hz) after the sequence ended; if none arrives within
+250 ms, the newest frame. The header's `frame` reports `age_ms` (capture time to
+return) and `case`: `after_input`, `newest_after_wait`, or `newest` for a plain
+screenshot. The margin is a deviation from the literal "first frame after the end":
+`SystemRelativeTime` is the refresh the frame is composed for, which lies up to a
+refresh period ahead of its arrival, so a frame the game presented just before the last
+event can carry a time just after it. With a margin of two periods a flip-model
+full-screen frame from before the last event still came back in 2 of 5 runs; with
+three, in none of the runs since. A frame time can therefore read slightly in the
+future; `age_ms` is clamped at 0. A plain screenshot returns the newest frame, except
+that the first frame of a new session (in full screen it can be the picture from before
+the session started) is only taken after waiting 250 ms for a second one. The screen
+copy and the ordinary window capture have no frame times, so after input they keep the
+old settle: they capture no earlier than 120 ms after the sequence.
+
+Limits:
+
+- An OpenGL game in borderless full screen could not be captured by any method on the
+  development machine (RTX 5090, driver 32.0.16.2114): the window's capture showed only
+  its first frame, a capture of the monitor and the screen copy stayed frozen, and
+  Desktop Duplication lost access (`DXGI_ERROR_ACCESS_LOST`) after its first frame. The
+  driver hands the display to the GL context. The same test app presenting through a
+  Direct3D 11 flip-model swap chain is captured in borderless full screen, frame by
+  frame; M9 checks that. Workarounds: windowed mode, or the NVIDIA control panel's
+  "Vulkan/OpenGL present method: Prefer layered on DXGI swapchain".
+- Windows 10 before build 20348 cannot turn the capture border off; the OS draws a
+  yellow frame around the game while a session runs (not in the image), and the session
+  ends 5 s after the last screenshot.
+- Protected content (`SetWindowDisplayAffinity`, DRM video) comes back black.
+- A minimized window has no frames: `window_minimized`, as before.
+- Exclusive full screen is not supported.
 
 ## Settle samples reuse one buffer per probe
 
@@ -148,17 +242,14 @@ timeouts) also drains, and a 250 ms watchdog releases it when the game window st
 being the foreground window or after 60 s — a game that crashes mid-hold must not
 leave W down in the launcher.
 
-Capture is a screen copy of the client area while the game is in front. `PrintWindow`
-can return blank or stale frames for OpenGL/DirectX surfaces (it did not for the WGL
-test target, see "Game test target"), and its blank-detection
-fallback cannot see "stale". The compositor's output is right for windowed and
-maximized games. It is not right for an occluded game or exclusive fullscreen, and,
-measured with the test target, not for a borderless window covering its monitor
-either: DWM then lets the game flip its frames straight to the display and stops
-composing, so both the screen copy and `PrintWindow` keep returning the frame shown
-when the window went full screen (the strip stayed on frame 10 while the game drew
-400 more). Those cases need Windows.Graphics.Capture / Desktop Duplication, which is
-not implemented.
+Capture is Windows.Graphics.Capture of the game window by default, cropped to the
+client area, with the client-area screen copy and the ordinary window capture as
+fallbacks (see "Capture: which path for which window"). Game frames are JPEG unless a
+call asks for `format: "png"` (`gameImageFormat`, `jpegQuality`): a real game frame is
+noise to PNG, and on the detailed test scene JPEG was 5–10 times smaller and 10–20
+times faster to encode (see "Game-loop latency"). Game frames carry no freshness
+thumbnail: the `stale_image` gate already exempted game windows, and `mouse_to` takes
+image pixels through the same `ImageFrame` mapping as before.
 
 Button presses and wheel notches act at the cursor, not at the window in front, so
 they are refused (`cursor_outside_game`) unless the cursor is over the game window:
@@ -204,17 +295,27 @@ or the one before it, in 7 of 7 samples: 4 while the game did not have the foreg
 3 after another window had been brought to the front. So "blank or stale" is not
 universal for OpenGL: a windowed WGL context presents through DWM's redirection
 surface, which `PrintWindow` copies. Flip-model DXGI swap chains, exclusive full screen
-and other drivers can still differ; game mode keeps its client-area screen copy, which
-is what the user sees by definition, and M9 checks it.
+and other drivers can still differ; game mode captures with Windows.Graphics.Capture
+and M9 checks every captured frame against the side channel.
+
+Three options serve the capture tests and the measurements: `--detail` fills the scene
+with fine, high-entropy detail that changes every frame (tiles of noise, redrawn from a
+per-frame offset; the strip and the reaction square stay decodable), so image sizes and
+encode times are those of a real game frame rather than of flat colours; `--freeze-after
+N` stops drawing after frame N (a static screen, which produces no new captured
+frames); `--dxgi` presents through a Direct3D 11 flip-discard swap chain with a maximum
+frame latency of one, as current Direct3D games do, instead of WGL.
 
 M9 also showed that a screen copy taken in the first few hundred milliseconds after a
 window appears can catch DWM's open animation (the window faded and scaled over what
 was behind it); the tests wait until the strip reads back from the screen.
 
-## Game-loop latency baseline
+## Game-loop latency
 
-`scripts/measure-game-latency.ps1` against the test target, recorded 2026-12-19 at
-the end of phase 2 (Debug build, the script's default). Phase 3 is judged against it.
+`scripts/measure-game-latency.ps1` against the test target, 2026-12-19, run back to
+back on the same machine state: "before" is the phase-2 code (commit 597cf3a, from a
+clean export), "after" is Windows.Graphics.Capture with JPEG game frames. Both Debug
+(the script's default) unless marked Release.
 
 Machine: AMD Ryzen 9 9950X3D (16 cores), 94 GB RAM, NVIDIA GeForce RTX 5090 (driver
 32.0.16.2114, 60 Hz), also an AMD Radeon iGPU and a Parsec virtual display adapter;
@@ -223,33 +324,94 @@ monitors at 288 dpi (300 %), the primary at (0,0). A person was logged in, with 
 applications open.
 
 Input to state and input to pixel are measured from the core `GameInput.KeyDown` call
-(the injection itself); screenshot stages come from the new audit `timing`; frame age
-is the time from the QPC stamp in the captured frame's strip to the return of the tool
+(the injection itself); screenshot stages come from the audit `timing`; frame age is
+the time from the QPC stamp in the captured frame's strip to the return of the tool
 call; the loops run a `key` tap (50 ms hold) plus `screenshot: true` back to back for at
-least 5 s and 30 calls.
+least 5 s and 30 calls. Cells are median (p90), 30 or more samples each.
 
-| Measurement | 1280x720 median | p90 | n | 3840x2160 median | p90 | n |
-|---|---:|---:|---:|---:|---:|---:|
-| screenshot: capture (ms) | 16.0 | 21.6 | 30 | 55.6 | 61.8 | 30 |
-| screenshot: scale (ms) | 0.0 | 0.0 | 30 | 72.0 | 116.4 | 30 |
-| screenshot: PNG encode (ms) | 6.3 | 6.5 | 30 | 9.0 | 15.3 | 30 |
-| screenshot: image bytes | 27,876 | 28,290 | 30 | 34,339 | 34,339 | 30 |
-| screenshot: whole tool call, in-process (ms) | 25.1 | 30.5 | 30 | 154.0 | 220.6 | 30 |
-| frame age at return (strip QPC stamp to call return) (ms) | 28.0 | 30.0 | 30 | 3849.0 | 5936.0 | 30 |
-| frames behind the game at return | 1 | 1 | 30 | 225 | 350 | 30 |
-| input to state (key_down sent to side channel shows it) (ms) | 1.0 | 1.4 | 30 | 1.0 | 1.4 | 30 |
-| input to pixel (key_down sent to a client-area capture showing it) (ms) | 22.4 | 33.3 | 30 | never: the game drew the change, no capture showed it within 2 s (frozen capture) | | 0 |
-| loop in-process: ms per call (ms) | 216.8 | 231.4 | 30 | 344.6 | 373.8 | 30 |
-| loop in-process: inject_ms of the sequence (one 50 ms tap) (ms) | 62.3 | 73.8 | 30 | 64.4 | 71.2 | 30 |
-| loop stdio (server exe, JSON + base64): ms per call (ms) | 216.3 | 229.0 | 30 | 343.5 | 361.7 | 30 |
+Flat scene, OpenGL (the only target the phase-2 script measured):
 
-Loop rate: 4.62 calls/s in-process and 4.64 over stdio at 1280×720; 2.88 and 2.90 at
-3840×2160. Reading it: at the default size a loop iteration is the 50 ms tap, the
-fixed 120 ms wait before the screenshot, and about 25 ms of screenshot; stdio adds
-nothing measurable at this image size. At full screen the screenshot grows to about
-150 ms, half of it scaling 3840×2160 down to 1568 px, and the full-screen frame age and
-lag show the frozen capture described in "Game mode is a second path": the image is
-seconds old, and input to pixel cannot be measured through it at all.
+| Measurement | 1280×720 before | 1280×720 after | 3840×2160 before | 3840×2160 after |
+|---|---:|---:|---:|---:|
+| method | screen-client | wgc | screen-client | wgc |
+| screenshot: capture (ms) | 13.4 (20.7) | 0.4 (0.6) | 49.5 (57.5) | 1.0 (1.2) |
+| screenshot: frame wait (ms) | — | 0.0 (0.0) | — | 0.0 (0.0) |
+| screenshot: scale (ms) | 0.0 (0.0) | 0.5 (0.7) | 66.5 (78.9) | 17.1 (17.3) |
+| screenshot: encode, default format (ms) | PNG 5.6 (7.1) | JPEG 1.3 (1.7) | PNG 8.9 (10.7) | JPEG 2.0 (2.3) |
+| screenshot: bytes, default format | 27,932 | 46,902 | 32,728 | 57,421 |
+| screenshot: PNG encode, `format: "png"` (ms) | 5.6 (7.1) | 5.5 (6.3) | 8.9 (10.7) | 8.7 (10.1) |
+| screenshot: whole tool call, in-process (ms) | 21.9 (30.2) | 3.2 (3.9) | 142.8 (155.2) | 20.8 (21.5) |
+| frame age at return (ms) | 21.5 (23.0) | 26.5 (34.0) | 3,241.5 (5,185.0) | 1,313.5 (1,847.0) |
+| frames behind the game at return | 1 (1) | 1 (1) | 194 (311) | 74 (105) |
+| input to state (ms) | 1.1 (1.4) | 1.0 (1.2) | 1.0 (1.2) | 1.0 (1.2) |
+| input to pixel (ms) | 24.0 (29.2) | 25.9 (36.7) | never (frozen) | never (frozen) |
+| loop in-process: ms per call | 215.8 (221.0) | 116.2 (118.8) | 331.6 (352.4) | 356.8 (359.8) |
+| loop in-process: rate (calls/s) | 4.72 | 8.97 | 2.99 | 2.84 |
+| loop stdio: ms per call | 213.9 (217.2) | 115.8 (119.2) | 337.3 (350.1) | 346.3 (360.8) |
+| loop stdio: rate (calls/s) | 4.77 | 8.91 | 2.96 | 2.87 |
+
+Release build, same targets, also back to back: the 4K scale stage 67.0 → 2.6 ms (the
+Debug figure above is the unoptimised JIT; `FrameScaler` alone scales 3840×2160 to
+1568×882 in 1.6 ms in Release), the 4K screenshot call 142.9 → 5.9 ms, the 1280×720
+call 23.8 → 3.1 ms, frame age at 1280×720 24.0 → 17.5 ms, input to pixel 26.1 → 15.2 ms,
+the 1280×720 loop 214.4 → 116.1 ms (4.76 → 8.94 calls/s; stdio 4.66 → 8.93) and the 4K
+GL loop 335.7 → 340.3 ms (2.99 → 2.97 calls/s).
+
+Borderless full screen through a Direct3D 11 flip-model swap chain (`--dxgi`), after;
+the screen copy column comes from one throwaway run of the same calls with
+`capture: "screen"` on this code (the old path, not part of the script):
+
+| Measurement | screen copy | wgc, Debug | wgc, Release |
+|---|---:|---:|---:|
+| screenshot: whole tool call (ms) | 120.4 (147.2) | 21.1 (21.8) | 5.6 (6.1) |
+| frame age at return (ms) | 124.0 (154.0) | 65.0 (71.0) | 49.0 (55.0) |
+| frames behind the game at return | 7 (8) | 2 (3) | 1 (2) |
+| input to pixel (ms) | — | 43.7 (50.5) | 43.8 (50.4) |
+| loop in-process: ms per call | 311.6 (323.3) | 132.5 (133.9) | 116.3 (117.6) |
+| loop rate in-process / stdio (calls/s) | — | 7.85 / 7.90 | 8.92 / 8.60 |
+| `screenshot: true` newer than the last event | 30 of 30 | M9: 5 of 5 per run | — |
+
+Detailed scene (`--detail`), after, JPEG against `format: "png"`:
+
+| | 1280×720 window | 3840×2160 GL full screen → 1568×882 | 3840×2160 flip model → 1568×882 |
+|---|---:|---:|---:|
+| JPEG bytes | 489,362 | 423,123 | 422,291 |
+| JPEG encode (ms) | 3.6 (4.8) | 3.6 (4.1) | 3.5 (4.0) |
+| PNG bytes | 2,332,292 | 4,185,264 | 4,185,872 |
+| PNG encode (ms) | 40.3 (42.8) | 73.9 (78.6) | 72.2 (78.4) |
+| loop rate in-process / stdio (calls/s) | 8.80 / 8.32 | 2.85 / 2.82 | 7.58 / 7.58 |
+
+Where a loop call's time goes (1280×720 flat window, Debug). Before, 215.8 ms: the
+injection 62.7 ms; a fixed `Task.Delay(120)` after the sequence ("let the last input
+reach a frame before looking"); the screenshot, about 22 ms; about 11 ms more by
+subtraction (the delay's timer rounding, dispatch, audit). After, 116.2 ms: injection
+64.1 ms, waiting for the first frame after the sequence 43.1 ms, capture + scale +
+encode 2.6 ms, the rest of the audited call 0.5 ms, and about 6 ms outside the audited
+duration. The waits in the game path and what happened to them:
+
+- The fixed 120 ms after the sequence: removed for `wgc`; the first-frame-after rule
+  replaces it and waits as long as the game takes (43 ms median at 60 fps, set by the
+  three-refresh margin). The screen copy and the window capture keep it as "no earlier
+  than 120 ms after the sequence", since they cannot tell an old frame from a new one.
+- The hold of a `key` tap (25 ms slices, checking for user activity): the 50 ms the
+  call asked for, measured 62–64 ms because `Task.Delay` rounds up to the system timer
+  (15.6 ms). It is the input itself; unchanged.
+- 30 ms after `mouse_to` (a frame for the game to see the cursor before a click) and the
+  pacing of wheel notches and typed characters: between events, not after the sequence,
+  so the rule does not replace them; unchanged and not in this loop.
+
+Where the new path is not faster: OpenGL in borderless full screen stays frozen (see
+"Capture: which path for which window"), and its loop got slower (331.6 → 356.8 ms in
+Debug, 335.7 → 340.3 in Release), because no frame ever arrives after the input, so
+every call waits the full 250 ms where the old path waited a fixed 120 ms. Frame age
+and input to pixel at the default window size are the same within noise (the game's
+frame rate and composition set them, not the capture). On the flat scene JPEG is larger
+than PNG (46,902 against 27,610 bytes at 1280×720); `format: "png"` remains for that.
+
+Publish size: the self-contained win-x64 publish (`scripts/publish.ps1`'s command) grew
+from 152,722,039 bytes in 254 files to 179,391,781 bytes in 256 files (+26.7 MB,
++17.5 %): `Microsoft.Windows.SDK.NET.dll` (the Windows SDK projection, 26 MB) and
+`WinRT.Runtime.dll`. The hand-written Direct3D interop added no file.
 
 ## `windows_list_windows` is ungated
 
@@ -311,7 +473,8 @@ is out of scope. Works-with-your-luck, unsupported.
 
 `src/FlaUI.Mcp.Core` (assembly `FlaUI.Mcp.Core`) holds what a host without MCP and
 without UI Automation needs to see and drive a window safely: capture and pixels
-(`ScreenCapture`, `WindowSampler`, `GameCapture`, `Monitors`, `ImageFrame.cs`, the pure
+(`ScreenCapture`, `WindowSampler`, `GameCapture`, the game frame source
+`WgcFrameSource` with `Direct3D11` and `FrameScaler`, `Monitors`, `ImageFrame.cs`, the pure
 settle logic `ScreenSettle`/`SettleTracker`/`ScreenChange`, the pure freshness
 comparisons `Freshness`), input (`Injector`, `HeldInput`,
 `KeyChords`, `ScanCodes`, `GameInput`, `GameSequence`, `GameProfiles`,

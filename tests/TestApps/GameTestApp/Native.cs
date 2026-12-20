@@ -151,6 +151,8 @@ internal static class Win32
 internal static class Gl
 {
     public const uint COLOR_BUFFER_BIT = 0x4000, QUADS = 0x0007, PROJECTION = 0x1701, MODELVIEW = 0x1700;
+    public const uint TEXTURE_2D = 0x0DE1, TEXTURE_MAG_FILTER = 0x2800, TEXTURE_MIN_FILTER = 0x2801, TEXTURE_WRAP_S = 0x2802,
+        TEXTURE_WRAP_T = 0x2803, NEAREST = 0x2600, REPEAT = 0x2901, RGBA = 0x1908, UNSIGNED_BYTE = 0x1401;
 
     [DllImport("opengl32.dll")] public static extern IntPtr wglCreateContext(IntPtr hdc);
     [DllImport("opengl32.dll")] public static extern bool wglMakeCurrent(IntPtr hdc, IntPtr context);
@@ -166,6 +168,15 @@ internal static class Gl
     [DllImport("opengl32.dll")] public static extern void glEnd();
     [DllImport("opengl32.dll")] public static extern void glColor3ub(byte r, byte g, byte b);
     [DllImport("opengl32.dll")] public static extern void glVertex2d(double x, double y);
+    [DllImport("opengl32.dll")] public static extern void glTexCoord2d(double s, double t);
+    [DllImport("opengl32.dll")] public static extern void glEnable(uint capability);
+    [DllImport("opengl32.dll")] public static extern void glDisable(uint capability);
+    [DllImport("opengl32.dll")] public static extern unsafe void glGenTextures(int count, uint* textures);
+    [DllImport("opengl32.dll")] public static extern unsafe void glDeleteTextures(int count, uint* textures);
+    [DllImport("opengl32.dll")] public static extern void glBindTexture(uint target, uint texture);
+    [DllImport("opengl32.dll")] public static extern void glTexParameteri(uint target, uint name, int value);
+    [DllImport("opengl32.dll")] public static extern unsafe void glTexImage2D(uint target, int level, int internalFormat, int width, int height,
+        int border, uint format, uint type, void* pixels);
 
     [UnmanagedFunctionPointer(CallingConvention.Winapi)]
     public delegate bool SwapIntervalProc(int interval);

@@ -17,6 +17,9 @@ internal sealed unsafe class Game : IDisposable
     private readonly Win32.WndProc _wndProc; // kept alive: the window class points at it
     private readonly StateChannel _channel;
     private IntPtr _hwnd, _dc, _gl;
+    private uint _detailTexture;
+    private D3DPresenter? _d3d;
+    private readonly List<SceneRect> _scene = new();
     private bool _clipped;
 
     public Game(GameOptions options)
@@ -50,14 +53,16 @@ internal sealed unsafe class Game : IDisposable
                 if (input) _channel.Publish();
 
                 var now = Stopwatch.GetTimestamp();
-                if (now >= next)
+                var frozen = _options.FreezeAfter is { } last && S.FrameCounter >= last;
+                if (now >= next && !frozen)
                 {
                     DrawFrame(now);
                     next += period;
                     if (now - next > period) next = now + period; // fell behind: do not try to catch up
                     continue;
                 }
-                var waitMs = (next - now) * 1000 / Stopwatch.Frequency;
+                // Frozen: no frame is due any more, so wait for input alone.
+                var waitMs = frozen ? 100 : (next - now) * 1000 / Stopwatch.Frequency;
                 if (waitMs >= 1)
                 {
                     Win32.MsgWaitForMultipleObjectsEx(0, IntPtr.Zero, (uint)waitMs, Win32.QS_ALLINPUT, Win32.MWMO_INPUTAVAILABLE);
@@ -116,7 +121,30 @@ internal sealed unsafe class Game : IDisposable
             return false;
         }
         if (_options.FullscreenMonitor == null) FitClientSize();
+        if (_options.Dxgi)
+        {
+            Win32.GetClientRect(_hwnd, out var client);
+            _d3d = new D3DPresenter(_hwnd, client.Right - client.Left, client.Bottom - client.Top, _options.Detail);
+        }
+        else if (!CreateGlContext())
+        {
+            return false;
+        }
 
+        var mouse = new[] { new Win32.RAWINPUTDEVICE { usUsagePage = 0x01, usUsage = 0x02, dwFlags = 0, hwndTarget = _hwnd } };
+        if (!Win32.RegisterRawInputDevices(mouse, 1, (uint)Marshal.SizeOf<Win32.RAWINPUTDEVICE>()))
+        {
+            Console.Error.WriteLine("RegisterRawInputDevices failed.");
+            return false;
+        }
+
+        Win32.ShowWindow(_hwnd, Win32.SW_SHOW);
+        Win32.SetForegroundWindow(_hwnd);
+        return true;
+    }
+
+    private bool CreateGlContext()
+    {
         _dc = Win32.GetDC(_hwnd);
         var pfd = new Win32.PIXELFORMATDESCRIPTOR
         {
@@ -142,16 +170,7 @@ internal sealed unsafe class Game : IDisposable
         // The loop paces frames itself; vsync would tie the rate to the display instead.
         var swapInterval = Gl.wglGetProcAddress("wglSwapIntervalEXT");
         if (swapInterval != IntPtr.Zero) Marshal.GetDelegateForFunctionPointer<Gl.SwapIntervalProc>(swapInterval)(0);
-
-        var mouse = new[] { new Win32.RAWINPUTDEVICE { usUsagePage = 0x01, usUsage = 0x02, dwFlags = 0, hwndTarget = _hwnd } };
-        if (!Win32.RegisterRawInputDevices(mouse, 1, (uint)Marshal.SizeOf<Win32.RAWINPUTDEVICE>()))
-        {
-            Console.Error.WriteLine("RegisterRawInputDevices failed.");
-            return false;
-        }
-
-        Win32.ShowWindow(_hwnd, Win32.SW_SHOW);
-        Win32.SetForegroundWindow(_hwnd);
+        if (_options.Detail) _detailTexture = Renderer.CreateDetailTexture();
         return true;
     }
 
@@ -194,8 +213,17 @@ internal sealed unsafe class Game : IDisposable
 
         var frame = S.FrameCounter + 1;
         var reactionDown = S.ReactionDown != 0;
-        Renderer.Draw(w, h, (uint)frame, FrameLayout.StampMs(qpc, Stopwatch.Frequency), S.RawDx, S.RawDy, reactionDown, LastClick());
-        Win32.SwapBuffers(_dc);
+        Scene.Build(_scene, w, h, (uint)frame, FrameLayout.StampMs(qpc, Stopwatch.Frequency), S.RawDx, S.RawDy, reactionDown, LastClick());
+        if (_d3d != null)
+        {
+            _d3d.Draw(w, h, (uint)frame, _scene);
+            _d3d.Present();
+        }
+        else
+        {
+            Renderer.Draw(w, h, (uint)frame, _scene, _detailTexture);
+            Win32.SwapBuffers(_dc);
+        }
 
         if (reactionDown && S.ReactionFrame == 0)
         {
@@ -391,8 +419,14 @@ internal sealed unsafe class Game : IDisposable
     public void Dispose()
     {
         if (_clipped) Win32.ClipCursorOff(IntPtr.Zero);
+        _d3d?.Dispose();
         if (_gl != IntPtr.Zero)
         {
+            if (_detailTexture != 0)
+            {
+                var texture = _detailTexture;
+                Gl.glDeleteTextures(1, &texture);
+            }
             Gl.wglMakeCurrent(IntPtr.Zero, IntPtr.Zero);
             Gl.wglDeleteContext(_gl);
         }
