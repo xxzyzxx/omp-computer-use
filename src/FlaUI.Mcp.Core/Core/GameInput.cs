@@ -10,9 +10,12 @@ namespace PlaywrightWindows.Mcp.Core;
 ///
 /// Everything pressed here is tracked so the kill switch, a tool timeout and the watchdog can release it, and
 /// reported to the <see cref="InputWatchdog"/> process, which releases it when the server dies holding it.
-/// The watchdog releases held input when the guarded game window stops being the foreground window or when
-/// input has been held longer than <see cref="MaxHeldMs"/>, so a crashed or closed game can never leave a
-/// key stuck down in whatever window comes next.
+/// The watchdog releases held input (and stops a state's movement) when the guarded game window stops being the
+/// foreground window or when input has been held longer than <see cref="MaxHeldMs"/>, so a crashed or closed game can
+/// never leave a key stuck down in whatever window comes next.
+///
+/// <see cref="State"/> applies windows_game_input <c>state</c> calls on the same held set and lock: whatever releases
+/// all game input here also ends the state and its dead-man limit.
 /// </summary>
 public static class GameInput
 {
@@ -40,6 +43,24 @@ public static class GameInput
     private static long _heldSince;
     private static long _mouseMoveYieldSuppressedUntil;
     private static System.Threading.Timer? _watchdog;
+
+    /// <summary>The desired-state applier of windows_game_input <c>state</c>, on the system clock.</summary>
+    public static GameInputState State { get; } = new(new Sink(), TimeProvider.System);
+
+    /// <summary>The state applier's view of this class: the same lock, held set and injection.</summary>
+    private sealed class Sink : IGameInputSink
+    {
+        public object SyncRoot => Lock;
+        public IReadOnlyCollection<ScanKey> HeldKeys => GameInput.HeldKeys.Keys;
+        public IReadOnlyCollection<GameButton> HeldButtons => GameInput.HeldButtons;
+        public void KeyDown(ScanKey key) => GameInput.KeyDown(key);
+        public void KeyUp(ScanKey key) => GameInput.KeyUp(key);
+        public void ButtonDown(GameButton button) => GameInput.ButtonDown(button);
+        public void ButtonUp(GameButton button) => GameInput.ButtonUp(button);
+        public void MoveRelative(int dx, int dy) => GameInput.MoveRelative(dx, dy);
+        public void ReleaseAll() => ReleaseAllLocked();
+        public void Renew() => _heldSince = Environment.TickCount64;
+    }
 
     /// <summary>
     /// Until this tick (Environment.TickCount64) the user-activity detector ignores mouse movement. Read from
@@ -71,6 +92,7 @@ public static class GameInput
         lock (Lock)
         {
             cancel.ThrowIfCancellationRequested();
+            State.CancelTapLocked(key);
             NoteHeld();
             if (HeldKeys.TryAdd(key, key.Name)) ReportLocked();
             Send(KeyInput(key, up: false));
@@ -83,6 +105,7 @@ public static class GameInput
         {
             // Always send the up event: releasing a key that is not down is harmless, and it lets the model
             // clear a key that the game still believes is held.
+            State.CancelTapLocked(key);
             Send(KeyInput(key, up: true));
             if (HeldKeys.Remove(key)) ReportLocked();
         }
@@ -93,6 +116,7 @@ public static class GameInput
         lock (Lock)
         {
             cancel.ThrowIfCancellationRequested();
+            State.CancelTapLocked(button);
             NoteHeld();
             if (HeldButtons.Add(button)) ReportLocked();
             Send(MouseInput(ButtonFlag(button, down: true)));
@@ -103,6 +127,7 @@ public static class GameInput
     {
         lock (Lock)
         {
+            State.CancelTapLocked(button);
             Send(MouseInput(ButtonFlag(button, down: false)));
             if (HeldButtons.Remove(button)) ReportLocked();
         }
@@ -140,6 +165,35 @@ public static class GameInput
         }
     }
 
+    /// <summary>
+    /// Applies a windows_game_input <c>state</c> to <paramref name="window"/> and returns at once (see
+    /// <see cref="GameInputState"/>): the foreground watchdog guards it like held events, and a button press or tap is
+    /// refused whole (cursor_outside_game) while the cursor is not over the game.
+    /// </summary>
+    public static StateChange ApplyState(WindowInfo window, DesiredState desired)
+    {
+        Guard(window.Hwnd);
+        return State.Apply(desired, () => EnsureCursorOnGame(window));
+    }
+
+    /// <summary>
+    /// A button press or wheel notch goes to the window under the cursor, not to the window in front: with the cursor
+    /// elsewhere (another monitor, the taskbar, an app beside a windowed game) it would click or scroll that app.
+    /// Refused before anything is sent; button releases are never refused.
+    /// </summary>
+    public static void EnsureCursorOnGame(WindowInfo window)
+    {
+        if (!Native.GetCursorPos(out var cursor)) return;
+        var point = new System.Drawing.Point(cursor.X, cursor.Y);
+        if (WindowActivation.PointBelongsTo(window.Hwnd, point, out var hit)) return;
+        var over = hit == IntPtr.Zero
+            ? "no window"
+            : $"\"{Native.GetWindowText(hit)}\" ({Native.GetProcessExeName(Native.GetWindowProcessId(hit)) ?? "unknown process"})";
+        throw new ToolException("cursor_outside_game",
+            $"The cursor is at physical ({point.X},{point.Y}) over {over}, not over the game window {window.Handle}; a button or wheel event there would go to that window. It was not sent.",
+            $"Put the cursor on the game first: mouse_to x,y from a windows_screenshot of {window.Handle}, in the same events list, then the click or scroll.");
+    }
+
     /// <summary>The keys the game path holds right now.</summary>
     public static IReadOnlyList<ScanKey> HeldScanKeys()
     {
@@ -166,6 +220,7 @@ public static class GameInput
 
     private static void ReleaseAllLocked()
     {
+        State.ClearLocked();
         foreach (var button in HeldButtons)
         {
             try { Send(MouseInput(ButtonFlag(button, down: false))); } catch { /* best effort */ }
@@ -212,8 +267,9 @@ public static class GameInput
         {
             lock (Lock)
             {
-                if (HeldKeys.Count == 0 && HeldButtons.Count == 0) return;
-                var expired = Environment.TickCount64 - _heldSince > MaxHeldMs;
+                var holding = HeldKeys.Count > 0 || HeldButtons.Count > 0;
+                if (!holding && !State.LookRunningLocked) return;
+                var expired = holding && Environment.TickCount64 - _heldSince > MaxHeldMs;
                 var foreground = GetForegroundWindow();
                 var root = foreground != IntPtr.Zero ? GetAncestor(foreground, 2 /* GA_ROOT */) : IntPtr.Zero;
                 if (root == IntPtr.Zero) root = foreground;

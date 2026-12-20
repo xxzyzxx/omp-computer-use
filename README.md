@@ -104,10 +104,10 @@ substring, or a process name. Targeting order everywhere: `ref` → `mark` → `
 | `windows_close` | Close a window. | `window` / `ref` |
 | `windows_clipboard_read` | Read clipboard text. | — |
 | `windows_clipboard_write` | Write clipboard text. | `text` |
-| `windows_wait` | Wait for UI quiet (`stable`: no pixel motion and no UIA structure change for 200 ms), an element state, a title or a delay. Not needed after an action, which settles on its own. | `window`, `stable`, `element`, `title`, `ms`, `timeout_ms` |
+| `windows_wait` | Wait for UI quiet (`stable`: no pixel motion and no UIA structure change for 200 ms), an element state, a title or a delay. Not needed after an action, which settles on its own. On a game window `stable` and `changed` watch the picture (optionally a `region`), and `screenshot: true` returns the frame that satisfied the wait. | `window`, `stable`, `changed`, `element`, `title`, `ms`, `timeout_ms`; games: `quiet_ms`, `tolerance`, `region`, `image_id`, `screenshot` |
 | `windows_batch` | Run 2+ steps in one call, return a final snapshot diff or screenshot. Steps settle on their own and each entry in `results` carries the step's `screen`; `wait_stable_between: false` runs them with `settle: false`. | `steps`, `wait_stable_between`, `return: "snapshot_diff"\|"screenshot"` |
 | `windows_game_status` | Game mode: open game windows (foreground, maximized, responding), which control path applies, exit codes of game processes seen this session. Ungated. | — |
-| `windows_game_input` | Game mode: timed hardware-level input sequence for a game window only (scan-code keys, relative mouse motion, buttons, wheel, text). `screenshot: true` appends the first frame captured after the sequence. | `events`, `window`, `keep_held`, `screenshot`, `format`, `release_all` |
+| `windows_game_input` | Game mode: timed hardware-level input sequence for a game window only (scan-code keys, relative mouse motion, buttons, wheel, text, and waits on the picture: `wait_change`, `wait_still`), or a `state` (what should be held now) applied at once under a dead-man limit. `mouse_to` is bound to the frame its x,y came from. `screenshot: true` appends the first frame captured after the sequence or state. | `events` or `state`, `window`, `keep_held`, `screenshot`, `format`, `release_all`, `max_frame_age_ms`, `verify` |
 | `windows_request_access` | Ask the human for `view`/`control` on exe names, with a one-line reason; a topmost dialog asks. | `apps`, `tier`, `reason` |
 | `windows_list_access` | Current grants and control lock state. | — |
 | `windows_release` | Drop grants and the control lock when done. | — |
@@ -171,8 +171,23 @@ The intended loop, with Minecraft as the example:
 Notes:
 
 - `mouse_move` is **relative** (mouse counts): it turns the camera while the game has
-  grabbed the cursor. `mouse_to` is **absolute** in pixels of the latest screenshot:
-  use it in menus and inventories where the cursor is visible.
+  grabbed the cursor. `mouse_to` is **absolute** in pixels of `image_id` (default the
+  latest image): use it in menus and inventories where the cursor is visible, and
+  pass `image_id` whenever more than one frame may have been produced since you
+  looked. It is bound to that frame: the image pixel becomes a point of the client
+  area through the frame's own geometry, and that point goes to the screen through
+  the window's client origin now, so a window that moved still gets the click at the
+  same place in its client area. Right before the cursor moves it is refused with
+  `stale_image` (`data.reason`) when the frame is missing or of another window
+  (`unknown_frame`), the client area has another size than when the frame was taken
+  (`window_resized`), the frame is older than `max_frame_age_ms` (`frame_too_old`),
+  or, with `verify: "patch"`, the picture around the target changed since the frame
+  (`pixels_changed_at_target`: the freshness gate's patch comparison on the game
+  image, for menus and inventories; in a moving scene it refuses everything, so the
+  default is `verify: "geometry"`). Both options can be set per event or once for the
+  sequence. A refusal stops the sequence at that event, releases what it holds and
+  reports `executed`; the result's `bound` names, per `mouse_to` that ran, the frame
+  and its `age_ms`.
 - Keys are physical positions sent as scan codes (`w`, `space`, `esc`, `f3`, …). The
   Windows keys are not available.
 - Game screenshots are the window's **client area**, taken from a
@@ -200,10 +215,45 @@ Notes:
 - Keys still held when a call ends are released unless `keep_held: true`. Held input
   is always released by the kill switch, a tool timeout, the game losing focus, or
   after 60 s.
+- **State instead of events** (exactly one per call): `state {keys, buttons, tap,
+  look: {dx, dy, ms=100}, ttl_ms=1000}` is what should be held from now on, applied
+  at once; the call returns without waiting. It presses what is missing and releases
+  what is no longer listed (whoever pressed it), taps `tap` keys and buttons
+  (`{"button": "left"}`) for 50 ms without holding them, starts `look` spread over
+  `ms` (a look still running is replaced; `look_dropped` reports what it had not
+  sent), and arms a dead-man limit: unless another state arrives within `ttl_ms`
+  (100..10000) everything is released and the look stops. A model that drives the
+  game frame by frame sends `state` + `screenshot: true`, looks at the frame, and
+  sends the next complete state; `{}` releases everything. The result reports
+  `held`, `pressed`, `released`, `tapped`, `look`, `look_dropped` and
+  `expires_in_ms`. An `events` call starts from what a state holds and suspends its
+  limit; it releases everything at its end (which ends the state), or with
+  `keep_held` leaves it held under the state's `ttl_ms` again. Foreground loss, the
+  kill switch, `release_all`, a cancelled call, shutdown, user activity seen by a
+  state call, and the input watchdog when the server dies release a state like any
+  held input; buttons and taps are refused (`cursor_outside_game`) while the cursor
+  is off the game, and a state that would complete the kill-switch chord is refused
+  whole.
 - All normal gates apply: the game's exe needs a `control` grant, real keyboard or
   mouse-button input pauses the agent, and the kill switch aborts the sequence.
-- `windows_snapshot`, refs, marks and `windows_wait stable` do not work on a game
-  (no tree; the picture never settles). Use `wait` events and screenshots.
+- `windows_snapshot`, refs and marks do not work on a game (no tree). Wait on the
+  picture instead of the clock: the events `wait_change {timeout_ms, region?,
+  min_change=0.02, since?}` and `wait_still {timeout_ms, quiet_ms=200, region?,
+  tolerance=0.005}` return as soon as the region (in pixels of `image_id`, default
+  the latest image; default the whole picture) differs from the frame when the wait
+  started, or from the screenshot named in `since`, in at least `min_change` of its
+  cells, or has had no more than `tolerance` of its cells change between samples
+  for `quiet_ms`. A wait that runs out does not stop the sequence; the result's
+  `waits` lists each with `satisfied`, `waited_ms`, its last `ratio` and the capture
+  `method`. `windows_wait` on a game window takes `stable` (with `quiet_ms`,
+  `tolerance`, `region`) and `changed` (`true` or `{region, min_change, since}`),
+  and with `screenshot: true` appends the frame that satisfied the wait, or the
+  newest one on timeout. The picture is reduced to the 192×120 grid of the settle
+  logic over the client area, only the cells of the region, from the newest
+  captured frame about every 33 ms (screen copies of the client area every 50 ms
+  for `capture: "screen"`, while the game is in front). In an animated 3D scene
+  `changed` is satisfied at once and `stable` never: give a region over a HUD
+  element or menu panel, or a higher tolerance.
 - Injected input can trip anti-cheat. Use this on your own builds and offline or
   private test worlds.
 
@@ -248,7 +298,8 @@ the image shows what is on top, and that is what receives the input.
 
 `data.reason` says which (`user_input`, `window_moved`, `window_closed`,
 `pixels_changed`, `pixels_changed_at_target`, `not_capturable`). Refs and marks
-resolve to live elements and are never stale this way; game windows are exempt. Each
+resolve to live elements and are never stale this way. Game windows are exempt:
+their absolute `mouse_to` has its own checks, bound to its frame (see Game mode). Each
 `windows_batch` step is checked on its own, so put a screenshot step before `x,y`
 steps that follow screen changes. The pixel checks cannot see a change smaller than
 their limits or one that happens after they ran, and unrelated motion on a monitor
@@ -662,7 +713,13 @@ and (M9) game mode against `tests/TestApps/GameTestApp`, an OpenGL window (or, w
 reports what it received through shared memory:
 `windows_game_status`, scan-code keys held for the requested time, raw mouse deltas,
 `mouse_to` + `click` coordinates, wheel and text (refused while the cursor is off the
-game), `keep_held` / `release_all` / release on focus loss, `screenshot: true` and the
+game), `keep_held` / `release_all` / release on focus loss, change-driven waits
+(`wait_change` / `wait_still` and `windows_wait` on a game window, with a panel that
+switches colour a fixed delay after its key), `mouse_to` bound to its frame after the
+window moved and refused after a resize, on an old frame and on a changed picture, the
+`state` interface (a state call returning in under 50 ms, key swaps, the dead-man limit
+releasing within its `ttl_ms`, refreshes without a gap, exact look totals, taps, release
+on focus loss, the kill switch and a killed server, hand-over to events), `screenshot: true` and the
 Windows.Graphics.Capture frames checked against the frame number drawn into every frame
 (the first frame after the sequence; on a frozen game the newest after the 250 ms
 wait), a covered game still captured while input still needs the foreground, JPEG by

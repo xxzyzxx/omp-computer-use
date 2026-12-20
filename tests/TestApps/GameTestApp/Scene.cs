@@ -7,10 +7,11 @@ internal readonly record struct SceneRect(double X, double Y, double W, double H
 /// What one frame shows, independent of how it is presented (OpenGL in <see cref="Renderer"/>, a Direct3D 11
 /// flip-model swap chain in <see cref="D3DPresenter"/>): a world grid that scrolls with the accumulated Raw Input
 /// motion (mouse-look), a bar that moves every frame (consecutive frames always differ), the marker at the last
-/// click, the reaction square and, on top of everything, the frame strip. With <c>--detail</c> the background under
-/// all of it is <see cref="DetailPixels"/> at one texel per pixel, shifted by <see cref="DetailOffset"/>: fine,
-/// high-entropy detail that changes everywhere every frame, as a real game frame does, so image sizes and encode
-/// times mean something.
+/// click, two panels (the change panel, which switches colour a fixed delay after the panel key goes down, and the
+/// static panel, which never changes: named parts of the picture a change-driven wait can watch), the reaction square
+/// and, on top of everything, the frame strip. With <c>--detail</c> the background under all of it is
+/// <see cref="DetailPixels"/> at one texel per pixel, shifted by <see cref="DetailOffset"/>: fine, high-entropy detail
+/// that changes everywhere every frame, as a real game frame does, so image sizes and encode times mean something.
 /// </summary>
 internal static class Scene
 {
@@ -20,7 +21,8 @@ internal static class Scene
     public static readonly (byte R, byte G, byte B) Background = (26, 31, 46);
 
     /// <summary>The rectangles of one frame, back to front, into <paramref name="into"/> (cleared first).</summary>
-    public static void Build(List<SceneRect> into, int w, int h, uint frame, long stampMs, long rawDx, long rawDy, bool reactionDown, (int X, int Y)? click)
+    public static void Build(List<SceneRect> into, int w, int h, uint frame, long stampMs, long rawDx, long rawDy, bool reactionDown, (int X, int Y)? click,
+        int panelState)
     {
         into.Clear();
         var c = FrameLayout.Cell(w);
@@ -42,6 +44,12 @@ internal static class Scene
             into.Add(new SceneRect(p.X - arm, p.Y - thick / 2, 2 * arm, thick, 255, 220, 0));
             into.Add(new SceneRect(p.X - thick / 2, p.Y - arm, thick, 2 * arm, 255, 220, 0));
         }
+
+        var (px, py, pw, ph) = FrameLayout.ChangePanelRect(w, h);
+        var panel = panelState == 0 ? FrameLayout.PanelA : FrameLayout.PanelB;
+        into.Add(new SceneRect(px, py, pw, ph, panel.R, panel.G, panel.B));
+        (px, py, pw, ph) = FrameLayout.StaticPanelRect(w, h);
+        into.Add(new SceneRect(px, py, pw, ph, FrameLayout.StaticPanel.R, FrameLayout.StaticPanel.G, FrameLayout.StaticPanel.B));
 
         var (sx, sy, size) = FrameLayout.ReactionSquare(w, h);
         var colour = reactionDown ? FrameLayout.ReactionDown : FrameLayout.ReactionUp;

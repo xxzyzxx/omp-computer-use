@@ -15,7 +15,7 @@ namespace GameTestApp;
 public unsafe struct GameStateBlock
 {
     public const uint MagicValue = 0x31415447; // "GTA1"
-    public const uint CurrentVersion = 1;
+    public const uint CurrentVersion = 2;
 
     /// <summary>Key slots: the scan code, plus 0x100 for an extended key (E0 prefix).</summary>
     public const int KeySlots = 512;
@@ -85,6 +85,24 @@ public unsafe struct GameStateBlock
     public long ReactionFrame;
 
     public long ReactionFrameQpc;
+
+    /// <summary>Key slot of the panel key.</summary>
+    public int PanelSlot;
+
+    /// <summary>Delay from a panel key press to the change panel switching colour, in ms.</summary>
+    public int PanelDelayMs;
+
+    /// <summary>0 while the change panel shows <see cref="FrameLayout.PanelA"/>, 1 while it shows <see cref="FrameLayout.PanelB"/>.</summary>
+    public int PanelState;
+
+    /// <summary>How often the change panel has switched colour.</summary>
+    public int PanelChanges;
+
+    /// <summary>QPC from which the next frame switches the change panel; 0 when no switch is pending.</summary>
+    public long PanelDueQpc;
+
+    /// <summary>QPC at the start of the frame that first drew the change panel's latest colour, and that frame's number.</summary>
+    public long PanelChangeQpc, PanelChangeFrame;
 
     /// <summary>QPC of the latest press and release per key slot; presses exclude auto-repeat.</summary>
     public fixed long KeyDownQpc[KeySlots];

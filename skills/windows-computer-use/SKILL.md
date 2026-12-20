@@ -260,12 +260,34 @@ manoeuvre in one call instead of one event per call:
 ```
 
 - `mouse_move {dx, dy}` is relative: it turns the camera while the game holds the
-  cursor. `mouse_to {x, y}` is absolute in pixels of the latest screenshot: use it
-  where a cursor is visible (menus, inventory), followed by `click`.
+  cursor. `mouse_to {x, y, image_id}` is absolute in pixels of that image (default
+  the latest): use it where a cursor is visible (menus, inventory), followed by
+  `click`. Pass the `image_id` you read x,y from whenever more than one frame may
+  have been produced since you looked (`screenshot: true` results, waits, several
+  screenshots). The point lands at the same place of the game's client area even
+  if the window moved; `stale_image` refuses it when the window changed size
+  (`window_resized`), the image is not a recent one of this game
+  (`unknown_frame`), it is older than `max_frame_age_ms` (`frame_too_old`), or,
+  with `verify: "patch"`, the picture around the target changed since
+  (`pixels_changed_at_target`). Use `verify: "patch"` for menu and inventory
+  clicks; in a moving scene it would refuse everything. A refusal stops the
+  sequence there (`data.executed`): take a new screenshot and aim again.
 - Keys are physical names (`w`, `space`, `esc`, `shift`, `f3`, `1`…). `text` types
   into an in-game text box that is already open.
-- No snapshot, refs, marks or `windows_wait stable` on a game: use `wait` events,
-  then a screenshot, and verify from the picture.
+- No snapshot, refs or marks on a game. Wait on the picture, not the clock: in a
+  sequence, `{"do": "wait_change", "timeout_ms": 3000, "region": {...}}` returns
+  as soon as the region differs from the frame when the wait started (or from an
+  earlier screenshot named in `since`), and `{"do": "wait_still", "timeout_ms":
+  3000}` as soon as it stopped moving for `quiet_ms` (200). Use them instead of a
+  blind `wait` after anything that takes an unknown time (a menu opening, a loading
+  screen). A wait that runs out does not stop the sequence: read `waits` in the
+  result (`satisfied`, `waited_ms`, `ratio`). Between calls, `windows_wait` on the
+  game window does the same with `changed` and `stable`, and `screenshot: true`
+  returns the frame that satisfied it.
+- In an animated 3D scene `wait_change` is satisfied at once and `wait_still`
+  never: something always moves. Give a `region` (pixels of the latest screenshot,
+  or of `image_id`) over a HUD element, a menu panel or a counter, or raise
+  `tolerance` for `wait_still`.
 - You can look at a game while another window covers it (`windows_screenshot`), but
   input still needs it in front: `windows_game_input` brings it forward first.
 - Game images are JPEG; pass `format: "png"` when you need exact pixels. The
@@ -276,6 +298,16 @@ manoeuvre in one call instead of one event per call:
   input. Coordinates and assumptions from the previous screen are stale.
 - Held keys are released at the end of the call unless `keep_held: true`; call
   `{"release_all": true}` if unsure.
+- To drive a game frame by frame (walk while you look), send a `state` instead of
+  `events`: `{"state": {"keys": ["w"], "look": {"dx": 120, "dy": 0}, "ttl_ms": 1000},
+  "screenshot": true}` holds W, starts the turn and returns at once with the frame.
+  Look at it, then send the next complete state (`{"keys": ["w", "shift"]}`,
+  `{"tap": ["e"]}`, `{}` to let go of everything) before `ttl_ms` runs out: anything
+  not listed is released, and with no new state within `ttl_ms` (default 1000)
+  everything is released, so the game never keeps running on a stale instruction.
+  `tap` presses once without holding; a new `look` replaces one still running
+  (`look_dropped` says what was cut). An `events` call starts from what the state
+  holds and ends it.
 - `status: game_exited`, or a process with `exitCode` in `windows_game_status`, means
   the game is gone: return to the desktop tools. Crash details are in the game's own
   log files — read them with file tools, not the GUI.

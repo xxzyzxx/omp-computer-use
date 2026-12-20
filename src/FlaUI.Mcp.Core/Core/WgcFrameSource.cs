@@ -71,6 +71,21 @@ public sealed class WgcFrameSource : IGameFrameSource
         }
     }
 
+    public GridSample SampleGrid(IntPtr hwnd, in GridRequest request, byte[] into, CancellationToken cancel)
+    {
+        if (!IsSupported) throw new FrameSourceException("Windows.Graphics.Capture is not supported on this system");
+        var session = Acquire(hwnd);
+        try
+        {
+            return session.SampleGrid(request, into, cancel);
+        }
+        catch (FrameSourceException)
+        {
+            Stop(session);
+            throw;
+        }
+    }
+
     public void StopAll()
     {
         List<WgcSession> sessions;
@@ -192,7 +207,9 @@ public sealed class WgcFrameSource : IGameFrameSource
 /// border off where the OS lets this process turn it off) and the newest frame, held until the next one arrives
 /// and then handed back to the pool. A request copies the wanted region of the newest frame into one staging
 /// texture, maps it and scales from the mapped memory straight into the output buffer; the staging texture, the
-/// scaler's buffers and the output buffer are kept for the next request.
+/// scaler's buffers and the output buffer are kept for the next request. A grid sample (a frame watcher's) copies
+/// only the pixels of the cells it wants into the same staging texture and reduces them through a scaler and a
+/// buffer of its own, which are kept too, so a sample allocates nothing.
 ///
 /// Two rules decide which frame a request may take, both measured on the game test app. The frame a session
 /// delivers first is whatever DWM last composed for the window, and for a borderless full-screen window that is
@@ -213,6 +230,7 @@ internal sealed unsafe class WgcSession
 
     private readonly System.Threading.Timer _check;
     private readonly FrameScaler _scaler = new();
+    private readonly FrameScaler _gridScaler = new();
     private readonly long _afterMargin; // three refresh periods, in SystemRelativeTime ticks
 
     // The newest frame, swapped by FrameArrived and read by requests.
@@ -232,6 +250,7 @@ internal sealed unsafe class WgcSession
     private int _stagingWidth, _stagingHeight;
     private byte[]? _output;
     private bool _outputLeased;
+    private byte[]? _gridPixels; // the scaled pixels of a grid sample's cells, pinned
 
     private IDirect3DDevice? _winrtDevice;
     private readonly GraphicsCaptureItem _item;
@@ -378,75 +397,175 @@ internal sealed unsafe class WgcSession
             var start = Stopwatch.GetTimestamp();
             long? after = request.After is { } ended ? SystemTicks(ended) + _afterMargin : null;
             var deadline = (request.After ?? start) + Stopwatch.Frequency * FrameRequest.WaitMs / 1000;
+            Held held;
             string frameCase;
-            Direct3D11.Mapped mapped;
-            Rectangle crop, physical;
-            long sequence, time;
-            double waitMs, copyMs;
+            double waitMs;
             lock (_frameLock)
             {
-                while (true)
-                {
-                    if (_stopped) throw new FrameSourceException(_stopReason);
-                    if (_frame != null && (_sequence > 1 || _firstFrameAccepted) && (after == null || _frameTime > after))
-                    {
-                        frameCase = after == null ? FrameCases.Newest : FrameCases.AfterInput;
-                        break;
-                    }
-                    var remaining = deadline - Stopwatch.GetTimestamp();
-                    if (remaining <= 0)
-                    {
-                        if (_frame == null) throw new FrameSourceException($"no frame arrived within {FrameRequest.WaitMs} ms of starting the capture");
-                        frameCase = after == null ? FrameCases.Newest : FrameCases.NewestAfterWait;
-                        _firstFrameAccepted = true;
-                        break;
-                    }
-                    Monitor.Wait(_frameLock, TimeSpan.FromMilliseconds(Math.Ceiling(remaining * 1000.0 / Stopwatch.Frequency)));
-                    cancel.ThrowIfCancellationRequested();
-                }
+                frameCase = WaitForFrameLocked(after, deadline, cancel);
                 waitMs = Stopwatch.GetElapsedTime(start).TotalMilliseconds;
+                held = CopyHeldLocked(request.Target);
+            }
+            return Finish(held, request.MaxEdge, frameCase, waitMs);
+        }
+    }
 
-                var copyStart = Stopwatch.GetTimestamp();
-                var content = new Size(Math.Min(_frameContent.Width, _frameTextureSize.Width), Math.Min(_frameContent.Height, _frameTextureSize.Height));
-                var region = GameCapture.FrameCrop(Native.GetVisibleWindowBounds(Hwnd), content, request.Target)
-                    ?? throw new FrameSourceException("the requested area is not inside the captured window");
-                (crop, physical) = region;
-                EnsureStaging(crop.Width, crop.Height);
-                // The copy and the map happen while the frame is held: once it goes back to the pool the capture
-                // system may draw the next frame into the same buffer.
-                Direct3D11.CopyRegion(_context, _staging, _frameTexture, crop.X, crop.Y, crop.Width, crop.Height);
-                try
-                {
-                    mapped = Direct3D11.Map(_context, _staging);
-                }
-                catch (COMException ex)
-                {
-                    throw new FrameSourceException($"the GPU device stopped answering ({ex.Message})", ex);
-                }
+    /// <summary>
+    /// A frame watcher's sample, as <see cref="IGameFrameSource.SampleGrid"/> describes: the newest frame (after waiting for a
+    /// usable first frame as a capture does), its requested cells copied, scaled when the grid's image is not the frame's
+    /// own size, and reduced into <paramref name="into"/>; the check runs with the frame held, and a kept screenshot is
+    /// copied from that same frame before it is let go.
+    /// </summary>
+    public GridSample SampleGrid(in GridRequest request, byte[] into, CancellationToken cancel)
+    {
+        lock (_captureLock)
+        {
+            var start = Stopwatch.GetTimestamp();
+            long sequence;
+            bool satisfied;
+            Held? kept = null;
+            bool sampled;
+            lock (_frameLock)
+            {
+                WaitForFrameLocked(null, start + Stopwatch.Frequency * FrameRequest.WaitMs / 1000, cancel);
                 sequence = _sequence;
-                time = _frameTime;
-                copyMs = Stopwatch.GetElapsedTime(copyStart).TotalMilliseconds;
+                sampled = sequence != request.Seen;
+                if (sampled) ReduceCellsLocked(request, into);
+                satisfied = request.Evaluate?.Invoke(sampled) ?? false;
+                if (satisfied && request.KeepMaxEdge > 0) kept = CopyHeldLocked(request.Target);
             }
+            var frame = kept is { } k ? Finish(k, request.KeepMaxEdge, FrameCases.WaitSatisfied, 0) : null;
+            return new GridSample(sequence, sampled, satisfied, frame);
+        }
+    }
 
-            try
+    /// <summary>
+    /// Waits for the frame a request may take: the newest, after the first frame of a new session has been waited out
+    /// once, and with <paramref name="after"/> one composed after that time, until <paramref name="deadline"/>; the case
+    /// that applied. The caller holds both locks.
+    /// </summary>
+    private string WaitForFrameLocked(long? after, long deadline, CancellationToken cancel)
+    {
+        while (true)
+        {
+            if (_stopped) throw new FrameSourceException(_stopReason);
+            if (_frame != null && (_sequence > 1 || _firstFrameAccepted) && (after == null || _frameTime > after))
             {
-                var size = GameCapture.FitSize(physical.Size, request.MaxEdge);
-                var lease = LeaseOutput(size.Width * size.Height * 4);
-                var scaleStart = Stopwatch.GetTimestamp();
-                var pixels = (byte*)Unsafe.AsPointer(ref MemoryMarshal.GetArrayDataReference(lease.Buffer));
-                _scaler.Scale(mapped.Data, (int)mapped.RowPitch, crop.Width, crop.Height, pixels, size.Width * 4, size.Width, size.Height);
-                var scaleMs = Stopwatch.GetElapsedTime(scaleStart).TotalMilliseconds;
-                var bitmap = new Bitmap(size.Width, size.Height, size.Width * 4, System.Drawing.Imaging.PixelFormat.Format32bppArgb, (IntPtr)pixels);
-                bitmap.SetResolution(96, 96);
-                // A frame's time is the refresh it is shown at, which can still be ahead: age 0 then.
-                var age = Math.Max(0, SystemTicks(Stopwatch.GetTimestamp()) - time) / (double)TimeSpan.TicksPerMillisecond;
-                var captured = new ScreenCapture.Captured(bitmap, physical, GameCapture.WgcMethod) { Owner = lease };
-                return new WindowFrame(captured, new FrameInfo(sequence, Math.Round(age, 1), frameCase), waitMs, copyMs, scaleMs);
+                return after == null ? FrameCases.Newest : FrameCases.AfterInput;
             }
-            finally
+            var remaining = deadline - Stopwatch.GetTimestamp();
+            if (remaining <= 0)
             {
-                Direct3D11.Unmap(_context, _staging);
+                if (_frame == null) throw new FrameSourceException($"no frame arrived within {FrameRequest.WaitMs} ms of starting the capture");
+                _firstFrameAccepted = true;
+                return after == null ? FrameCases.Newest : FrameCases.NewestAfterWait;
             }
+            Monitor.Wait(_frameLock, TimeSpan.FromMilliseconds(Math.Ceiling(remaining * 1000.0 / Stopwatch.Frequency)));
+            cancel.ThrowIfCancellationRequested();
+        }
+    }
+
+    /// <summary>The held frame's content size and where <paramref name="target"/> lies in it; the caller holds both locks.</summary>
+    private (Rectangle Crop, Rectangle Physical) CropLocked(Rectangle target)
+    {
+        var content = new Size(Math.Min(_frameContent.Width, _frameTextureSize.Width), Math.Min(_frameContent.Height, _frameTextureSize.Height));
+        return GameCapture.FrameCrop(Native.GetVisibleWindowBounds(Hwnd), content, target)
+            ?? throw new FrameSourceException("the requested area is not inside the captured window");
+    }
+
+    /// <summary>A copy of the held frame, mapped, with what <see cref="Finish"/> needs to turn it into an image.</summary>
+    private readonly record struct Held(Direct3D11.Mapped Mapped, Rectangle Crop, Rectangle Physical, long Sequence, long Time, double CopyMs);
+
+    /// <summary>
+    /// Copies <paramref name="target"/> of the held frame into the staging texture and maps it; the caller holds both
+    /// locks and hands the result to <see cref="Finish"/>, which unmaps it.
+    /// </summary>
+    private Held CopyHeldLocked(Rectangle target)
+    {
+        var copyStart = Stopwatch.GetTimestamp();
+        var (crop, physical) = CropLocked(target);
+        EnsureStaging(crop.Width, crop.Height);
+        // The copy and the map happen while the frame is held: once it goes back to the pool the capture
+        // system may draw the next frame into the same buffer.
+        Direct3D11.CopyRegion(_context, _staging, _frameTexture, crop.X, crop.Y, crop.Width, crop.Height);
+        return new Held(MapStaging(), crop, physical, _sequence, _frameTime, Stopwatch.GetElapsedTime(copyStart).TotalMilliseconds);
+    }
+
+    private Direct3D11.Mapped MapStaging()
+    {
+        try
+        {
+            return Direct3D11.Map(_context, _staging);
+        }
+        catch (COMException ex)
+        {
+            throw new FrameSourceException($"the GPU device stopped answering ({ex.Message})", ex);
+        }
+    }
+
+    /// <summary>Scales a mapped copy to <paramref name="maxEdge"/> into the output buffer and unmaps it; the caller holds <see cref="_captureLock"/>.</summary>
+    private WindowFrame Finish(Held held, int maxEdge, string frameCase, double waitMs)
+    {
+        try
+        {
+            var size = GameCapture.FitSize(held.Physical.Size, maxEdge);
+            var lease = LeaseOutput(size.Width * size.Height * 4);
+            var scaleStart = Stopwatch.GetTimestamp();
+            var pixels = (byte*)Unsafe.AsPointer(ref MemoryMarshal.GetArrayDataReference(lease.Buffer));
+            _scaler.Scale(held.Mapped.Data, (int)held.Mapped.RowPitch, held.Crop.Width, held.Crop.Height, pixels, size.Width * 4, size.Width, size.Height);
+            var scaleMs = Stopwatch.GetElapsedTime(scaleStart).TotalMilliseconds;
+            var bitmap = new Bitmap(size.Width, size.Height, size.Width * 4, System.Drawing.Imaging.PixelFormat.Format32bppArgb, (IntPtr)pixels);
+            bitmap.SetResolution(96, 96);
+            // A frame's time is the refresh it is shown at, which can still be ahead: age 0 then.
+            var now = Stopwatch.GetTimestamp();
+            var age = Math.Max(0, SystemTicks(now) - held.Time) / (double)TimeSpan.TicksPerMillisecond;
+            var captured = new ScreenCapture.Captured(bitmap, held.Physical, GameCapture.WgcMethod) { Owner = lease };
+            var info = new FrameInfo(held.Sequence, Math.Round(age, 1), frameCase) { Shown = now - (long)(age * Stopwatch.Frequency / 1000) };
+            return new WindowFrame(captured, info, waitMs, held.CopyMs, scaleMs);
+        }
+        finally
+        {
+            Direct3D11.Unmap(_context, _staging);
+        }
+    }
+
+    /// <summary>
+    /// Reduces the requested cells of the held frame's grid into <paramref name="into"/>: copies only the frame pixels those
+    /// cells need (through the grid scaler when the grid's image is not the frame's own size), maps them and computes the
+    /// cells straight from the mapped memory. The caller holds both locks.
+    /// </summary>
+    private void ReduceCellsLocked(in GridRequest request, byte[] into)
+    {
+        var (crop, physical) = CropLocked(request.Target);
+        var image = GameCapture.FitSize(physical.Size, request.MaxEdge);
+        var pixels = ImageOps.ThumbnailPixels(image.Width, image.Height, GameGrid.Columns, GameGrid.Rows, request.Cells);
+        var direct = crop.Size == image;
+        var source = direct ? pixels : _gridScaler.SourceRect(crop.Width, crop.Height, image.Width, image.Height, pixels);
+        EnsureStaging(source.Width, source.Height);
+        Direct3D11.CopyRegion(_context, _staging, _frameTexture, crop.X + source.X, crop.Y + source.Y, source.Width, source.Height);
+        var mapped = MapStaging();
+        try
+        {
+            var pitch = (int)mapped.RowPitch;
+            var origin = mapped.Data - (long)source.Y * pitch - source.X * 4;
+            if (direct)
+            {
+                ImageOps.ThumbnailCells(origin, pitch, image.Width, image.Height, GameGrid.Columns, GameGrid.Rows, request.Cells, into);
+                return;
+            }
+            var stride = pixels.Width * 4;
+            if (_gridPixels == null || _gridPixels.Length < stride * pixels.Height)
+            {
+                _gridPixels = GC.AllocateUninitializedArray<byte>(stride * pixels.Height, pinned: true);
+            }
+            var scaled = (byte*)Unsafe.AsPointer(ref MemoryMarshal.GetArrayDataReference(_gridPixels));
+            _gridScaler.ScaleRegion(origin, pitch, crop.Width, crop.Height, scaled, stride, image.Width, image.Height, pixels);
+            ImageOps.ThumbnailCells(scaled - (long)pixels.Y * stride - pixels.X * 4, stride, image.Width, image.Height,
+                GameGrid.Columns, GameGrid.Rows, request.Cells, into);
+        }
+        finally
+        {
+            Direct3D11.Unmap(_context, _staging);
         }
     }
 
@@ -513,6 +632,7 @@ internal sealed unsafe class WgcSession
             _winrtDevice?.Dispose();
             Direct3D11.Release(ref _device);
             _output = null;
+            _gridPixels = null;
         }
     }
 

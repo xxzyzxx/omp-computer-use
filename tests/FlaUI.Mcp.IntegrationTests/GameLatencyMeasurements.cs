@@ -85,8 +85,10 @@ public class GameLatencyMeasurements
         rows.AddRange(await ScreenshotsAsync(game, window.Handle, notes));
         rows.Add(await InputToStateAsync(game));
         rows.Add(await InputToPixelAsync(game, window));
-        rows.AddRange(await InProcessLoopAsync(window.Handle, notes));
-        rows.AddRange(await StdioLoopAsync(game, notes));
+        rows.AddRange(await InProcessLoopAsync(window.Handle, notes, EventsLoop));
+        rows.AddRange(await StdioLoopAsync(game, notes, EventsLoop));
+        rows.AddRange(await InProcessLoopAsync(window.Handle, notes, StateLoop));
+        rows.AddRange(await StdioLoopAsync(game, notes, StateLoop));
         return new Mode(label, rows, notes);
     }
 
@@ -228,18 +230,29 @@ public class GameLatencyMeasurements
         return new Series(name, values);
     }
 
-    // ----- loop rate: one key tap + screenshot per call, back to back -----
+    // ----- loop rate, back to back: one key tap + screenshot per call (events), or one held key + screenshot (state) -----
 
-    private static object LoopArguments(string window) => new
+    /// <summary>One kind of game loop: its row prefix, its call arguments for a window, what one call sends and what that is.</summary>
+    private sealed record Loop(string Prefix, Func<string, object> Arguments, string Subject, string Detail);
+
+    private static readonly Loop EventsLoop = new("loop", window => new
     {
         window,
         events = new object[] { new { @do = "key", key = "x" } },
         screenshot = true
-    };
+    }, "the sequence", "one 50 ms tap");
 
-    private async Task<IEnumerable<Series>> InProcessLoopAsync(string handle, Dictionary<string, string> notes)
+    /// <summary>A model driving a game frame by frame: the same key held under a 500 ms limit, a screenshot with every state.</summary>
+    private static readonly Loop StateLoop = new("state loop", window => new
     {
-        var args = JsonSerializer.SerializeToElement(LoopArguments(handle));
+        window,
+        state = new { keys = new[] { "x" }, ttl_ms = 500 },
+        screenshot = true
+    }, "the state", "applied, returns at once");
+
+    private async Task<IEnumerable<Series>> InProcessLoopAsync(string handle, Dictionary<string, string> notes, Loop loop)
+    {
+        var args = JsonSerializer.SerializeToElement(loop.Arguments(handle));
         await _f.FunctionalRegistry.ExecuteToolAsync("windows_game_input", args); // warm-up
         var auditMark = AuditRecords().Count;
         var (perCall, rate) = await LoopAsync(async () =>
@@ -247,25 +260,26 @@ public class GameLatencyMeasurements
             var result = await _f.FunctionalRegistry.ExecuteToolAsync("windows_game_input", args);
             Assert.True(result.IsError != true && result.Content.Any(c => c.Type == "image"), $"windows_game_input failed: {result.Content[0].Text}");
         });
-        notes["loop in-process"] = rate;
+        GameInput.ReleaseAll(); // a state loop leaves its key held until its limit
+        notes[$"{loop.Prefix} in-process"] = rate;
         var records = AuditRecords().Skip(auditMark).Where(r => (string?)r["tool"] == "windows_game_input").ToList();
         var timings = records.Select(r => r["timing"]!).ToList();
         var stages = timings.Select(t => (t["capture_ms"] is { } c ? (double)c : 0) + (t["scale_ms"] is { } s ? (double)s : 0) + (t["encode_ms"] is { } e ? (double)e : 0)).ToList();
         var rest = records.Select((r, i) => (int)r["duration_ms"]! - (double)timings[i]["inject_ms"]! - Values(new[] { timings[i] }, "wait_ms")[0] - stages[i]).ToList();
         return new[]
         {
-            new Series("loop in-process: ms per call", perCall),
-            new Series("loop in-process: inject_ms of the sequence (one 50 ms tap)", Values(timings, "inject_ms")),
-            new Series("loop in-process: wait for the first frame after the sequence", Values(timings, "wait_ms")),
-            new Series("loop in-process: capture + scale + encode", stages),
-            new Series("loop in-process: rest of the call (registry, audit, JSON, base64)", rest)
+            new Series($"{loop.Prefix} in-process: ms per call", perCall),
+            new Series($"{loop.Prefix} in-process: inject_ms of {loop.Subject} ({loop.Detail})", Values(timings, "inject_ms")),
+            new Series($"{loop.Prefix} in-process: wait for the first frame after {loop.Subject}", Values(timings, "wait_ms")),
+            new Series($"{loop.Prefix} in-process: capture + scale + encode", stages),
+            new Series($"{loop.Prefix} in-process: rest of the call (registry, audit, JSON, base64)", rest)
         };
     }
 
-    private static async Task<IEnumerable<Series>> StdioLoopAsync(GameTestAppProcess game, Dictionary<string, string> notes)
+    private static async Task<IEnumerable<Series>> StdioLoopAsync(GameTestAppProcess game, Dictionary<string, string> notes, Loop loop)
     {
         await using var server = await McpServerProcess.StartAsync(TestAppFixture.GameProfile());
-        var args = LoopArguments(game.HwndArgument);
+        var args = loop.Arguments(game.HwndArgument);
         async Task Call()
         {
             var result = await server.CallToolAsync("windows_game_input", args).WaitAsync(TimeSpan.FromSeconds(30));
@@ -274,8 +288,9 @@ public class GameLatencyMeasurements
         }
         await Call(); // warm-up
         var (perCall, rate) = await LoopAsync(Call);
-        notes["loop stdio"] = rate;
-        return new[] { new Series("loop stdio (server exe, JSON + base64): ms per call", perCall) };
+        await server.CallToolAsync("windows_game_input", new { release_all = true }).WaitAsync(TimeSpan.FromSeconds(30));
+        notes[$"{loop.Prefix} stdio"] = rate;
+        return new[] { new Series($"{loop.Prefix} stdio (server exe, JSON + base64): ms per call", perCall) };
     }
 
     /// <summary>Calls back to back for at least <see cref="LoopMs"/> and <see cref="Samples"/> calls.</summary>
@@ -339,7 +354,8 @@ public class GameLatencyMeasurements
             sb.AppendLine($"{title}:");
             foreach (var mode in new[] { a, b })
             {
-                sb.AppendLine($"- {mode.Label}: client {mode.Notes["client"]}, capture {mode.Notes["method"]}, {mode.Notes["image"]}; loop in-process {mode.Notes["loop in-process"]}; loop stdio {mode.Notes["loop stdio"]}.");
+                sb.AppendLine($"- {mode.Label}: client {mode.Notes["client"]}, capture {mode.Notes["method"]}, {mode.Notes["image"]}; loop in-process {mode.Notes["loop in-process"]}; " +
+                    $"loop stdio {mode.Notes["loop stdio"]}; state loop in-process {mode.Notes["state loop in-process"]}; state loop stdio {mode.Notes["state loop stdio"]}.");
             }
             sb.AppendLine();
             sb.AppendLine($"| Measurement | {a.Label} median | p90 | n | {b.Label} median | p90 | n |");

@@ -56,7 +56,8 @@ How it runs (`WgcFrameSource`, core library):
   per-frame allocation on the steady path.
 - The crop is the client rectangle within the window's DWM extended frame bounds
   (what the capture item covers), in physical pixels, so image pixels map onto the
-  viewport exactly as the screen copy's did and `mouse_to` / `ImageFrame` are unchanged.
+  viewport exactly as the screen copy's did (see "Absolute game actions are bound to
+  a frame" for how `mouse_to` uses that mapping).
 - The session stops, releasing its pool, textures and device, after 5 s without a
   request, when its window is gone (checked every 500 ms; `GraphicsCaptureItem.Closed`
   did not fire for the test target), on the kill switch (`SafetyGate.KillSwitchEngaged`)
@@ -248,8 +249,10 @@ fallbacks (see "Capture: which path for which window"). Game frames are JPEG unl
 call asks for `format: "png"` (`gameImageFormat`, `jpegQuality`): a real game frame is
 noise to PNG, and on the detailed test scene JPEG was 5–10 times smaller and 10–20
 times faster to encode (see "Game-loop latency"). Game frames carry no freshness
-thumbnail: the `stale_image` gate already exempted game windows, and `mouse_to` takes
-image pixels through the same `ImageFrame` mapping as before.
+thumbnail: the `stale_image` gate exempts game windows, and `mouse_to` has checks of its
+own (see "Absolute game actions are bound to a frame"). A game screenshot keeps the
+grid of its image instead, the baseline of a later change-driven wait (see
+"Change-driven waits for game windows").
 
 Button presses and wheel notches act at the cursor, not at the window in front, so
 they are refused (`cursor_outside_game`) unless the cursor is over the game window:
@@ -309,6 +312,212 @@ frame latency of one, as current Direct3D games do, instead of WGL.
 M9 also showed that a screen copy taken in the first few hundred milliseconds after a
 window appears can catch DWM's open animation (the window faded and scaled over what
 was behind it); the tests wait until the strip reads back from the screen.
+
+Two panels give change-driven waits named parts of the picture: the change panel
+switches colour a fixed delay (`--panel-delay`, 300 ms) after the panel key
+(`--panel-key`, P) goes down, and the side channel records the frame and QPC time
+that first drew the new colour; the static panel never changes. Both are drawn above
+the moving bar, the grid, the click marker and the detail, so in the detailed scene
+they are the only still parts of the picture.
+
+## Change-driven waits for game windows
+
+What: `wait_change` and `wait_still` events inside a `windows_game_input` sequence,
+and `stable` / `changed` of `windows_wait` on a game window, decided on the game's
+picture. `screenshot: true` on `windows_wait` returns the frame that satisfied it.
+
+Why: a game has no UI Automation events and redraws every frame, so the settle logic
+skips game windows and a model could only wait blind: in the audit log, 27 wait-only
+game calls cost 578 s of 69 minutes. Windows.Graphics.Capture already delivers
+timestamped frames cheaply, so waiting on the picture costs little.
+
+The rules (`FrameWatcher`, `GameWatch`, `GameGrid` in the core library; the server
+parses arguments and shapes results):
+
+- A frame that arrives is not a change: a game presents every frame whether or not
+  its pixels differ. The picture is reduced to the settle grid (`ScreenSettle`,
+  192×120 cells of mean luminance) laid over the client area, with the cell
+  boundaries `ImageOps.Thumbnail` draws. A region given in image pixels is widened to
+  the whole cells it touches. **Change**: at least `min_change` (default 0.02) of the
+  region's cells differ by `ScreenSettle.CellDelta` or more from the baseline, which
+  is the frame when the wait started or the grid of the screenshot named in `since`.
+  **Still**: a `SettleTracker` with the wait's `tolerance` (default 0.005, the settle
+  logic's own) sees no motion for `quiet_ms` (default 200). With both conditions
+  (`windows_wait` with `stable` and `changed`) both must hold on the same sample.
+- Sampling: the newest frame, at most every 33 ms; when no frame arrived since the
+  last sample (a static screen produces none), nothing moved. Only the pixels of the
+  region's cells are copied out of the frame texture into the session's staging
+  texture, scaled with `FrameScaler.ScaleRegion` when the grid's image is not the
+  frame's own size, and reduced with `ImageOps.ThumbnailCells`; the result equals
+  those cells of a game screenshot of that size (unit-tested: a partial scale and a
+  partial thumbnail equal the same pixels of the whole). The first version slept with
+  a timed wait, which rounds up to the 15.6 ms system tick, so samples came about
+  every 47 ms and the panel test saw up to 73 ms from the switch to the call's
+  return; the watcher now sleeps on a high-resolution waitable timer together with
+  the cancellation handle (`Native.PreciseSleep`), without raising the timer
+  resolution of the process.
+- A wait allocates its grids once and a sample allocates nothing: the frame source
+  keeps its staging texture, a scaler and a pixel buffer for grid samples, and the
+  comparisons work in place (a unit test counts the bytes a wait of 1,000 samples
+  allocates against one of 10).
+- Profiles whose capture is not `wgc`, and a frame source that fails, fall back to
+  screen copies of the client area about every 50 ms, BitBlt into the reused buffer
+  of a `WindowSampler`. A screen copy shows the game only while it is in front, so
+  that fallback refuses (`focus_lost`) when the game is behind; the ordinary window
+  capture is not used for waits. Every screen copy counts as a new picture.
+- Baselines: every game screenshot taken through `wgc` or the screen copy keeps the
+  grid of its image, 23,040 bytes (`ImageFrame.Grid`); the frame store keeps 24
+  images, so at most 553 KB. A wait with `since` reduces its samples at that image's
+  size, so its cells are the same cells; a `since` image taken at another client size
+  counts as changed at once (ratio 1). Zooms and the ordinary window capture keep no
+  grid. Regions and `since` are resolved and checked before the first event of a
+  sequence goes out.
+- Inside a sequence the wait runs on a thread of its own and checks for user activity
+  before every sample, as `wait` does; a wait that times out does not stop the
+  sequence, and the result lists each wait with `satisfied`, `waited_ms`, the last
+  ratio and the capture `method`. The 30 s budget of a call counts each wait's
+  `timeout_ms`.
+- `windows_wait screenshot: true`: the frame whose sample satisfied the wait is
+  copied while the frame source still holds it, so the image is that frame
+  (`frame.case: "wait_satisfied"`); on a timeout it is the newest frame. The tool
+  hands it to the nested `windows_screenshot` (`ToolContext.GameShot`), which returns
+  it in the same form as any game screenshot.
+- On windows that are not games, `windows_wait` is unchanged and refuses the new
+  arguments (`changed`, `quiet_ms`, `tolerance`, `region`, `image_id`, `screenshot`,
+  `format`) with `bad_request`: extending the PrintWindow settle sampler with regions
+  and kept frames would be a second implementation of the same rules for no caller.
+
+Limits: in an animated 3D scene `changed` is satisfied at once and `stable` never,
+unless a region covers a HUD element or a menu panel, or the tolerance is raised.
+A region's edge cells include a few pixels outside it. A screen-copy screenshot
+larger than `max_edge` is scaled by GDI+ while samples are area-averaged, so a
+`since` baseline from such an image can differ by a few levels at sharp edges.
+
+Measured on the development machine (M9, the 1280×720 window, Debug): from the frame
+that drew the panel's new colour to the return of the `windows_game_input` call whose
+`wait_change` watched it, 27–57 ms over three rounds with `wgc`, 19–21 ms through
+screen copies.
+
+## Absolute game actions are bound to a frame
+
+What: `mouse_to {x, y, image_id?}` in `windows_game_input` takes its image pixel from
+one frame, places it in the game's client area through that frame's geometry, and is
+checked against that frame right before the cursor moves.
+
+Why: `image_id` defaults to "latest", and with frames arriving continuously (a
+`screenshot: true` after every sequence, waits that keep frames) "latest" is a race;
+game frames were exempt from every freshness check, so nothing noticed a window that
+changed size or a menu that was gone.
+
+How it mapped before: through the frame's stored screen rectangle. `ImageFrame.ToPhysical`
+is `SourcePhysical.Location + image / Scale`, and a game frame's `SourcePhysical` is the
+client area on screen at capture time, so a window that moved after the screenshot got
+the cursor at the old screen position, in whatever lay there now (the pointer check
+could still let it through when the moved window covered that point).
+
+How it maps now (`GameFrameBinder`, core library): image pixel → client coordinate
+through the bound frame's geometry (`SourcePhysical` relative to the client origin the
+frame recorded, `ImageFrame.ClientOrigin`, divided by the frame's scale) → screen
+through the window's current client origin (`ClientToScreen`). A frame of the whole
+window (the ordinary window capture fallback) or of a clipped client area maps the
+same way, since only its offset from the client origin matters.
+
+The rules, all checked in the core right before the cursor moves, for every absolute
+event (`stale_image` with `data.reason`, nothing of the event sent):
+
+- the bound frame exists and is a game frame of this window, else `unknown_frame`
+  (this replaces the old `unknown_image` / `no_screenshot` errors of `mouse_to`, and an
+  image of another window is no longer mapped onto the game);
+- the client area has the size it had when the frame was taken
+  (`ImageFrame.ClientSize`), else `window_resized`;
+- with `max_frame_age_ms` (per event, or once for the sequence) the frame is not older
+  than that, else `frame_too_old`; the age counts from the refresh a captured frame
+  was composed for (`FrameInfo.Shown`), or from just before a screen copy;
+- with `verify: "patch"` (per event, or once for the sequence; the default
+  `"geometry"` is the two checks above) the freshness gate's patch comparison
+  (`Freshness.PatchCells` / `PatchChange`) runs on the game image: the square of 64
+  logical pixels around the target (the monitor's DPI scale times the frame's scale,
+  in image pixels) of the bound frame against the same cells of a new capture at the
+  same image size; a change is `pixels_changed_at_target`. It is opt-in because a
+  moving scene changes under every target.
+
+A refusal stops the sequence at that event, releases what the sequence holds (the same
+path as every other mid-sequence failure) and reports `executed` and `total` with
+`image_id` and `reason`. The result's `bound` names, per absolute event that ran, the
+frame it was bound to and that frame's age.
+
+What frames retain for this: the client origin and size and the picture's timestamp
+(a few bytes) on every game frame, and for the patch comparison the quarter-scale
+luminance of the returned image (`ImageFrame.ImageLuma`, one byte per 4×4 image
+pixels: 57,600 bytes at 1280×720, 86,632 at 1568×882) on the newest four game
+screenshots only (`FrameStore.GamePatchFrames`; older ones drop it when a newer one
+arrives), so at most about 350 KB at the default edge. `verify: "patch"` on an older
+frame or a zoom is refused as `frame_too_old`: its pixels are no longer kept.
+`ImageLuma` is computed only for images of exactly the client area (Windows.Graphics.
+Capture or the screen copy), like the grid.
+
+M9 moves and resizes the game window it started and reads the clicks from the side
+channel. The development machine's cursor also moved by itself during these runs (14
+one-pixel moves in 5 s with no test running: a hand resting on the mouse or a remote
+desktop client), which can displace a click between `mouse_to` and `click`; a click
+whose position check fails is run once more and logged, as the tests do for other
+interference from outside.
+
+## State-style game input with a dead-man limit
+
+What: `windows_game_input` takes, instead of `events`, a `state {keys, buttons, tap,
+look: {dx, dy, ms=100}, ttl_ms=1000}`: the complete input the game should have from now
+on. The call applies it and returns at once; a dead-man limit releases everything when
+no new state arrives within `ttl_ms` (100..10000).
+
+Why: a model that drives a game frame by frame (look, decide, act) cannot hold W
+through a sequence, because a sequence blocks until it is done and the model sees no
+frame meanwhile; `keep_held` holds across calls but nothing ends the hold when the
+model stops sending, except the 60 s cap. A state is the opposite contract: it holds
+only as long as the model keeps renewing it.
+
+How (`GameInputState`, core library, behind `GameInput.State`):
+
+- Every state replaces the previous one completely. It is diffed against everything
+  the game path holds (not only what the last state held, so it also replaces what a
+  `keep_held` sequence left down), minus keys still down from a tap: releases first,
+  then presses. A key or button the state lists that is still down from a tap is not
+  pressed again and stays down.
+- `tap` presses each key or button now and releases it 50 ms later on its own timer,
+  without adding it to the held set. A held key cannot also be tapped (bad_request).
+- `look` sends the relative movement on an 8 ms timer, each step everything due by
+  now, so the steps add up to exactly dx, dy by `ms` however late a timer call comes.
+  A new state stops a running look; what it had not sent is reported as
+  `look_dropped`, never sent later.
+- The limit runs on a timer: when it fires (or late; an early call re-arms for the
+  rest), everything held is released and a look stops. An empty state releases
+  everything and arms no limit. Each state with something held renews the 60 s cap
+  of held game input.
+- The timers come from a `TimeProvider` (the system's in the server), so the unit tests
+  run the limit, taps and look on a manual clock at exact milliseconds. They are never
+  the tool call's: the call has returned.
+- A button press or tap is refused whole (`cursor_outside_game`, now checked in the
+  core `GameInput.EnsureCursorOnGame`, which the event path uses too) while the cursor
+  is not over the game; a state that would complete the kill-switch chord with its own
+  modifiers is refused whole. A refused state changes nothing: the previous one stays
+  in force with its limit.
+- With events: a sequence starts from the held set and suspends the state's limit and
+  look while it runs. Without `keep_held` it releases everything at its end, which ends
+  the state; with `keep_held` what it leaves held is under the state's `ttl_ms` again,
+  counted from its end. `state` and `events` are exactly one of per call (bad_request
+  for both or neither); `release_all` is separate; `keep_held`, `max_frame_age_ms` and
+  `verify` are refused with a state.
+- Release paths: everything that releases all game input (the kill switch, the
+  foreground watchdog when the game loses the foreground, `release_all`, a tool timeout
+  or cancellation, server shutdown) goes through `GameInput.ReleaseAll`, which first
+  ends the state (limit, look and pending taps). User activity seen by a state call
+  releases what the previous state held. Held keys stay reported to the input watchdog
+  process as before, so a killed server releases them within its 2 s.
+
+Measured on the development machine (M9, Debug, in-process): a state call with one key
+returned in 0.6 ms; under `ttl_ms` 1000 the game saw the key held 1005–1014 ms; after a
+`keep_held` sequence under `ttl_ms` 400 the key came up 419–429 ms after the call
+returned.
 
 ## Game-loop latency
 
@@ -408,6 +617,48 @@ and input to pixel at the default window size are the same within noise (the gam
 frame rate and composition set them, not the capture). On the flat scene JPEG is larger
 than PNG (46,902 against 27,610 bytes at 1280×720); `format: "png"` remains for that.
 
+### Waits, frame binding and the state loop
+
+`scripts/measure-game-latency.ps1`, 2026-12-19, same machine, Debug: "before" is commit
+4af7a4d (before change-driven waits), "after" is the state interface on top of the
+waits and the frame binding. The script now also runs a state loop: `state {keys: ["x"],
+ttl_ms: 500}` + `screenshot: true` per call, back to back, the way a model drives a game
+frame by frame. Cells are median (p90) ms per call, then calls per second.
+
+| Loop | before, in-process | after, in-process | before, stdio | after, stdio |
+|---|---:|---:|---:|---:|
+| events, 1280×720 flat | 115.7 (131.1), 8.58/s | 119.4 (131.0), 8.35/s | 117.4 (129.0), 8.47/s | 119.2 (138.4), 8.13/s |
+| events, 3840×2160 GL flat | 350.6 (358.4), 2.86/s | 352.5 (360.7), 2.83/s | 354.4 (360.3), 2.83/s | 355.4 (358.8), 2.84/s |
+| events, 1280×720 detailed | 118.0 (131.3), 8.44/s | 118.8 (131.7), 8.37/s | 125.0 (135.9), 7.95/s | 130.8 (145.3), 7.68/s |
+| events, 3840×2160 GL detailed | 351.6 (361.2), 2.85/s | 354.8 (368.8), 2.82/s | 357.8 (364.6), 2.80/s | 357.1 (365.0), 2.79/s |
+| events, flip model flat | 132.7 (147.9), 7.57/s | 136.4 (163.3), 7.12/s | 133.8 (148.8), 7.46/s | 139.7 (163.9), 7.01/s |
+| events, flip model detailed | 133.3 (148.0), 7.51/s | 132.9 (150.9), 7.37/s | 142.0 (155.2), 6.97/s | 141.3 (155.7), 6.93/s |
+| state, 1280×720 flat | — | 53.8 (65.3), 18.09/s | — | 56.7 (72.3), 16.97/s |
+| state, 3840×2160 GL flat | — | 282.0 (293.2), 3.52/s | — | 285.6 (292.1), 3.50/s |
+| state, 1280×720 detailed | — | 56.9 (70.1), 17.26/s | — | 50.2 (52.9), 19.22/s |
+| state, 3840×2160 GL detailed | — | 285.9 (292.1), 3.49/s | — | 291.3 (298.2), 3.51/s |
+| state, flip model flat | — | 68.6 (84.6), 13.63/s | — | 69.8 (86.4), 13.55/s |
+| state, flip model detailed | — | 74.6 (84.4), 13.37/s | — | 80.8 (92.8), 12.23/s |
+
+Where a call goes, 1280×720 flat window, in-process: the events call before 63.4 ms
+injection (the 50 ms tap), 45.0 ms waiting for the first frame after it, 5.9 ms capture +
+scale + encode, 0.4 ms rest; after 63.2 / 45.3 / 6.9 / 3.7 ms. The state call 0.0 ms
+applying the state, 43.4 ms waiting for the first frame after it, 6.1 ms capture + scale +
+encode, 3.3 ms rest. A state loop is about twice the events loop's rate because nothing in
+it waits for the input: the key stays down between calls, and only the frame wait (three
+display refreshes after the call) remains. In borderless full screen with OpenGL the
+capture stays frozen, so both loops wait the full 250 ms for a frame that never comes.
+
+What got slower: the rest of the audited call, 0.2–0.8 ms before and 3.3–5.6 ms after
+(the screenshot call alone 7.7 → 10.6 ms at 1280×720, 23.7 → 28.0 ms at 3840×2160). Every
+game screenshot now reduces its image to the 192×120 grid (the `since` baseline of a
+change-driven wait) and to quarter-scale luminance (the patch check of `verify:
+"patch"`), between the scale and encode stages and outside both timings: two passes over
+the image, unoptimised in Debug. In a Release run of the same script (after only) the
+rest is 1.1–2.4 ms; the 1280×720 flat loops run at 116.8 (135.6) ms, 8.32 calls/s for
+events and 49.9 (52.4) ms, 19.65 calls/s for the state loop (19.61 over stdio), and the
+3840×2160 GL state loop at 268.0 (280.5) ms, 3.71 calls/s.
+
 Publish size: the self-contained win-x64 publish (`scripts/publish.ps1`'s command) grew
 from 152,722,039 bytes in 254 files to 179,391,781 bytes in 256 files (+26.7 MB,
 +17.5 %): `Microsoft.Windows.SDK.NET.dll` (the Windows SDK projection, 26 MB) and
@@ -476,7 +727,8 @@ without UI Automation needs to see and drive a window safely: capture and pixels
 (`ScreenCapture`, `WindowSampler`, `GameCapture`, the game frame source
 `WgcFrameSource` with `Direct3D11` and `FrameScaler`, `Monitors`, `ImageFrame.cs`, the pure
 settle logic `ScreenSettle`/`SettleTracker`/`ScreenChange`, the pure freshness
-comparisons `Freshness`), input (`Injector`, `HeldInput`,
+comparisons `Freshness`, the change-driven waits `FrameWatcher`/`GameWatch`/`GameGrid`, the frame binding of
+absolute game actions `GameFrameBinder`), input (`Injector`, `HeldInput`, the state applier `GameInputState`,
 `KeyChords`, `ScanCodes`, `GameInput`, `GameSequence`, `GameProfiles`,
 `GameProcessTracker`, `WindowActivation`), the safety primitives (`InputWatchdog`,
 `InputWatchdogProcess`, `KillSwitch`, `InputMonitor`, `SafetyState`, `HotkeyParser`,

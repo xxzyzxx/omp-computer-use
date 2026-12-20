@@ -29,6 +29,32 @@ public static class FrameLayout
     /// <summary>Default reaction key: Space (scan code 0x39).</summary>
     public const int DefaultReactionScanCode = 0x39;
 
+    /// <summary>
+    /// The change panel's two colours, RGB: it shows the first until the panel key goes down, switches a fixed delay later
+    /// and back on the next press. Their luminances differ by about 70 of 255, far above any grid's change threshold.
+    /// </summary>
+    public static readonly (byte R, byte G, byte B) PanelA = (60, 90, 200), PanelB = (230, 160, 30);
+
+    /// <summary>The static panel's colour: it never changes, also over the detailed scene.</summary>
+    public static readonly (byte R, byte G, byte B) StaticPanel = (180, 180, 190);
+
+    /// <summary>Default panel key: P (scan code 0x19).</summary>
+    public const int DefaultPanelScanCode = 0x19;
+
+    /// <summary>Default delay from the panel key going down to the change panel switching colour, in ms.</summary>
+    public const int DefaultPanelDelayMs = 300;
+
+    /// <summary>
+    /// The change panel, right of the scene's middle: 19 % of the width, 30 % of the height. Drawn above the moving bar, the
+    /// grid, the click marker and the detail, so nothing but the panel key changes it.
+    /// </summary>
+    public static (double X, double Y, double W, double H) ChangePanelRect(double width, double height)
+        => (0.78 * width, 0.12 * height, 0.19 * width, 0.30 * height);
+
+    /// <summary>The static panel, below the change panel and the same size; nothing ever changes it.</summary>
+    public static (double X, double Y, double W, double H) StaticPanelRect(double width, double height)
+        => (0.78 * width, 0.50 * height, 0.19 * width, 0.30 * height);
+
     public static double Cell(double width) => width / CellsAcross;
 
     /// <summary>Left, top, width and height of strip cell <paramref name="index"/>.</summary>

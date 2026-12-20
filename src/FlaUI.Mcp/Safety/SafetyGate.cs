@@ -126,11 +126,11 @@ public sealed class SafetyGate
     /// </summary>
     public void EnsurePointerTarget(WindowInfo target, System.Drawing.Point physical, bool activate = true)
     {
-        if (PointBelongsTo(target.Hwnd, physical, out var hit)) return;
+        if (WindowActivation.PointBelongsTo(target.Hwnd, physical, out var hit)) return;
         if (activate)
         {
             WindowActivation.BringToForeground(target);
-            if (PointBelongsTo(target.Hwnd, physical, out hit)) return;
+            if (WindowActivation.PointBelongsTo(target.Hwnd, physical, out hit)) return;
         }
         if (hit == IntPtr.Zero)
         {
@@ -143,25 +143,6 @@ public sealed class SafetyGate
         throw new ToolException("occluded",
             $"Physical ({physical.X},{physical.Y}) of {target.Handle} ({target.ProcessName}) is covered by \"{title}\" ({exe}). No mouse input was sent.",
             $"If the covering window is a popup or dialog you meant to use, windows_snapshot it and act on its refs; otherwise move or close it, or call windows_focus window={target.Handle}, then retry.");
-    }
-
-    /// <summary>
-    /// True when the window under <paramref name="physical"/> is <paramref name="target"/> or a window it owns;
-    /// <paramref name="hit"/> is the top-level window found there.
-    /// </summary>
-    internal static bool PointBelongsTo(IntPtr target, System.Drawing.Point physical, out IntPtr hit)
-    {
-        var at = Native.WindowFromPoint(new Native.POINT { X = physical.X, Y = physical.Y });
-        hit = at != IntPtr.Zero ? Native.GetAncestor(at, Native.GA_ROOT) : IntPtr.Zero;
-        if (hit == IntPtr.Zero) hit = at;
-        // Walk the owner chain: popups, menus and dialogs are separate top-level windows owned by the target.
-        var current = hit;
-        for (var i = 0; i < 8 && current != IntPtr.Zero; i++)
-        {
-            if (current == target) return true;
-            current = Native.GetWindow(current, Native.GW_OWNER);
-        }
-        return false;
     }
 
     public void EnsureNotPasswordField(bool isPassword, string targetDescription)

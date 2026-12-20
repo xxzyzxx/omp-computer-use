@@ -72,15 +72,16 @@ public static class Freshness
     /// <summary>
     /// Null when the patch <paramref name="cells"/> of the frame's quarter-scale copy still matches
     /// <paramref name="after"/> (the same cells of the recapture, row-major); otherwise how many cells changed
-    /// against <see cref="PatchChangeLimit"/>. Pure; unit-tested.
+    /// against <see cref="PatchChangeLimit"/>. <paramref name="space"/> names the pixels <paramref name="target"/> is in
+    /// (physical for a desktop capture, image for a game frame, whose copy is of its image). Pure; unit-tested.
     /// </summary>
-    public static string? PatchChange(LumaGrid before, Rectangle cells, byte[] after, Point target, double dpiScale)
+    public static string? PatchChange(LumaGrid before, Rectangle cells, byte[] after, Point target, double dpiScale, string space = "physical")
     {
         var changed = ChangedCells(before, cells, after);
         var limit = PatchChangeLimit(dpiScale);
         return changed < limit
             ? null
-            : $"{changed} of {cells.Width * cells.Height} cells changed around physical ({target.X},{target.Y}), limit {limit}";
+            : $"{changed} of {cells.Width * cells.Height} cells changed around {space} ({target.X},{target.Y}), limit {limit}";
     }
 
     /// <summary>Cells of the patch whose luminance differs by <see cref="PatchCellChangeLimit"/> or more. Pure; unit-tested.</summary>

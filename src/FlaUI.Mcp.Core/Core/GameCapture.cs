@@ -153,13 +153,19 @@ public static class GameCapture
     }
 
     /// <summary>The window's client rectangle in physical screen pixels, clipped to the desktop; null when empty.</summary>
-    public static Rectangle? ClientRectOnScreen(IntPtr hwnd)
+    public static Rectangle? ClientRectOnScreen(IntPtr hwnd) => ClientRect(hwnd, Monitors.VirtualScreen());
+
+    /// <summary>
+    /// <see cref="ClientRectOnScreen"/> clipped to a desktop rectangle the caller already has: no allocation, for a frame
+    /// watcher that asks before every sample (the window may move during a wait).
+    /// </summary>
+    internal static Rectangle? ClientRect(IntPtr hwnd, Rectangle desktop)
     {
         if (!Native.GetClientRect(hwnd, out var rect) || rect.Width <= 0 || rect.Height <= 0) return null;
         var origin = new Native.POINT { X = 0, Y = 0 };
         if (!Native.ClientToScreen(hwnd, ref origin)) return null;
         var client = new Rectangle(origin.X, origin.Y, rect.Width, rect.Height);
-        client.Intersect(Monitors.VirtualScreen());
+        client.Intersect(desktop);
         return client.Width > 0 && client.Height > 0 ? client : null;
     }
 

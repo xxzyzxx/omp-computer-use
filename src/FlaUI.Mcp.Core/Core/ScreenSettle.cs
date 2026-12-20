@@ -41,9 +41,12 @@ public static class ScreenSettle
         return changed;
     }
 
-    /// <summary>True when more than <see cref="MotionRatio"/> of the cells changed between two consecutive samples.</summary>
-    public static bool IsMotion(byte[] previous, byte[] current)
-        => ChangedCells(previous, current) > MotionRatio * Math.Max(previous.Length, current.Length);
+    /// <summary>
+    /// True when more than <paramref name="tolerance"/> (default <see cref="MotionRatio"/>) of the cells changed between two
+    /// consecutive samples.
+    /// </summary>
+    public static bool IsMotion(byte[] previous, byte[] current, double tolerance = MotionRatio)
+        => ChangedCells(previous, current) > tolerance * Math.Max(previous.Length, current.Length);
 
     /// <summary>
     /// Bounding box of the changed cells of two <see cref="GridColumns"/> x <see cref="GridRows"/> grids in the
@@ -81,23 +84,25 @@ public static class ScreenSettle
 
 /// <summary>
 /// Decides when a series of samples has settled. Pure, no I/O: the caller passes the clock in. A sample that
-/// differs from the previous one by more than <see cref="ScreenSettle.MotionRatio"/> of its cells (the
-/// baseline counts as the previous one for the first sample), or has another length, is motion. Settled
-/// means nothing moved or changed structure for the quiet window, which never starts before <c>startMs</c>;
+/// differs from the previous one by more than the tolerance (<see cref="ScreenSettle.MotionRatio"/> unless given) of
+/// its cells (the baseline counts as the previous one for the first sample), or has another length, is motion.
+/// Settled means nothing moved or changed structure for the quiet window, which never starts before <c>startMs</c>;
 /// only <see cref="Observe"/> reports it, so at least one sample has always been observed.
 /// </summary>
 public sealed class SettleTracker
 {
     private readonly long _startMs;
     private readonly int _quietMs;
+    private readonly double _tolerance;
     private long _lastMotionMs = long.MinValue;
     private long _lastExternalMs = long.MinValue;
 
-    public SettleTracker(byte[]? baseline, long startMs, int quietMs = ScreenSettle.QuietMs)
+    public SettleTracker(byte[]? baseline, long startMs, int quietMs = ScreenSettle.QuietMs, double tolerance = ScreenSettle.MotionRatio)
     {
         Last = baseline;
         _startMs = startMs;
         _quietMs = quietMs;
+        _tolerance = tolerance;
     }
 
     /// <summary>Most recent sample; the baseline until one is observed.</summary>
@@ -119,7 +124,7 @@ public sealed class SettleTracker
         {
             var cells = Math.Max(Last.Length, sample.Length);
             LastMotionRatio = cells == 0 ? 0 : (double)ScreenSettle.ChangedCells(Last, sample) / cells;
-            if (ScreenSettle.IsMotion(Last, sample)) _lastMotionMs = nowMs;
+            if (ScreenSettle.IsMotion(Last, sample, _tolerance)) _lastMotionMs = nowMs;
         }
         Last = sample;
         return nowMs - Math.Max(_startMs, Math.Max(_lastMotionMs, _lastExternalMs)) >= _quietMs;

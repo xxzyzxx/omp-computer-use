@@ -17,6 +17,9 @@ namespace GameTestApp;
 ///   --grab-cursor         while in front, hide the cursor, confine it to the client area and re-centre it every
 ///                         frame, like a mouse-look game
 ///   --reaction-key HEX    scan code of the reaction key (default 39, Space; add 100 for an extended key)
+///   --panel-key HEX       scan code of the panel key (default 19, P; add 100 for an extended key): each press switches
+///                         the change panel's colour --panel-delay ms later
+///   --panel-delay MS      delay from a panel key press to the change panel switching colour (default 300)
 ///   --detail              fill the background with fine, high-entropy detail that changes every frame, so a
 ///                         captured frame compresses like a real game frame (the strip and the reaction square
 ///                         stay on top and decodable)
@@ -47,11 +50,12 @@ internal static class Program
 }
 
 internal sealed record GameOptions(int Width, int Height, int? X, int? Y, int? FullscreenMonitor, int Fps, bool GrabCursor, int ReactionSlot,
-    bool Detail, long? FreezeAfter, bool Dxgi)
+    bool Detail, long? FreezeAfter, bool Dxgi, int PanelSlot, int PanelDelayMs)
 {
     public static GameOptions Parse(string[] args)
     {
-        var options = new GameOptions(1280, 720, null, null, null, 60, false, FrameLayout.DefaultReactionScanCode, false, null, false);
+        var options = new GameOptions(1280, 720, null, null, null, 60, false, FrameLayout.DefaultReactionScanCode, false, null, false,
+            FrameLayout.DefaultPanelScanCode, FrameLayout.DefaultPanelDelayMs);
         for (var i = 0; i < args.Length; i++)
         {
             string Next() => i + 1 < args.Length ? args[++i] : throw new FormatException($"{args[i]} needs a value.");
@@ -77,6 +81,12 @@ internal sealed record GameOptions(int Width, int Height, int? X, int? Y, int? F
                     break;
                 case "--reaction-key":
                     options = options with { ReactionSlot = int.Parse(Next(), NumberStyles.HexNumber, CultureInfo.InvariantCulture) & 0x1FF };
+                    break;
+                case "--panel-key":
+                    options = options with { PanelSlot = int.Parse(Next(), NumberStyles.HexNumber, CultureInfo.InvariantCulture) & 0x1FF };
+                    break;
+                case "--panel-delay":
+                    options = options with { PanelDelayMs = Math.Clamp(Int(Next()), 0, 60000) };
                     break;
                 case "--detail":
                     options = options with { Detail = true };

@@ -28,6 +28,8 @@ internal sealed unsafe class Game : IDisposable
         _wndProc = WindowProc;
         _channel = new StateChannel(Environment.ProcessId);
         _channel.State.ReactionSlot = options.ReactionSlot;
+        _channel.State.PanelSlot = options.PanelSlot;
+        _channel.State.PanelDelayMs = options.PanelDelayMs;
     }
 
     private ref GameStateBlock S => ref _channel.State;
@@ -213,7 +215,13 @@ internal sealed unsafe class Game : IDisposable
 
         var frame = S.FrameCounter + 1;
         var reactionDown = S.ReactionDown != 0;
-        Scene.Build(_scene, w, h, (uint)frame, FrameLayout.StampMs(qpc, Stopwatch.Frequency), S.RawDx, S.RawDy, reactionDown, LastClick());
+        var panelSwitches = S.PanelDueQpc != 0 && qpc >= S.PanelDueQpc;
+        if (panelSwitches)
+        {
+            S.PanelState ^= 1;
+            S.PanelDueQpc = 0;
+        }
+        Scene.Build(_scene, w, h, (uint)frame, FrameLayout.StampMs(qpc, Stopwatch.Frequency), S.RawDx, S.RawDy, reactionDown, LastClick(), S.PanelState);
         if (_d3d != null)
         {
             _d3d.Draw(w, h, (uint)frame, _scene);
@@ -229,6 +237,12 @@ internal sealed unsafe class Game : IDisposable
         {
             S.ReactionFrame = frame;
             S.ReactionFrameQpc = qpc;
+        }
+        if (panelSwitches)
+        {
+            S.PanelChanges++;
+            S.PanelChangeQpc = qpc;
+            S.PanelChangeFrame = frame;
         }
         S.FrameCounter = frame;
         S.LastFrameQpc = qpc;
@@ -367,6 +381,7 @@ internal sealed unsafe class Game : IDisposable
                 S.ReactionDown = 1;
                 S.ReactionFrame = 0;
             }
+            if (slot == S.PanelSlot) S.PanelDueQpc = now + (long)S.PanelDelayMs * Stopwatch.Frequency / 1000;
         }
         else
         {
