@@ -74,11 +74,21 @@ public readonly record struct TurnTimings(double PromptMs, double PredictedMs, i
 public sealed record TurnResult(string Text, string? FinishReason, TurnUsage? Usage, TurnTimings? Timings, int? SessionMessages,
     long RequestStart, long FirstToken, long ActionComplete, long Finished);
 
+/// <summary>
+/// A request as it went to the engine, for the episode log, which keeps bodies exactly as sent: the method, the path (no
+/// leading slash, as the client sends it), the body's bytes and where in them the base64 of the turn's image is
+/// (<see cref="ImageLength"/> 0: no image). The body of a turn is the client's reused buffer, valid until its next turn.
+/// </summary>
+public readonly record struct SentRequest(string Method, string Path, ReadOnlyMemory<byte> Body, int ImageOffset, int ImageLength);
+
 /// <summary>The engine as the run sees it; the scripted engine of the tests and the live one look the same through it.</summary>
 public interface IEngine : IAsyncDisposable
 {
     /// <summary>Connections opened so far: a healthy run opens one.</summary>
     int ConnectionsOpened { get; }
+
+    /// <summary>The last request sent (also one that failed); read it before the next request.</summary>
+    SentRequest LastSent { get; }
 
     /// <summary>The <see cref="TimeProvider"/> timestamp of the last request's start; 0 before the first.</summary>
     long LastRequestTimestamp { get; }
@@ -119,6 +129,7 @@ public sealed class SessionEngine : IEngine
     private readonly StringBuilder _text = new(64);
     private int _connections;
     private long _lastRequest;
+    private int _imageOffset, _imageLength;
 
     public SessionEngine(string baseUrl, string? apiKey, TimeProvider? time = null)
     {
@@ -149,6 +160,8 @@ public sealed class SessionEngine : IEngine
     public int ConnectionsOpened => Volatile.Read(ref _connections);
 
     public long LastRequestTimestamp => Volatile.Read(ref _lastRequest);
+
+    public SentRequest LastSent { get; private set; }
 
     private async ValueTask<Stream> ConnectAsync(SocketsHttpConnectionContext context, CancellationToken cancel)
     {
@@ -228,6 +241,8 @@ public sealed class SessionEngine : IEngine
     public async Task<TurnResult> TurnAsync(string sessionId, TurnRequest turn, CancellationToken cancel)
     {
         WriteTurnBody(turn);
+        var path = $"v1/sessions/{Uri.EscapeDataString(sessionId)}/turns";
+        LastSent = new SentRequest("POST", path, _body.WrittenMemory, _imageOffset, _imageLength);
         using var cts = CancellationTokenSource.CreateLinkedTokenSource(cancel);
         using var deadline = _time.CreateTimer(static state => ((CancellationTokenSource)state!).Cancel(), cts,
             TimeSpan.FromMilliseconds(turn.FirstTokenTimeoutMs), Timeout.InfiniteTimeSpan);
@@ -237,7 +252,7 @@ public sealed class SessionEngine : IEngine
         _text.Clear();
         try
         {
-            using var request = new HttpRequestMessage(HttpMethod.Post, $"v1/sessions/{Uri.EscapeDataString(sessionId)}/turns")
+            using var request = new HttpRequestMessage(HttpMethod.Post, path)
             {
                 Content = new ReadOnlyMemoryContent(_body.WrittenMemory)
             };
@@ -400,6 +415,7 @@ public sealed class SessionEngine : IEngine
     private void WriteTurnBody(TurnRequest turn)
     {
         _body.ResetWrittenCount();
+        (_imageOffset, _imageLength) = (0, 0);
         Append("{\"messages\":[{\"role\":\"user\",\"content\":["u8);
         var image = turn.Image.Span;
         if (!image.IsEmpty)
@@ -409,6 +425,7 @@ public sealed class SessionEngine : IEngine
             Append(";base64,"u8);
             var span = _body.GetSpan(Base64.GetMaxEncodedToUtf8Length(image.Length));
             Base64.EncodeToUtf8(image, span, out _, out var written);
+            (_imageOffset, _imageLength) = (_body.WrittenCount, written);
             _body.Advance(written);
             Append("\"}}"u8);
         }
@@ -427,6 +444,7 @@ public sealed class SessionEngine : IEngine
     private async Task<JsonDocument> SendJsonAsync(HttpMethod method, string path, byte[]? body, CancellationToken cancel)
     {
         Volatile.Write(ref _lastRequest, _time.GetTimestamp());
+        LastSent = new SentRequest(method.Method, path, body, 0, 0);
         try
         {
             using var request = new HttpRequestMessage(method, path);

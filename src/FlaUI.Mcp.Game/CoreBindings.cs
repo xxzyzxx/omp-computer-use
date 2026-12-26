@@ -33,9 +33,8 @@ public sealed class WindowTarget : IGameWindow
 /// <summary>
 /// Frames of the game window from the core's game capture (Windows.Graphics.Capture first, the profile's order as the server's
 /// screenshots), scaled in one pass to the run's frame size (and cropped to the frame's part of the client area when its
-/// aspect needs it), encoded into one reused buffer. A wait for a change uses the core's change-driven wait
-/// (<see cref="GameWatch"/>): against the grid of the frame last sent when that frame shows the whole client area, else from
-/// the picture when the wait starts.
+/// aspect needs it), encoded into one reused buffer, with the change detector's thumbnail of the scaled picture in another.
+/// Both buffers are valid until the next grab: the frame ring copies what it keeps.
 /// </summary>
 public sealed class WindowFrameGrabber : IFrameGrabber
 {
@@ -45,6 +44,7 @@ public sealed class WindowFrameGrabber : IFrameGrabber
     private readonly string _format;
     private readonly int _quality;
     private readonly MemoryStream _encoded = new(128 * 1024);
+    private readonly byte[] _thumbnail = new byte[ChangeDetector.Cells];
     private readonly GrabbedFrame _frame = new();
     private int _counter;
 
@@ -58,37 +58,9 @@ public sealed class WindowFrameGrabber : IFrameGrabber
         _frame.MimeType = ImageOps.MimeType(format);
     }
 
-    public async Task<GrabbedFrame> GrabAsync(FrameAsk ask, FrameGeometry geometry, CancellationToken cancel)
+    public Task<GrabbedFrame> GrabAsync(FrameGeometry geometry, CancellationToken cancel)
     {
         var maxEdge = Math.Max(geometry.Width, geometry.Height);
-        double waitMs = 0;
-        var changed = false;
-        if (ask.WaitForChange && ask.TimeoutMs > 0)
-        {
-            var waitStart = Stopwatch.GetTimestamp();
-            var baseline = ask.Baseline;
-            var spec = baseline is { Grid: not null }
-                ? new GameWatch.Spec { TimeoutMs = ask.TimeoutMs, Change = true, Since = baseline, MaxEdge = maxEdge }
-                : new GameWatch.Spec
-                {
-                    TimeoutMs = ask.TimeoutMs,
-                    Change = true,
-                    ChangeRegion = baseline is { Client: not null } ? new GameRegion(baseline, new RectangleF(0, 0, baseline.Width, baseline.Height)) : null,
-                    MaxEdge = maxEdge
-                };
-            try
-            {
-                var outcome = await GameWatch.RunAsync(_profile, _frames, _window, spec, FrameWatcher.System, null, cancel);
-                changed = outcome.Satisfied;
-            }
-            catch (ToolException)
-            {
-                // Nothing can watch the window right now (minimized, or not in front without Windows.Graphics.Capture): take the
-                // newest frame; the run's own checks pause it.
-            }
-            waitMs = Stopwatch.GetElapsedTime(waitStart).TotalMilliseconds;
-        }
-
         var captureStart = Stopwatch.GetTimestamp();
         var hwnd = _window.Hwnd;
         var geometryNow = ClientGeometry.Of(hwnd);
@@ -101,23 +73,25 @@ public sealed class WindowFrameGrabber : IFrameGrabber
         try
         {
             var captureMs = Stopwatch.GetElapsedTime(captureStart).TotalMilliseconds;
+            // A capture of exactly the client area has the captured rectangle as its client area. No frame keeps the 192x120
+            // grid a change-driven wait would name: the ring holds frames for a minute and nothing waits on one of them.
             var whole = region == null && captured.Method is GameCapture.WgcMethod or GameCapture.ScreenClientMethod;
             var frame = GameImages.Frame($"g{++_counter}", image, captured, (double)image.Width / captured.Physical.Width,
-                Monitors.ForWindow(hwnd)?.Id ?? 0, _window.Handle, GameCapture.ClientRectOnScreen(hwnd), geometryNow,
-                shot.Frame?.Shown ?? captureStart, Environment.TickCount64, null, wholeClient: whole, keepLuma: false);
+                Monitors.ForWindow(hwnd)?.Id ?? 0, _window.Handle, whole ? captured.Physical : GameCapture.ClientRectOnScreen(hwnd), geometryNow,
+                shot.Frame?.Shown ?? captureStart, Environment.TickCount64, null, wholeClient: false, keepLuma: false);
+            ChangeDetector.Thumbnail(image, _thumbnail);
             var encodeStart = Stopwatch.GetTimestamp();
             _encoded.SetLength(0);
             ImageOps.EncodeTo(image, _format, _quality, _encoded);
             _frame.Encoded = new ReadOnlyMemory<byte>(_encoded.GetBuffer(), 0, (int)_encoded.Length);
+            _frame.Thumbnail = _thumbnail;
             _frame.EncodeMs = Stopwatch.GetElapsedTime(encodeStart).TotalMilliseconds;
             _frame.CaptureMs = captureMs;
-            _frame.WaitMs = waitMs;
-            _frame.Changed = changed;
             _frame.Width = image.Width;
             _frame.Height = image.Height;
             _frame.Frame = frame;
             _frame.Method = captured.Method;
-            return _frame;
+            return Task.FromResult(_frame);
         }
         finally
         {

@@ -262,8 +262,10 @@ Notes:
 `FlaUI.Mcp.Game.exe` is a second executable for one job: letting a **local** model play a game
 window. With the server's game tools a model pays one tool call per step, which in practice is
 seconds per step. The driver runs the loop itself: capture a small frame, send it as one new turn
-of a session on a local engine, read one short action line, apply it as input, repeat. Measured on
-the test target with Qwen4-35B-A3B on a local Basalt engine: 106 ms a step, about 9 steps a second.
+of a session on a local engine, read one short action line, apply it as input, repeat. The loop is
+gated by its capture timer: one step per captured frame, `frameIntervalMs` apart (500 by default,
+two steps a second; a lower value makes it faster), and while the model waits and the frame shows
+no change a step sends no turn.
 A model in the harness only supervises: start, goal, status, stop.
 
 It needs an engine that speaks the session API (`POST /v1/sessions`, `POST
@@ -303,7 +305,8 @@ unauthorized, 10 error, 11 driver busy, 12 engine not local.
 
 A line the parser rejects is not applied and is removed from the session; five in a row end the
 run. Each run writes `run.jsonl` (one record per step with stage times and tokens) and
-`summary.json` into a folder under `game-runs` beside `config.json`.
+`summary.json` into a folder under `game-runs` beside `config.json`; with `recordEpisode` also
+`episode.jsonl` and every captured frame as `f-<n>.jpg`.
 
 **Safety.** The kill switch works as in the server. A person's key or button press pauses the run;
 it resumes after `resumeAfterIdleMs` without one. The driver acts only while the game is in front

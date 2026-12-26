@@ -22,7 +22,7 @@ public sealed class DriverTools : IMcpToolHost
         {
             Name = "game_start",
             Description = "Start the game driver on a game window (one matching gameProfiles): it plays by itself through the local model, " +
-                          "about five steps a second, until the goal is done, it fails, a cap is reached or you stop it. Returns at once. " +
+                          "one step per captured frame (two a second by default), until the goal is done, it fails, a cap is reached or you stop it. Returns at once. " +
                           "On a paused run it resumes it (and replaces the goal when given).",
             InputSchema = new
             {
@@ -61,7 +61,8 @@ public sealed class DriverTools : IMcpToolHost
         {
             Name = "game_status",
             Description = "The run's state (running, paused with reason, stopped with reason and message), goal, steps, steps a second, step " +
-                          "times, last actions and notes, tokens in the current context segment, segments, unreadable replies, connections and " +
+                          "times, last actions and notes, tokens in the current context segment, segments, unreadable replies, connections, " +
+                          "idle steps (no turn sent: the model waits and the picture is unchanged), frames captured and " +
                           "the run folder. wait_ms (up to 30000) returns earlier when the state changes or the model reports done or fail. " +
                           "image=true adds the game's current picture. Without a run it lists the game windows.",
             InputSchema = new
@@ -206,7 +207,7 @@ public static class DriverInstructions
 
     public static string Build() =>
         "# Game driver (game_* tools)\n" +
-        "A local model plays a game window by itself, about five steps a second: you supervise, you do not play. Use it for long or fast play (moving, aiming, menus that take many steps); use the windows_game_input tools of the windows server for a few careful steps or when the local model is not good enough.\n" +
+        "A local model plays a game window by itself, one step per captured frame (two a second by default; while it waits and the picture does not change it sends no turn): you supervise, you do not play. Use it for long or fast play (moving, aiming, menus that take many steps); use the windows_game_input tools of the windows server for a few careful steps or when the local model is not good enough.\n" +
         "START. game_start window=<handle from game_status> goal=\"<one or two sentences>\" [max_seconds, max_steps]. It brings the game to the front once and returns at once. One run at a time on the machine (driver_busy otherwise).\n" +
         "WATCH. game_status wait_ms=30000 returns when the state changes or the model says done/fail; image=true adds the current picture so you can judge progress yourself. Read steps_per_s, last_actions, notes, unreadable (rejected replies) and reason.\n" +
         "STEER. game_goal goal=\"...\" replaces the goal; keep goals concrete and short. game_stop stops the run and releases all input.\n" +

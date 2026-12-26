@@ -40,16 +40,23 @@ public sealed class RunParts
     public required IDriverInput Input { get; init; }
     public required IUserActivity User { get; init; }
     public required IRunRecorder Recorder { get; init; }
+
+    /// <summary>The episode log (<c>recordEpisode</c>); null records none.</summary>
+    public EpisodeLog? Episode { get; init; }
+
     public TimeProvider Time { get; init; } = TimeProvider.System;
 }
 
 /// <summary>
-/// One run of the look-and-act loop on one game window: capture a frame, send it as a turn of the engine session, parse the
-/// one action line, apply it as a state, record the step, repeat; no fixed sleeps between steps. States: running, paused
-/// (with a reason), stopped (with a reason and a message). Entering a pause or a stop releases all game input through the
-/// input's one release path, at once (also while a turn is in flight: a monitor timer checks the pause conditions every
-/// <see cref="RunSettings.MonitorMs"/>), and an action that arrives after that is not applied. The safety rules this class
-/// enforces are listed in DESIGN.md, "Run states and safety rules".
+/// One run of the look-and-act loop on one game window. A capture timer puts a frame of the game into the run's
+/// <see cref="FrameRing"/> every <c>frameIntervalMs</c>; a step takes the newest frame taken after the action before it, sends
+/// it as a turn of the engine session, parses the one action line, applies it as a state and records the step, so the loop
+/// runs at the capture rate and never sleeps on its own. While the model's last line was <c>.</c> or <c>wait</c>, nothing is
+/// held and the picture does not change, a step is an idle step: it sends no turn (the default loop idles). States: running,
+/// paused (with a reason), stopped (with a reason and a message). Entering a pause or a stop releases all game input through
+/// the input's one release path, at once (also while a turn is in flight: a monitor timer checks the pause conditions every
+/// <see cref="RunSettings.MonitorMs"/>), and an action that arrives after that is not applied; frames are taken only while the
+/// run is running. The safety rules this class enforces are listed in DESIGN.md, "Run states and safety rules".
 /// </summary>
 public sealed class GameRun
 {
@@ -62,8 +69,14 @@ public sealed class GameRun
     private readonly StepStats _stats = new();
     private readonly RunMemory _memory = new();
     private readonly CancellationTokenSource _shutdown = new();
+    private readonly FrameRing _ring;
+    private FrameProducer? _producer;
     private Task _loop = Task.CompletedTask;
     private ITimer? _monitor;
+
+    // The capture timer's thread only.
+    private Size _captureClient;
+    private FrameGeometry _captureGeometry;
 
     // Shared state, under _lock.
     private RunState _state = RunState.Idle;
@@ -96,13 +109,21 @@ public sealed class GameRun
     private int _segments, _segmentTokens;
     private FrameGeometry _geometry;
     private Size _client;
-    private ImageFrame? _lastFrame;
     private bool _haveFrame;
     private DesiredState? _lastState;
-    private bool _lastPointer, _lastHeldNothing;
+    private bool _lastPointer, _lastHeldNothing, _lastIdle;
     private string? _pendingNote;
-    private int _steps, _rejectedInRow, _rejected, _timeoutsInRow, _timeouts, _refusals, _frameErrors;
+    private int _steps, _idleSteps, _rejectedInRow, _rejected, _timeoutsInRow, _timeouts, _refusals;
     private string? _sessionDeleted;
+
+    /// <summary>The newest ring frame the loop has looked at; a step only takes a newer one.</summary>
+    private long _seenSeq;
+
+    /// <summary>A step's frame was taken after this: the last applied action, or the end of the last pause.</summary>
+    private long _freshAfter;
+
+    /// <summary>When the last action was applied, the capture tick of the frame last answered or skipped, and that frame's keyframe.</summary>
+    private long _appliedAt, _answeredAt, _sentKeyframe;
 
     public GameRun(RunSettings settings, RunParts parts)
     {
@@ -111,7 +132,11 @@ public sealed class GameRun
         _c = settings.Driver;
         _time = parts.Time;
         _goal = settings.Goal;
+        _ring = new FrameRing(_c.RingFrames, _c.ChangeThreshold);
     }
+
+    /// <summary>The run's frame memory: the newest <c>ringFrames</c> frames the capture timer took.</summary>
+    public FrameRing Frames => _ring;
 
     public RunState State
     {
@@ -162,10 +187,58 @@ public sealed class GameRun
             frame_width = _c.FrameWidth,
             dead_man_ms = _c.DeadManMs,
             context_budget = _c.ContextBudgetTokens,
-            run_dir = _p.Recorder.Folder
+            run_dir = _p.Recorder.Folder,
+            frame_interval_ms = _c.FrameIntervalMs,
+            ring_frames = _c.RingFrames,
+            change_threshold = _c.ChangeThreshold,
+            episode = _p.Episode != null
+        });
+        _p.Episode?.Start(new
+        {
+            driver = DriverHost.Version,
+            goal = _goal,
+            window = _s.WindowHandle,
+            profile = _s.Profile,
+            frame_width = _c.FrameWidth,
+            frame_format = _c.FrameFormat,
+            frame_interval_ms = _c.FrameIntervalMs,
+            ring_frames = _c.RingFrames,
+            change_threshold = _c.ChangeThreshold,
+            idle_recheck_ms = _c.IdleRecheckMs,
+            pointer_settle_ms = _c.PointerSettleMs
         });
         _monitor = _time.CreateTimer(_ => Monitor(), null, TimeSpan.FromMilliseconds(_s.MonitorMs), TimeSpan.FromMilliseconds(_s.MonitorMs));
+        _producer = new FrameProducer(_ring, _p.Frames, _time, _c.FrameIntervalMs, CaptureGeometry, _p.Episode == null ? null : _p.Episode.Frame, CaptureFailed);
+        _producer.Start();
         _loop = Task.Run(LoopAsync);
+    }
+
+    /// <summary>
+    /// The capture timer's question before every tick: the geometry of the frame to take, or null while none is taken (the run
+    /// is paused or stopped, the window is gone or minimized). Frames of a game that is not in front are never taken: without
+    /// Windows.Graphics.Capture such a frame would show whatever covers it.
+    /// </summary>
+    private FrameGeometry? CaptureGeometry()
+    {
+        lock (_lock)
+        {
+            if (_state != RunState.Running) return null;
+        }
+        var probe = _p.Window.Probe();
+        if (!probe.Exists || probe.Minimized || probe.ClientWidth <= 0 || probe.ClientHeight <= 0) return null;
+        var client = new Size(probe.ClientWidth, probe.ClientHeight);
+        if (client != _captureClient)
+        {
+            _captureClient = client;
+            _captureGeometry = FrameGeometry.For(client, _c.FrameWidth, _c.FrameGrid);
+        }
+        return _captureGeometry;
+    }
+
+    /// <summary>Ten captures in a row failed (they are tried again every <see cref="FrameProducer.RetryMs"/>): the run cannot see the game.</summary>
+    private void CaptureFailed(int inRow, string message)
+    {
+        if (inRow >= 10) Stop(StopReasons.Error, $"no frame could be taken ({message})");
     }
 
     /// <summary>
@@ -436,6 +509,8 @@ public sealed class GameRun
                 if (state == RunState.Paused)
                 {
                     await PausedAsync();
+                    // What the ring took before the pause is not the picture the run comes back to.
+                    _freshAfter = _time.GetTimestamp();
                     continue;
                 }
                 if (!await EnsureSessionAsync()) continue;
@@ -454,6 +529,7 @@ public sealed class GameRun
         {
             _monitor?.Dispose();
             _p.Input.ReleaseAll();
+            if (_producer != null) await _producer.DisposeAsync();
             await DeleteSessionAsync();
             string? reason, message;
             lock (_lock)
@@ -472,7 +548,9 @@ public sealed class GameRun
                 refusals = _refusals,
                 connections = _p.Engine.ConnectionsOpened,
                 elapsed_s = Math.Round(_time.GetElapsedTime(_startedAt).TotalSeconds, 1),
-                session_deleted = _sessionDeleted
+                session_deleted = _sessionDeleted,
+                idle_steps = _idleSteps,
+                frames = _ring.LastSeq
             });
         }
     }
@@ -588,6 +666,9 @@ public sealed class GameRun
     /// <summary>The user text of the opening exchange; its reply is whatever the model answers and is never applied.</summary>
     internal const string OpeningText = "Ready? Answer with one line: ok";
 
+    /// <summary>The outcome of a step that sent no turn.</summary>
+    internal const string IdleOutcome = "idle";
+
     private void LoseSession(bool modelGone)
     {
         _session = null;
@@ -606,6 +687,15 @@ public sealed class GameRun
             _messages = _session.Messages;
             _keep = _messages;
             _segmentPending = true;
+            _p.Episode?.Exchange(new EpisodeExchange
+            {
+                Kind = EpisodeKinds.Policy,
+                Tier = EpisodeTiers.Policy,
+                Op = EpisodeOps.Create,
+                Session = _session.Id,
+                Request = _p.Engine.LastSent,
+                Reply = new { id = _session.Id, messages = _session.Messages, model = _session.Model }
+            });
             try
             {
                 // The opening exchange: one text-only turn whose end is the cache point every later segment starts from.
@@ -613,10 +703,12 @@ public sealed class GameRun
                     _shutdown.Token);
                 _messages = opening.SessionMessages ?? _messages + 2;
                 _keep = _messages;
+                _p.Episode?.Exchange(PolicyTurn(_session.Id, _p.Engine.LastSent, null, opening, null) with { Step = 0, Result = "opening" });
             }
             catch (EngineException ex) when (ex.Failure is EngineFailure.FirstTokenTimeout or EngineFailure.TurnTimeout or EngineFailure.Malformed)
             {
                 // Without it a segment start only costs a re-read of the system prompt.
+                _p.Episode?.Exchange(PolicyTurn(_session.Id, _p.Engine.LastSent, null, null, "engine:" + Name(ex.Failure)) with { Step = 0, Result = "opening" });
             }
             EngineHealthy();
             return true;
@@ -664,6 +756,54 @@ public sealed class GameRun
         lock (_lock) return _interrupt.Token;
     }
 
+    /// <summary>
+    /// The frame a step answers: the newest frame of the ring that the loop has not looked at yet, of the step's geometry and
+    /// taken after the action before it was applied (the model must see what its line did). The step's two waits are kept on
+    /// the ring. After a pointer action a frame that shows no change from the frame last sent is passed over unless it was
+    /// taken at least <c>pointerSettleMs</c> after the action. After a line that held nothing, a frame that shows no change is
+    /// held back until <c>idleRecheckMs</c> after the frame last answered or skipped, and is then returned with
+    /// <c>WaitedOut</c> (the caller skips the turn or sends the unchanged picture once more); a frame that shows a change
+    /// returns at once. "No change" is the change detector's verdict: the frame has the keyframe of the frame last sent.
+    /// A null frame: the client area changed under the step, and the loop looks at the window again.
+    /// </summary>
+    private async Task<(FrameEntry? Frame, bool WaitedOut)> NextFrameAsync(long stepStart, CancellationToken cancel)
+    {
+        var settle = _haveFrame && _lastPointer;
+        var recheck = _haveFrame && !_lastPointer && _lastHeldNothing;
+        var settledFrom = _appliedAt + Ticks(_c.PointerSettleMs);
+        var recheckAt = _answeredAt + Ticks(_c.IdleRecheckMs);
+        FrameEntry? held = null;
+        while (true)
+        {
+            var timeout = Timeout.InfiniteTimeSpan;
+            if (held != null)
+            {
+                var now = _time.GetTimestamp();
+                if (now >= recheckAt) return (held, true);
+                timeout = _time.GetElapsedTime(now, recheckAt);
+            }
+            var entry = await _ring.NextAsync(_seenSeq, timeout, _time, cancel);
+            if (entry == null) return (held, true);
+            _seenSeq = entry.Seq;
+            if (entry.Timestamp < _freshAfter) continue;
+            if (entry.Geometry != _geometry)
+            {
+                if (entry.Timestamp >= stepStart) return (null, false);
+                continue;
+            }
+            if (!settle && !recheck) return (entry, false);
+            if (entry.Keyframe != _sentKeyframe) return (entry, false);
+            if (settle)
+            {
+                if (entry.Timestamp >= settledFrom) return (entry, false);
+                continue;
+            }
+            held = entry;
+        }
+    }
+
+    private long Ticks(int ms) => ms * _time.TimestampFrequency / 1000;
+
     private async Task StepAsync(WindowProbe probe)
     {
         var stepStart = _time.GetTimestamp();
@@ -673,7 +813,6 @@ public sealed class GameRun
             var first = _client.IsEmpty;
             _client = client;
             _geometry = FrameGeometry.For(client, _c.FrameWidth, _c.FrameGrid);
-            _lastFrame = null;
             _haveFrame = false;
             if (!first)
             {
@@ -688,7 +827,7 @@ public sealed class GameRun
             var t0 = _time.GetTimestamp();
             try
             {
-                _messages = await _p.Engine.TruncateAsync(sessionId, _keep, _shutdown.Token);
+                _messages = await TruncateAsync(sessionId, _keep, _segmentWhy);
             }
             catch (EngineException ex)
             {
@@ -698,26 +837,39 @@ public sealed class GameRun
             truncateMs = _time.GetElapsedTime(t0).TotalMilliseconds;
         }
 
-        // The frame: after a pointer action, first wait for the picture to change; after a line that held nothing, wait for a
-        // change before sending an unchanged picture again (a static menu must not fill the context).
-        var ask = !_haveFrame ? FrameAsk.Newest
-            : _lastPointer ? new FrameAsk(true, _c.PointerSettleMs, _lastFrame)
-            : _lastHeldNothing ? new FrameAsk(true, _c.IdleRecheckMs, _lastFrame)
-            : FrameAsk.Newest;
-        GrabbedFrame frame;
+        // The frame, from the ring: after a pointer action one that shows the change (or was taken once the picture had time to
+        // settle); after a line that held nothing, a changed one, or an unchanged one once the recheck time has run out (a
+        // static menu must not fill the context).
+        var waitStart = _time.GetTimestamp();
+        FrameEntry? picked;
+        bool waitedOut;
         try
         {
-            frame = await _p.Frames.GrabAsync(ask, _geometry, InterruptToken());
-            _frameErrors = 0;
+            (picked, waitedOut) = await NextFrameAsync(stepStart, InterruptToken());
         }
         catch (OperationCanceledException) when (!_shutdown.IsCancellationRequested)
         {
             return; // paused or stopped during the wait
         }
-        catch (Exception ex) when (ex is ToolException or FrameSourceException or System.ComponentModel.Win32Exception or InvalidOperationException or ArgumentException)
+        if (picked is not { } frame) return;
+        var frameWaitMs = _time.GetElapsedTime(waitStart).TotalMilliseconds;
+
+        bool news;
+        lock (_lock)
         {
-            if (++_frameErrors >= 10) Stop(StopReasons.Error, $"no frame could be taken ({ex.Message})");
-            else await WaitAsync(50);
+            news = _goalChanged;
+        }
+        if (waitedOut && _lastIdle && !news && _pendingNote == null)
+        {
+            // The default loop idles: the model's last line was "." or "wait", nothing is held, the picture has not changed for
+            // the recheck time and there is nothing new to tell, so its answer would be the same line. No turn is sent.
+            _answeredAt = frame.Timestamp;
+            _idleSteps++;
+            var idleCapture = new StepCapture(frame.Seq, frame.Utc, Ms(frame.Timestamp, _time.GetTimestamp()), frame.Changed, frame.Diff);
+            Record(stepStart, frame, idleCapture, frameWaitMs, null, null, IdleOutcome, 0, "");
+            _p.Episode?.Exchange(new EpisodeExchange { Kind = EpisodeKinds.Policy, Tier = EpisodeTiers.Policy, Op = EpisodeOps.Idle, Session = sessionId, Frame = frame });
+            // No request goes out while the run idles: keep the connection (the server closes an idle one after 30 s).
+            if (_time.GetElapsedTime(_p.Engine.LastRequestTimestamp).TotalMilliseconds >= _s.KeepAliveMs) await KeepAliveAsync();
             return;
         }
 
@@ -729,6 +881,7 @@ public sealed class GameRun
             text = ComposeText(segmentStart, out goalSent);
         }
         var countBefore = _messages;
+        var capture = new StepCapture(frame.Seq, frame.Utc, Ms(frame.Timestamp, _time.GetTimestamp()), frame.Changed, frame.Diff);
         TurnResult turn;
         try
         {
@@ -737,10 +890,13 @@ public sealed class GameRun
         }
         catch (EngineException ex)
         {
+            var failure = "engine:" + Name(ex.Failure);
+            _p.Episode?.Exchange(PolicyTurn(sessionId, _p.Engine.LastSent, frame, null, failure) with { Step = _steps + 1, Segment = _segments });
             await TurnFailedAsync(ex, sessionId, countBefore);
-            Record(stepStart, frame, null, null, "engine:" + Name(ex.Failure), 0, text);
+            Record(stepStart, frame, capture, frameWaitMs, null, null, failure, 0, text);
             return;
         }
+        var sent = _p.Engine.LastSent;
         EngineHealthy();
         _timeoutsInRow = 0;
         _steps++;
@@ -781,6 +937,7 @@ public sealed class GameRun
         var parsed = ActionParser.Parse(turn.Text, rules);
         string outcome;
         double applyMs = 0;
+        EpisodeExchange? truncated = null;
         if (!parsed.Ok)
         {
             _rejected++;
@@ -791,6 +948,7 @@ public sealed class GameRun
             {
                 // The model's history keeps only valid actions: the turn goes again.
                 _messages = await _p.Engine.TruncateAsync(sessionId, countBefore, _shutdown.Token);
+                truncated = Truncated(sessionId, _messages, "rejected");
             }
             catch (EngineException ex)
             {
@@ -806,12 +964,82 @@ public sealed class GameRun
             _rejectedInRow = 0;
             var applyStart = _time.GetTimestamp();
             outcome = await ApplyAsync(parsed.Action!, frame, turn.Text);
+            _appliedAt = _time.GetTimestamp();
+            _freshAfter = _appliedAt;
             applyMs = _time.GetElapsedTime(applyStart).TotalMilliseconds;
         }
-        _lastFrame = frame.Frame;
         _haveFrame = true;
-        Record(stepStart, frame, turn, turn.Text, outcome, applyMs, text);
+        _sentKeyframe = frame.Keyframe;
+        _answeredAt = frame.Timestamp;
+        var stages = Record(stepStart, frame, capture, frameWaitMs, turn, turn.Text, outcome, applyMs, text);
+        if (_p.Episode is { } episode)
+        {
+            // The turn's record is written once its stage times are known; a rejected line's truncate follows it, as it happened.
+            episode.Exchange(PolicyTurn(sessionId, sent, frame, turn, null) with
+            {
+                Step = _steps,
+                Segment = _segments,
+                Action = parsed.Action is { } action ? EpisodeLog.ActionNode(action) : null,
+                Result = outcome,
+                Reason = parsed.Ok ? null : parsed.Reason,
+                Ms = StageTimes(stages)
+            });
+            if (truncated != null) episode.Exchange(truncated);
+        }
     }
+
+    /// <summary>A truncate of the policy session, with its episode record.</summary>
+    private async Task<int> TruncateAsync(string sessionId, int keep, string why)
+    {
+        var count = await _p.Engine.TruncateAsync(sessionId, keep, _shutdown.Token);
+        if (_p.Episode is { } episode) episode.Exchange(Truncated(sessionId, count, why));
+        return count;
+    }
+
+    /// <summary>The episode record of the truncate just sent.</summary>
+    private EpisodeExchange Truncated(string sessionId, int count, string why) => new()
+    {
+        Kind = EpisodeKinds.Policy,
+        Tier = EpisodeTiers.Policy,
+        Op = EpisodeOps.Truncate,
+        Session = sessionId,
+        Request = _p.Engine.LastSent,
+        Reply = new { messages = count },
+        Why = why
+    };
+
+    /// <summary>The episode record of a policy turn: the request as sent, the frame it showed, and the reply or the failure.</summary>
+    private static EpisodeExchange PolicyTurn(string sessionId, SentRequest sent, FrameEntry? frame, TurnResult? turn, string? error) => new()
+    {
+        Kind = EpisodeKinds.Policy,
+        Tier = EpisodeTiers.Policy,
+        Op = EpisodeOps.Turn,
+        Session = sessionId,
+        Request = sent,
+        Frame = frame,
+        Reply = turn == null ? null : new
+        {
+            line = turn.Text,
+            finish = turn.FinishReason,
+            messages = turn.SessionMessages,
+            usage = turn.Usage is { } u ? new { prompt = u.PromptTokens, cached = u.CachedTokens, completion = u.CompletionTokens } : null,
+            engine = turn.Timings is { } t ? new { prompt_ms = t.PromptMs, predicted_ms = t.PredictedMs, prompt_n = t.PromptN, cache_n = t.CacheN } : null
+        },
+        Error = error
+    };
+
+    /// <summary>A step's stage times as the run log and the episode log write them.</summary>
+    internal static object StageTimes(StepStages stages) => new
+    {
+        total = Math.Round(stages.Total, 2),
+        frame_wait = Math.Round(stages.FrameWait, 2),
+        capture = Math.Round(stages.Capture, 2),
+        encode = Math.Round(stages.Encode, 2),
+        first_token = Math.Round(stages.FirstToken, 2),
+        decode = Math.Round(stages.Decode, 2),
+        apply = Math.Round(stages.Apply, 2),
+        rest = Math.Round(stages.Rest, 2)
+    };
 
     /// <summary>The user message's text: the carry-over at a segment start, a new goal, and what became of the last line; empty normally.</summary>
     private string ComposeText(bool segmentStart, out bool goalSent)
@@ -841,7 +1069,7 @@ public sealed class GameRun
                 _segmentWhy = "too_large";
                 try
                 {
-                    _messages = await _p.Engine.TruncateAsync(sessionId, _keep, _shutdown.Token);
+                    _messages = await TruncateAsync(sessionId, _keep, "too_large");
                 }
                 catch (EngineException inner)
                 {
@@ -853,7 +1081,7 @@ public sealed class GameRun
                 _pendingNote = "not used: the reply could not be read";
                 try
                 {
-                    _messages = await _p.Engine.TruncateAsync(sessionId, countBefore, _shutdown.Token);
+                    _messages = await TruncateAsync(sessionId, countBefore, "malformed");
                 }
                 catch (EngineException inner)
                 {
@@ -871,7 +1099,7 @@ public sealed class GameRun
     /// Applies a parsed line, unless the run left the running state meanwhile (then nothing is applied). A pause or stop that
     /// comes while the action is being applied releases input again right after it.
     /// </summary>
-    private async Task<string> ApplyAsync(ParsedAction action, GrabbedFrame frame, string line)
+    private async Task<string> ApplyAsync(ParsedAction action, FrameEntry frame, string line)
     {
         lock (_lock)
         {
@@ -895,21 +1123,21 @@ public sealed class GameRun
                     var previous = _lastState ?? new DesiredState();
                     var kept = new DesiredState { Keys = previous.Keys, Buttons = previous.Buttons, TtlMs = _c.DeadManMs };
                     _p.Input.Apply(kept);
-                    Remember(kept, pointer: false);
+                    Remember(kept, pointer: false, idle: true);
                     break;
                 case ActionKind.Wait:
                 case ActionKind.State:
                     var state = action.ToState(_c.LookMs, _c.DeadManMs);
                     _p.Input.Apply(state);
-                    Remember(state, pointer: false);
+                    Remember(state, pointer: false, idle: action.Kind == ActionKind.Wait);
                     break;
                 case ActionKind.Pointer:
                     await _p.Input.PointerAsync(action.Pointer, frame.Frame, action.X, action.Y, _shutdown.Token);
-                    Remember(new DesiredState(), pointer: true);
+                    Remember(new DesiredState(), pointer: true, idle: false);
                     break;
                 case ActionKind.Type:
                     await _p.Input.TypeAsync(action.Text!, _shutdown.Token);
-                    Remember(new DesiredState(), pointer: false);
+                    Remember(new DesiredState(), pointer: false, idle: false);
                     break;
             }
             _memory.AddAction(line.Trim());
@@ -931,27 +1159,35 @@ public sealed class GameRun
         }
     }
 
-    private void Remember(DesiredState state, bool pointer)
+    /// <summary>
+    /// What the last applied line left: its state, whether it was a pointer action, whether it holds nothing, and whether it was
+    /// <c>.</c> or <c>wait</c> (the lines after which an unchanged picture needs no new answer).
+    /// </summary>
+    private void Remember(DesiredState state, bool pointer, bool idle)
     {
         _lastState = state;
         _lastPointer = pointer;
         _lastHeldNothing = state.Keys.Count + state.Buttons.Count == 0;
+        _lastIdle = idle;
     }
 
-    private void Record(long stepStart, GrabbedFrame frame, TurnResult? turn, string? line, string outcome, double applyMs, string text)
+    private StepStages Record(long stepStart, FrameEntry frame, StepCapture capture, double frameWaitMs, TurnResult? turn, string? line, string outcome,
+        double applyMs, string text)
     {
         var end = _time.GetTimestamp();
         var total = Ms(stepStart, end);
         var firstToken = turn == null ? 0 : Ms(turn.RequestStart, turn.FirstToken == 0 ? turn.Finished : turn.FirstToken);
         var decode = turn == null || turn.FirstToken == 0 ? 0 : Ms(turn.FirstToken, turn.ActionComplete);
-        var rest = Math.Max(0, total - frame.WaitMs - frame.CaptureMs - frame.EncodeMs - firstToken - decode - applyMs);
-        var stages = new StepStages(frame.WaitMs, frame.CaptureMs, frame.EncodeMs, firstToken, decode, applyMs, rest, total);
+        // Capture and encode ran on the capture timer, inside the wait for the frame: they are reported, not subtracted.
+        var rest = Math.Max(0, total - frameWaitMs - firstToken - decode - applyMs);
+        var stages = new StepStages(frameWaitMs, frame.CaptureMs, frame.EncodeMs, firstToken, decode, applyMs, rest, total);
         if (turn != null)
         {
             lock (_lock) _stats.Add(stages, end);
         }
         _p.Recorder.Step(new StepRecord(_steps, _segments, Ms(_startedAt, end), stages, line, outcome, turn?.Usage, turn?.Timings,
-            frame.Width, frame.Height, text.Length == 0 ? null : text), frame);
+            frame.Width, frame.Height, text.Length == 0 ? null : text) { Capture = capture }, frame);
+        return stages;
     }
 
     private double Ms(long from, long to) => from == 0 || to == 0 ? 0 : (to - from) * 1000.0 / _time.TimestampFrequency;
@@ -990,6 +1226,15 @@ public sealed class GameRun
         {
             _sessionDeleted = $"failed: {ex.Message}";
         }
+        _p.Episode?.Exchange(new EpisodeExchange
+        {
+            Kind = EpisodeKinds.Policy,
+            Tier = EpisodeTiers.Policy,
+            Op = EpisodeOps.Delete,
+            Session = _session.Id,
+            Request = _p.Engine.LastSent,
+            Reply = new { deleted = _sessionDeleted }
+        });
         _session = null;
     }
 
@@ -1011,6 +1256,8 @@ public sealed class GameRun
                 Window = _s.WindowHandle,
                 Profile = _s.Profile,
                 Steps = _steps,
+                IdleSteps = _idleSteps,
+                FramesCaptured = _ring.LastSeq,
                 StepsPerSecond = Math.Round(_stats.StepsPerSecond(now, _time.TimestampFrequency, 10_000, age), 2),
                 StepTimes = _stats.Summary(),
                 LastActions = _memory.Recent.ToList(),
@@ -1046,6 +1293,13 @@ public sealed record RunStatus
     public string Window { get; init; } = "";
     public string Profile { get; init; } = "";
     public int Steps { get; init; }
+
+    /// <summary>Steps that sent no turn because the model was waiting and the picture had not changed.</summary>
+    public int IdleSteps { get; init; }
+
+    /// <summary>Frames the capture timer has put into the ring.</summary>
+    public long FramesCaptured { get; init; }
+
     public double StepsPerSecond { get; init; }
     public object? StepTimes { get; init; }
     public IReadOnlyList<string> LastActions { get; init; } = Array.Empty<string>();
@@ -1096,6 +1350,8 @@ public sealed record RunStatus
         model = Model,
         frame = FrameWidth > 0 ? new { width = FrameWidth, height = FrameHeight } : null,
         max_seconds = MaxSeconds,
-        max_steps = MaxSteps
+        max_steps = MaxSteps,
+        idle_steps = IdleSteps,
+        frames_captured = FramesCaptured
     };
 }

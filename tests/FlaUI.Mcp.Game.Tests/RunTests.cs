@@ -21,7 +21,7 @@ public class RunTests
     {
         private readonly byte[] _bytes = Enumerable.Range(0, 2000).Select(i => (byte)i).ToArray();
         public int Grabs;
-        public Task<GrabbedFrame> GrabAsync(FrameAsk ask, FrameGeometry geometry, CancellationToken cancel)
+        public Task<GrabbedFrame> GrabAsync(FrameGeometry geometry, CancellationToken cancel)
         {
             Interlocked.Increment(ref Grabs);
             return Task.FromResult(new GrabbedFrame { Encoded = _bytes, Width = geometry.Width, Height = geometry.Height, Method = "fake" });
@@ -78,7 +78,7 @@ public class RunTests
         public readonly List<StepRecord> Steps = new();
         public string? Folder => null;
         public void Event(string kind, object details) { lock (Events) Events.Add((kind, System.Text.Json.JsonSerializer.Serialize(details))); }
-        public void Step(StepRecord step, GrabbedFrame? frame) { lock (Steps) Steps.Add(step); }
+        public void Step(StepRecord step, FrameEntry? frame) { lock (Steps) Steps.Add(step); }
         public void Dispose() { }
         public string[] Kinds() { lock (Events) return Events.Select(e => e.Kind).ToArray(); }
     }
@@ -96,7 +96,8 @@ public class RunTests
 
         public GameRun Start(Action<GameDriverConfig>? configure = null, string goal = "reach the exit", int maxSteps = 0, int maxSeconds = 20, string key = "test-key")
         {
-            var config = new GameDriverConfig { FirstTokenTimeoutMs = 400, TurnTimeoutMs = 800, ResumeAfterIdleMs = 300, DeadManMs = 500 };
+            // These tests script a loop that runs as fast as the engine answers: the capture timer is set to its fastest.
+            var config = new GameDriverConfig { FirstTokenTimeoutMs = 400, TurnTimeoutMs = 800, ResumeAfterIdleMs = 300, DeadManMs = 500, FrameIntervalMs = 10 };
             config.Engine.Url = Engine.Url;
             config.Engine.Model = "scripted-model";
             configure?.Invoke(config);

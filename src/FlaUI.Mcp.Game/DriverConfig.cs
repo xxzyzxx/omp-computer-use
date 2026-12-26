@@ -112,9 +112,46 @@ public sealed class GameDriverConfig
     [JsonPropertyName("pointerSettleMs")]
     public int PointerSettleMs { get; set; } = 150;
 
-    /// <summary>After an action that held nothing, wait at most this long for a change before sending an unchanged picture again.</summary>
+    /// <summary>
+    /// After a line that held nothing, an unchanged picture is not looked at again for this long, counted from the frame the
+    /// run last answered or skipped. Then: after <c>.</c> or <c>wait</c> the step is an idle step, which sends no turn (the
+    /// default loop idles while nothing happens); after any other line the unchanged picture is sent once more.
+    /// </summary>
     [JsonPropertyName("idleRecheckMs")]
     public int IdleRecheckMs { get; set; } = 500;
+
+    /// <summary>
+    /// The capture timer's period: the frame ring takes one frame of the game every this many milliseconds, and a step answers
+    /// a frame taken after the action before it, so this is also the loop's rate. 500 is two frames a second, the rate the
+    /// look-and-act loop was measured to hold on the live engine while it serves other requests as well (a 448-wide frame turn
+    /// took 0.14 to 0.35 s wall under that load). The 9.4 steps a second measured on the game test target are not that loaded
+    /// engine's number.
+    /// </summary>
+    [JsonPropertyName("frameIntervalMs")]
+    public int FrameIntervalMs { get; set; } = 500;
+
+    /// <summary>
+    /// Frames the ring keeps, each a copy of its encoded bytes: 120 frames at two a second are the last 60 s, about 4 MB of
+    /// JPEG at the default frame size.
+    /// </summary>
+    [JsonPropertyName("ringFrames")]
+    public int RingFrames { get; set; } = 120;
+
+    /// <summary>
+    /// From this mean absolute difference (0..255) between the 64x36 grayscale thumbnails of a new frame and of the ring's last
+    /// keyframe, the frame counts as changed. 2.0: frames of an idle Minecraft scene differ by less than 1, of a moving one by
+    /// more than 5 (to be tuned in P3).
+    /// </summary>
+    [JsonPropertyName("changeThreshold")]
+    public double ChangeThreshold { get; set; } = 2.0;
+
+    /// <summary>
+    /// Writes the episode log into the run folder: <c>episode.jsonl</c> and every captured frame as <c>f-&lt;n&gt;.jpg</c>, with the
+    /// request bodies as sent, for replaying the run against an engine without the game. Off by default: it puts every frame
+    /// on disk (S11).
+    /// </summary>
+    [JsonPropertyName("recordEpisode")]
+    public bool RecordEpisode { get; set; }
 
     /// <summary>Every n-th frame goes into the run folder; 0 = none (S11).</summary>
     [JsonPropertyName("saveFrames")]
@@ -189,6 +226,13 @@ public sealed class GameDriverConfig
         MaxSteps = Clamp("maxSteps", MaxSteps, 0, int.MaxValue);
         PointerSettleMs = Clamp("pointerSettleMs", PointerSettleMs, 0, 10_000);
         IdleRecheckMs = Clamp("idleRecheckMs", IdleRecheckMs, 0, 10_000);
+        FrameIntervalMs = Clamp("frameIntervalMs", FrameIntervalMs, 10, 10_000);
+        RingFrames = Clamp("ringFrames", RingFrames, 2, 10_000);
+        if (double.IsNaN(ChangeThreshold) || ChangeThreshold is < 0 or > 255)
+        {
+            notes.Add($"gameDriver.changeThreshold {ChangeThreshold} is outside 0..255, using 2");
+            ChangeThreshold = 2.0;
+        }
         SaveFrames = Clamp("saveFrames", SaveFrames, 0, int.MaxValue);
         KeepRuns = Clamp("keepRuns", KeepRuns, 1, 10_000);
         if (FrameQuality is { } quality) FrameQuality = Clamp("frameQuality", quality, 50, 100);
