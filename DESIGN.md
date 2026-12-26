@@ -847,23 +847,98 @@ status and stop.
 
 **The loop** (`GameRun`, with engine, window, frames, input, user activity and recorder behind
 interfaces, so the unit tests run it on plain objects and a scripted engine): check the window,
-take the newest frame, send it as one turn, parse the one line, apply it, record the step. No
-fixed sleep. After a pointer action the next frame first waits for the picture to change (at most
-`pointerSettleMs`); after a line that held nothing, an unchanged picture is not sent again for
-`idleRecheckMs`, so a static menu does not fill the context. A 25 ms monitor checks the pause
-conditions while a turn is in flight; a pause or stop releases input at once and a reply that
-arrives afterwards is not applied.
+take the step's frame from the frame ring, send it as one turn, parse the one line, apply it,
+record the step. The loop has no sleep of its own; its rate is the capture timer's
+(`frameIntervalMs`, 500: two steps a second), because a step answers a frame taken after the line
+before it was applied: the model sees what its line did. Frames taken while a turn is in flight
+stay in the ring and the step takes the newest one taken after its action, so a step's period is
+a whole number of intervals. After a pointer action a frame that shows no change is passed over
+unless it was taken at least `pointerSettleMs` after the action; after a line that held nothing,
+an unchanged picture is not looked at again for `idleRecheckMs`, so a static menu does not fill
+the context. A 25 ms monitor checks the pause conditions while a turn is in flight; a pause or
+stop releases input at once and a reply that arrives afterwards is not applied.
+
+**The frame ring** (`FrameRing`, `FrameProducer`, `ChangeDetector`). A timer takes one frame every
+`frameIntervalMs` (the first at once) and only while the run is running: a paused run takes none,
+because without Windows.Graphics.Capture a game that is not in front shows whatever covers it.
+500 ms is the rate the loop was measured to hold on the live engine while it serves other
+requests too (a 448-wide frame turn took 0.14 to 0.35 s wall under that load); the 9.4 steps a
+second of "Latency" below are not that loaded engine's number. The grabber scales to the frame
+size and encodes into its one reused buffer as before; the ring copies the bytes into an entry of
+its own, so a reader may keep an entry for as long as it likes. `ringFrames` is 120: the last
+60 s, about 4 MB of JPEG at 448×256. The ring is a store, not a model session: the engine caches
+a picture's encoding by its content, so a tier that sends a kept frame again pays almost nothing,
+where a session as frame memory would cost a slot and a generation per frame. Every entry carries
+the change detector's verdict: the frame's 64×36 grayscale thumbnail (mean luminance per cell,
+the core's `ImageOps.Thumbnail`) against the thumbnail of the ring's last keyframe, as a mean
+absolute difference from 0 to 255. From `changeThreshold` (2.0: frames of an idle Minecraft scene
+differ by under 1, of a moving one by over 5; to be tuned) the frame is `changed` and is the
+keyframe from there on; comparing with the keyframe instead of the frame before also catches a
+picture that drifts slowly. A frame with nothing to compare with (the first, another size, a source
+without a thumbnail) counts as changed. A capture that fails is tried again after 50 ms, and ten
+failures in a row stop the run, as before. In `run.jsonl` a step's `frame` object gains the ring
+frame it answered: `n`, `tick` (the capture tick, UTC), `age_ms` (when the step used it),
+`changed` and `diff`; the stages `capture` and `encode` are now that frame's cost on the timer,
+inside `frame_wait` and outside `total`. The status gains `idle_steps` and `frames_captured`.
+
+**The default loop idles.** When the model's last line was `.` or `wait`, that line holds
+nothing, the picture has shown no change for `idleRecheckMs` (counted from the frame last
+answered or skipped) and there is nothing new to tell (no new goal, no note about the last line),
+the step sends no turn: the same picture in the same context would get the same line. It is
+written to `run.jsonl` as a step with outcome `idle` (no line, no tokens, the number of the last
+answered step), and while the run idles a `GET` of the session keeps the connection, as in a
+pause. A changed frame, a new goal or a note ends the idling with the next frame. Two cases are
+sent on purpose. A `.` that renews held keys: skipping it would either let the dead-man limit
+release the keys or renew input on a picture the model has not seen, and a held key on a still
+picture (walking into a wall) is where the model must be asked again. A line that holds nothing
+but is neither (`tap e`, `type ...`): the unchanged picture is sent once more after
+`idleRecheckMs`, as before. The dead-man limit has to outlast a step: with `deadManMs` 1000 and
+`frameIntervalMs` 500 a held key survives a turn of up to one interval; a turn that takes longer
+makes the step's period two intervals and the limit lets the key go until the next line.
+
+**The episode log** (`EpisodeLog`, `gameDriver.recordEpisode`; off by default because it puts every
+frame on disk). In the run folder: `episode.jsonl`, one JSON object per line, and every ring
+frame as `f-<n>.jpg` (n in six digits; `.png` with that frame format). It holds what a replay
+needs to send a tier's requests to an engine again without the game. Every record has `kind`,
+`ts` (UTC) and `t_ms` (since the episode began):
+
+| kind | fields |
+|---|---|
+| `episode` | first line: `version` (1), driver version, goal, window, profile, frame width and format, `frame_interval_ms`, `ring_frames`, `change_threshold`, `idle_recheck_ms`, `pointer_settle_ms` |
+| `frame` | `n`, `file`, `changed`, `diff` (null: nothing to compare with), `keyframe`, `width`, `height`, `bytes`, `capture_ms`, `encode_ms`, `method` |
+| `policy` | `tier` (`policy`), `op` (`create`, `turn`, `truncate`, `delete`, `idle`), `session`, `step`, `segment`, `frame` (n), `request`, `reply` (`line`, `finish`, `messages`, `usage`, `engine`; for the other ops the session's id and message count), `action` (the parsed line: `kind`, `keys`, `buttons`, `tap_keys`, `tap_buttons`, `look`, `pointer`, `x`, `y`, `text`, `note`), `result` (`applied`, `rejected:<error>`, `refused:<code>`, `not_applied`, `done`, `fail`, `opening`), `reason`, `why` (of a truncate), `error` (a turn without a reply), `ms` (the step's stage times) |
+| `world` | `tier` (`world`), `op`, `session`, `frame`, `request`, `reply` (the reply's JSON), `ms` (`total`, `first_token`, `decode`), `error` |
+| `orientation` | as `world` with `tier` `orientation`, and `trigger` (`interval`, `goal_done`, `idle`) |
+| `impulse` | the persona tier's turn: as `world` with `tier` `persona`, `stimulus` (`say`, `salient_event`) and `applied` (what the run did with the impulse) |
+| `say` | `text`, `source` (`mcp`, `cli`), `speech`, `impulse`, `queued` |
+
+Only `episode`, `frame` and `policy` are written so far; the others are defined (the writer and
+its unit test cover them) for the tiers to come. A request is kept exactly as sent without
+storing a frame twice: `request` has `method`, `path`, `parts`, `bytes` and `sha256`, where
+`parts` is the body in pieces, a string for text as it was and `{"frame": "f-000012.jpg"}` for
+the base64 of that file's bytes. A reader joins the parts and proves with the length and the
+hash that it has the body that was sent; M10 holds the rebuilt bodies against what the scripted
+engine received, request by request. The client hands the log its last request
+(`IEngine.LastSent`: the body in its reused buffer and where the image's base64 lies), so no
+body is built twice, and the API key, a header, is never part of one. A rejected line's
+`truncate` follows its turn in the log, as on the wire. The replay harness is not part of this
+repository (a Python script beside the engine's test tools): with `--canned` it rebuilds every
+body, answers each request from the log only if it is the logged one at its place, keeps the
+session's message count as the server does, and must get the logged timeline back exactly; with
+an engine URL it sends the same requests to a session of its own and reports how the replies
+differ (for the policy tier: the action, the line without its note).
 
 **The engine client** (`SessionEngine`): one `SocketsHttpHandler` connection, HTTP/1.1, Nagle
 off, the turn body built in a reused buffer with the frame's base64 written straight into it.
 The session is created with `reasoning_effort: "none"` (fixed at creation on this engine; with
 it the reply is the action line alone), `stop: ["\n"]`, `max_tokens` and `temperature` as
 defaults, so a turn carries only its message. Usage, timings and the session's message count
-arrive in the finish event. While paused, a `GET` of the session every 15 s keeps the connection
-(the server closes an idle one after 30 s; new loopback connections stall on the development
-machine). Failures: unreachable pauses and retries, then stops after 30 s; 401 stops; a session
-that is gone is created again with the carry-over; a turn without a first token in time is
-abandoned, three in a row pause as `engine_slow`, and no answered turn for 30 s stops the run.
+arrive in the finish event. While paused or idling, a `GET` of the session every 15 s keeps the
+connection (the server closes an idle one after 30 s; new loopback connections stall on the
+development machine). Failures: unreachable pauses and retries, then stops after 30 s; 401
+stops; a session that is gone is created again with the carry-over; a turn without a first token
+in time is abandoned, three in a row pause as `engine_slow`, and no answered turn for 30 s stops
+the run.
 
 **The action grammar** (`ActionGrammar`, `ActionParser`; the system prompt is written from the
 same definition): space-separated lower-case words. Keys and buttons to hold; a look as two
@@ -879,9 +954,10 @@ JSON `response_format` costs about 10 tokens more per reply. A state line maps o
 and its reason is the next turn's text; five in a row end the run.
 
 **Frames.** The client area through the core's game capture, cropped to the frame's aspect and
-scaled in one pass to `frameWidth` by a height on the model's grid. For Qwen4-35B-A3B the grid is
-32 pixels and a picture costs (w/32)·(h/32) tokens: 448×256 is 112 tokens, and a step adds 126
-prompt tokens plus the reply. JPEG quality changes bytes only, not tokens or time.
+scaled in one pass to `frameWidth` by a height on the model's grid, taken by the frame ring's
+timer. For Qwen4-35B-A3B the grid is 32 pixels and a picture costs (w/32)·(h/32) tokens: 448×256
+is 112 tokens, and a step adds 126 prompt tokens plus the reply. JPEG quality changes bytes only,
+not tokens or time.
 
 **Context segments.** The conversation only grows, because the engine's cache is exact by
 prefix. At `contextBudgetTokens` (32,000; a step is about 135 tokens, so at nine steps a second a
@@ -900,7 +976,10 @@ by a test, because a chord press on the development machine reaches the harness'
 S6 the watchdog: M10 kills the driver's tree and its launcher's and reads the key-up from the
 game. S7 the never-keys, `allowKeys`, `allowText`: `GrammarTests`. S9 one driver per machine (a
 named mutex): M10. S10 loopback only: `GrammarTests` and M10. S11 frames on disk only with
-`saveFrames`, S12 run events but no steps in the audit log: M10.
+`saveFrames` or `recordEpisode` (M10: a run folder without them holds `run.jsonl` and
+`summary.json` and nothing else), S12 run events but no steps in the audit log: M10. The frame
+ring, the change detector, the idle steps and the episode log: `FrameRingTests` and
+`VisionLoopTests` (unit), and M10 at the default capture rate.
 
 **Latency** (2026-12-26, the development machine of "Game-loop latency", Debug build, game test
 target `--detail` at 1280×720, frame 448×256 JPEG, Qwen4-35B-A3B NVFP4 on Basalt v0.11.0 with the
@@ -910,7 +989,14 @@ session API, one 20 s run, 115 steps): the step 105.8 ms median, 109.3 p90; capt
 about 9.4 steps a second against the 200 ms target. A run where the model answered `wait` showed
 43 ms more per step: the wait for a changed picture after a line that holds nothing. Not
 measured: other frame widths, a Release build, the flip-model full-screen target, a rollover on
-the live engine.
+the live engine. This paragraph describes the model-bound loop before P0 of the vision loop
+(105.8 ms median, 9.4 steps a second, measured on the live engine that day), where a step took a
+frame the moment the last one ended. P0 gates the loop by the capture timer (`frameIntervalMs`):
+a step answers one frame of the timer. M10 at the default 500 ms (scripted engine, test target
+`--detail`) shows the capture ticks of consecutive steps 492 to 514 ms apart (four runs, 24
+gaps) and those of consecutive idle steps on a frozen picture 493 to 511 ms apart (three runs,
+18 gaps); a frame of that scene is about 33 KB, 120 of them 4.0 MB. Not measured with the ring:
+steps a second on the live engine.
 
 ## Build process: parallel slices, sequential verification
 

@@ -5,7 +5,8 @@ description: Let a local model play a game window through the game_* MCP tools (
 
 # Game driver (game_* tools)
 
-The driver plays a game by itself: several times a second it shows the game's newest frame to a
+The driver plays a game by itself: once per captured frame (two a second by default; nothing is
+sent while the model waits and the picture does not change) it shows the game's newest frame to a
 local model, gets one action line back and applies it as keyboard and mouse input. You are the
 supervisor. You do not send input; you start a run with a goal, look at its status, change the
 goal and stop it.

@@ -127,6 +127,7 @@ public sealed class RunController : IAsyncDisposable
     private readonly object _lock = new();
     private GameRun? _run;
     private RunRecorder? _recorder;
+    private EpisodeLog? _episode;
     private RunLock? _runLock;
     private IAsyncDisposable? _engine;
     private IDisposable? _grabber;
@@ -204,6 +205,7 @@ public sealed class RunController : IAsyncDisposable
                 var folder = overrides?.RunDir is { } dir ? Path.GetFullPath(dir)
                     : RunRecorder.NewFolder(driver.RunRoot ?? Path.Combine(Path.GetDirectoryName(_host.ConfigPath) ?? ConfigLoader.DefaultRoot, "game-runs"), runId, driver.KeepRuns);
                 var recorder = new RunRecorder(_host.Audit, folder, runId, config.SaveFrames);
+                var episode = config.RecordEpisode ? new EpisodeLog(folder) : null;
                 var (allowed, unknown) = ActionRules.Allowed(profile.AllowKeys);
                 if (unknown.Count > 0) Console.Error.WriteLine($"[config] gameProfiles '{profile.DisplayName}' allowKeys: unknown names ignored: {string.Join(", ", unknown)}");
                 var rules = new ActionRules
@@ -235,9 +237,10 @@ public sealed class RunController : IAsyncDisposable
                     Frames = grabber,
                     Input = new CoreInput(window, GameFrameBinder.For(profile, _host.Frames, window, CancellationToken.None)),
                     User = new MonitorActivity(_host.Safety),
-                    Recorder = recorder
+                    Recorder = recorder,
+                    Episode = episode
                 });
-                (_run, _recorder, _runLock, _engine, _grabber, _window, _profile) = (run, recorder, runLock, engine, grabber, window, profile);
+                (_run, _recorder, _episode, _runLock, _engine, _grabber, _window, _profile) = (run, recorder, episode, runLock, engine, grabber, window, profile);
                 run.Start();
                 _ = run.Completion.ContinueWith(_ => Finished(run), TaskScheduler.Default);
                 return run.Status();
@@ -265,14 +268,15 @@ public sealed class RunController : IAsyncDisposable
     private void Finished(GameRun run)
     {
         RunRecorder? recorder;
+        EpisodeLog? episode;
         RunLock? runLock;
         IAsyncDisposable? engine;
         IDisposable? grabber;
         lock (_lock)
         {
             if (_run != run) return;
-            (recorder, runLock, engine, grabber) = (_recorder, _runLock, _engine, _grabber);
-            (_recorder, _runLock, _engine, _grabber) = (null, null, null, null);
+            (recorder, episode, runLock, engine, grabber) = (_recorder, _episode, _runLock, _engine, _grabber);
+            (_recorder, _episode, _runLock, _engine, _grabber) = (null, null, null, null, null);
         }
         try
         {
@@ -283,6 +287,7 @@ public sealed class RunController : IAsyncDisposable
             Console.Error.WriteLine($"run summary not written: {ex.Message}");
         }
         recorder?.Dispose();
+        episode?.Dispose();
         grabber?.Dispose();
         engine?.DisposeAsync().AsTask().Wait(2000);
         runLock?.Dispose();

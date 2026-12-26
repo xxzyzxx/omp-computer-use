@@ -12,7 +12,9 @@ namespace FlaUI.Mcp.IntegrationTests;
 /// M10 — the game driver executable against the game test target, with the scripted engine in place of the model: what a
 /// scripted line makes the game receive (keys held, look counts, a click at the bound point), the dead-man limit when the
 /// engine stalls, the release when the driver's process tree is killed, and the two ways to run it (command line with its
-/// exit codes, MCP over stdio with its four tools). What the game received is read from its side channel.
+/// exit codes, MCP over stdio with its four tools). What the game received is read from its side channel. And the loop on its
+/// capture timer at the default rate: one step per captured frame, 500 ms apart, no turn while the model waits on a still
+/// picture, and the episode log from which every request rebuilds to the bytes the engine received.
 /// </summary>
 [Collection("TestApps")]
 public class M10_GameDriverTests
@@ -41,6 +43,12 @@ public class M10_GameDriverTests
     /// <summary>A scratch folder with a config for the test target: its own kill chord (never the harness's), runs and audit inside it.</summary>
     private sealed class Scratch : IDisposable
     {
+        /// <summary>
+        /// The capture timer of the tests that script a loop as fast as the engine answers (a step takes the first frame after
+        /// its action, so the timer's period is the least a step takes). The tests of the default loop pass the default, 500.
+        /// </summary>
+        public const int FastFrameMs = 20;
+
         public readonly string Folder = Path.Combine(Path.GetTempPath(), "m10-" + Guid.NewGuid().ToString("N")[..8]);
         public readonly string Config;
 
@@ -49,6 +57,7 @@ public class M10_GameDriverTests
             Directory.CreateDirectory(Folder);
             Config = Path.Combine(Folder, "config.json");
             var gameDriver = JsonSerializer.SerializeToNode(driver ?? new { })!.AsObject();
+            if (!gameDriver.ContainsKey("frameIntervalMs")) gameDriver["frameIntervalMs"] = FastFrameMs;
             gameDriver["engine"] = new JsonObject { ["url"] = engineUrl, ["model"] = "scripted-model", ["apiKeyEnv"] = "M10_NO_SUCH_VARIABLE" };
             gameDriver["runRoot"] = Path.Combine(Folder, "runs");
             var root = new JsonObject
@@ -65,7 +74,17 @@ public class M10_GameDriverTests
         public string AuditText() => Directory.Exists(Path.Combine(Folder, "audit"))
             ? string.Concat(Directory.GetFiles(Path.Combine(Folder, "audit")).Select(ReadShared)) : "";
 
-        private static string ReadShared(string path)
+        /// <summary>The folder of the one run this scratch has seen.</summary>
+        public string RunFolder() => Assert.Single(Directory.GetDirectories(Path.Combine(Folder, "runs"), "run-*"));
+
+        /// <summary>The JSON lines of a file in the run folder (run.jsonl, episode.jsonl).</summary>
+        public List<JsonObject> Lines(string file) => ReadShared(Path.Combine(RunFolder(), file))
+            .Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries).Select(line => JsonNode.Parse(line)!.AsObject()).ToList();
+
+        /// <summary>The step records of run.jsonl (the event records have no outcome).</summary>
+        public List<JsonObject> Steps() => Lines("run.jsonl").Where(line => line.ContainsKey("outcome")).ToList();
+
+        public static string ReadShared(string path)
         {
             using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
             using var reader = new StreamReader(stream);
@@ -156,10 +175,10 @@ public class M10_GameDriverTests
         }
     }
 
-    private static async Task<GameTestAppProcess> GameAsync()
+    private static async Task<GameTestAppProcess> GameAsync(params string[] args)
     {
         // Not brought forward here: the driver does that itself, once, at the start of a run (S2).
-        var game = await GameTestAppProcess.StartAsync();
+        var game = await GameTestAppProcess.StartAsync(args);
         var (drawing, _) = await game.State.WaitAsync(s => s.FrameCounter > 5, 5000);
         Assert.True(drawing, "The game drew no frames.");
         return game;
@@ -175,7 +194,9 @@ public class M10_GameDriverTests
         engine.OnTurn = turn => !turn.HasImage ? new ScriptedReply("ok") : turn.Index switch
         {
             <= 11 => new ScriptedReply("w +5 -2", DelayMs: 40),
-            12 => new ScriptedReply("click 224 128"),
+            // The click line takes its 40 ms too: a step answers a frame of the capture timer, so a line answered at once
+            // arrives while the look before it is being spread and stops it partway; this test counts whole looks.
+            12 => new ScriptedReply("click 224 128", DelayMs: 40),
             _ => new ScriptedReply("done finished")
         };
         // A look is spread over lookMs and a new line stops what is left of it: 30 ms fits inside the scripted 40 ms steps.
@@ -214,7 +235,10 @@ public class M10_GameDriverTests
         var audit = scratch.AuditText();
         Assert.Contains("game_run_start", audit);
         Assert.Contains("game_run_stop", audit);
-        Assert.DoesNotContain("\"step\":", audit);
+        // S12: run events belong in the audit, step records do not. A step record line starts {"step":
+        // (StepRecord's first property); the step cursor inside game_segment_start/game_run_pause/
+        // game_run_resume events is not a step record.
+        Assert.DoesNotContain("{\"step\":", audit);
     }
 
     [Fact]
@@ -344,6 +368,188 @@ public class M10_GameDriverTests
         Assert.True(after.Downs(SlotW) > before.Downs(SlotW));
         await Task.Delay(300);
         Assert.Empty(engine.OpenSessions);
+    }
+
+    private static DateTime Tick(JsonObject step) => DateTime.Parse(step["frame"]!["tick"]!.GetValue<string>(), null, System.Globalization.DateTimeStyles.RoundtripKind);
+
+    /// <summary>The body an episode record's request stands for: its text parts as written and the base64 of each frame file it names.</summary>
+    private static byte[] RebuildBody(string folder, JsonNode request)
+    {
+        using var body = new MemoryStream();
+        foreach (var part in request["parts"]!.AsArray())
+        {
+            body.Write(part is JsonObject frame
+                ? Encoding.ASCII.GetBytes(Convert.ToBase64String(File.ReadAllBytes(Path.Combine(folder, frame["frame"]!.GetValue<string>()))))
+                : Encoding.UTF8.GetBytes(part!.GetValue<string>()));
+        }
+        return body.ToArray();
+    }
+
+    private static string Sha256(byte[] bytes) => Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(bytes)).ToLowerInvariant();
+
+    [Fact]
+    public async Task TheDefaultLoop_AnswersOneFrameEvery500Ms_AndItsEpisodeRebuildsEveryRequestTheEngineReceived()
+    {
+        var script = new[] { "w +5 -2", "w +5 -2", "jump over it", "w tap space # scripted note", "click 224 128", "a", "done finished" };
+        using var engine = new ScriptedEngine();
+        var next = 0;
+        engine.OnTurn = turn => !turn.HasImage ? new ScriptedReply("ok")
+            : new ScriptedReply(script[Math.Min(Interlocked.Increment(ref next) - 1, script.Length - 1)], DelayMs: 40);
+        // The default capture rate, and the episode log on. --detail: a picture that changes everywhere every frame.
+        using var scratch = new Scratch(engine.Url, new { frameIntervalMs = 500, recordEpisode = true, lookMs = 30 });
+        using var game = await GameAsync("--detail");
+        var before = game.State.Read();
+        using var driver = new Driver(Run(scratch, game, "--max-seconds 40"));
+        var (code, output) = await driver.ExitAsync(60000);
+        _output.WriteLine(output);
+        Assert.True(code == 0, $"exit {code}: {output} {driver.Err}");
+        var after = game.State.Read();
+        Assert.Equal(1, after.ClickCount - before.ClickCount);
+
+        // run.jsonl: every step says which ring frame it answered; consecutive steps answer consecutive frames, 500 ms apart.
+        var steps = scratch.Steps();
+        Assert.Equal(script, steps.Select(s => s["line"]!.GetValue<string>()));
+        Assert.Equal(new[] { "applied", "applied", "rejected:unknown_word", "applied", "applied", "applied", "done" }, steps.Select(s => s["outcome"]!.GetValue<string>()));
+        var gaps = new List<double>();
+        for (var i = 0; i < steps.Count; i++)
+        {
+            var frame = steps[i]["frame"]!;
+            Assert.Equal((448, 256), (frame["width"]!.GetValue<int>(), frame["height"]!.GetValue<int>()));
+            Assert.True(frame["changed"]!.GetValue<bool>(), $"step {i + 1}: the detailed scene did not count as changed");
+            // The first step takes the newest frame there is when the session is ready; every later one waits for its frame.
+            Assert.InRange(frame["age_ms"]!.GetValue<double>(), 0, i == 0 ? 1000 : 100);
+            if (i == 0) continue;
+            Assert.True(frame["diff"]!.GetValue<double>() >= 2.0, $"step {i + 1}: diff {frame["diff"]}");
+            Assert.Equal(steps[i - 1]["frame"]!["n"]!.GetValue<long>() + 1, frame["n"]!.GetValue<long>());
+            gaps.Add((Tick(steps[i]) - Tick(steps[i - 1])).TotalMilliseconds);
+        }
+        _output.WriteLine("capture ticks of consecutive steps, ms apart: " + string.Join(" ", gaps.Select(g => g.ToString("0"))));
+        Assert.All(gaps, gap => Assert.InRange(gap, 450, 550));
+
+        // The episode directory: the header, every ring frame as a JPEG of the frame size, and the policy tier's timeline.
+        var folder = scratch.RunFolder();
+        var episode = scratch.Lines("episode.jsonl");
+        Assert.Equal(("episode", 1, 500), (episode[0]["kind"]!.GetValue<string>(), episode[0]["version"]!.GetValue<int>(), episode[0]["frame_interval_ms"]!.GetValue<int>()));
+        var frames = episode.Where(r => r["kind"]!.GetValue<string>() == "frame").ToList();
+        Assert.Equal(Enumerable.Range(1, frames.Count).Select(n => (long)n), frames.Select(f => f["n"]!.GetValue<long>()));
+        Assert.True(frames.Count >= steps.Count);
+        foreach (var frame in frames)
+        {
+            var file = frame["file"]!.GetValue<string>();
+            Assert.Equal($"f-{frame["n"]!.GetValue<long>():D6}.jpg", file);
+            var bytes = File.ReadAllBytes(Path.Combine(folder, file));
+            Assert.Equal(frame["bytes"]!.GetValue<int>(), bytes.Length);
+            using var picture = new System.Drawing.Bitmap(new MemoryStream(bytes));
+            Assert.Equal((448, 256), (picture.Width, picture.Height));
+            Assert.Equal("wgc", frame["method"]!.GetValue<string>());
+        }
+        var frameGaps = frames.Zip(frames.Skip(1), (a, b) => b["t_ms"]!.GetValue<double>() - a["t_ms"]!.GetValue<double>()).ToList();
+        _output.WriteLine("capture ticks of the ring's frames, ms apart: " + string.Join(" ", frameGaps.Select(g => g.ToString("0"))));
+        Assert.All(frameGaps, gap => Assert.InRange(gap, 450, 550));
+
+        var policy = episode.Where(r => r["kind"]!.GetValue<string>() == "policy").ToList();
+        Assert.Equal(episode.Count, 1 + frames.Count + policy.Count);
+        Assert.Equal(new[]
+        {
+            "create", "turn:opening", "turn:applied", "turn:applied", "turn:rejected:unknown_word", "truncate", "turn:applied", "turn:applied", "turn:applied",
+            "turn:done", "delete"
+        }, policy.Select(p => p["op"]!.GetValue<string>() + (p["result"] is { } result ? ":" + result.GetValue<string>() : "")));
+        var turns = policy.Where(p => p["op"]!.GetValue<string>() == "turn").Skip(1).ToList();
+        Assert.Equal(script, turns.Select(t => t["reply"]!["line"]!.GetValue<string>()));
+        // The episode's turns and the run log's steps are the same steps, of the same frames.
+        Assert.Equal(steps.Select(s => s["frame"]!["n"]!.GetValue<long>()), turns.Select(t => t["frame"]!.GetValue<long>()));
+        Assert.Equal(new[] { "w" }, turns[0]["action"]!["keys"]!.AsArray().Select(k => k!.GetValue<string>()));
+        Assert.Equal(new[] { 50, -20 }, turns[0]["action"]!["look"]!.AsArray().Select(v => v!.GetValue<int>()));
+        Assert.Equal(("pointer", 224.0, 128.0), (turns[4]["action"]!["kind"]!.GetValue<string>(), turns[4]["action"]!["x"]!.GetValue<double>(), turns[4]["action"]!["y"]!.GetValue<double>()));
+        Assert.All(turns, t => Assert.True(t["ms"]!["first_token"]!.GetValue<double>() >= 40));
+
+        // Exactly as sent: every request of the log rebuilds to the bytes the engine received, in the order it received them.
+        var logged = policy.Where(p => p.ContainsKey("request")).Select(p => p["request"]!).ToList();
+        var rebuilt = logged.Select(request => RebuildBody(folder, request)).ToList();
+        for (var i = 0; i < logged.Count; i++)
+        {
+            Assert.Equal((logged[i]["bytes"]!.GetValue<int>(), logged[i]["sha256"]!.GetValue<string>()), (rebuilt[i].Length, Sha256(rebuilt[i])));
+        }
+        var wire = engine.Requests.Where(r => r.Method != "GET").Select(r => (r.Method, r.Path, r.BodySha256)).ToArray();
+        Assert.Equal(wire, logged.Select((request, i) => (request["method"]!.GetValue<string>(), request["path"]!.GetValue<string>(), Sha256(rebuilt[i]))));
+        Assert.Equal(11, wire.Length);
+        Assert.DoesNotContain("Bearer", string.Join('\n', episode.Select(r => r.ToJsonString())));
+
+        // M10_KEEP_EPISODE=<folder> keeps this run's folder for the replay harness.
+        if (Environment.GetEnvironmentVariable("M10_KEEP_EPISODE") is { Length: > 0 } keep)
+        {
+            Directory.CreateDirectory(keep);
+            foreach (var file in Directory.GetFiles(folder)) File.Copy(file, Path.Combine(keep, Path.GetFileName(file)), overwrite: true);
+            _output.WriteLine($"episode kept in {keep}");
+        }
+    }
+
+    [Fact]
+    public async Task OnAStillPicture_AfterWait_TheLoopSendsNoTurn_UntilTheGoalChanges()
+    {
+        using var engine = new ScriptedEngine();
+        var texts = new List<string?>();
+        engine.OnTurn = turn =>
+        {
+            if (!turn.HasImage) return new ScriptedReply("ok");
+            lock (texts) texts.Add(turn.Text);
+            return new ScriptedReply(turn.Text == "new goal: open the chest" ? "done the chest is open" : "wait");
+        };
+        using var scratch = new Scratch(engine.Url, new { frameIntervalMs = 500 });
+        // The game stops drawing after its 20th frame: a still picture.
+        using var game = await GameAsync("--freeze-after", "20");
+        using var driver = new Driver($"--config \"{scratch.Config}\"");
+        await driver.RpcAsync("initialize", new { protocolVersion = "2024-11-05", capabilities = new { }, clientInfo = new { name = "m10", version = "1" } });
+        var started = await driver.ToolAsync("game_start", new { window = game.HwndArgument, goal = "stand still", max_seconds = 60 });
+        Assert.True(started["state"]!.GetValue<string>() is "running" or "paused", started.ToJsonString());
+
+        JsonNode status;
+        var end = Environment.TickCount64 + 15000;
+        while (true)
+        {
+            status = await driver.ToolAsync("game_status", new { });
+            if (status["idle_steps"]!.GetValue<int>() >= 3) break;
+            Assert.True(Environment.TickCount64 < end, "The run never idled: " + status.ToJsonString() + driver.Err);
+            await Task.Delay(100);
+        }
+        Assert.Equal("running", status["state"]!.GetValue<string>());
+        var turnsWhenIdle = engine.Turns;
+        var steps = status["steps"]!.GetValue<int>();
+        await Task.Delay(2000);
+        var later = await driver.ToolAsync("game_status", new { });
+        // Two seconds on: frames were taken and looked at, no turn was sent.
+        Assert.Equal(turnsWhenIdle, engine.Turns);
+        Assert.Equal(steps, later["steps"]!.GetValue<int>());
+        Assert.InRange(later["idle_steps"]!.GetValue<int>() - status["idle_steps"]!.GetValue<int>(), 3, 5);
+        Assert.InRange(later["frames_captured"]!.GetValue<long>() - status["frames_captured"]!.GetValue<long>(), 3, 5);
+        Assert.Equal("running", later["state"]!.GetValue<string>());
+
+        // A new goal is something to tell: the next step sends a turn with the unchanged picture.
+        await driver.ToolAsync("game_goal", new { goal = "open the chest" });
+        var stopped = await driver.ToolAsync("game_status", new { wait_ms = 10000 });
+        Assert.Equal(("stopped", "done", "the chest is open"), (stopped["state"]!.GetValue<string>(), stopped["reason"]!.GetValue<string>(), stopped["message"]!.GetValue<string>()));
+        Assert.Equal(turnsWhenIdle + 1, engine.Turns);
+        lock (texts) Assert.Equal("new goal: open the chest", texts[^1]);
+        await Task.Delay(300);
+        Assert.Empty(engine.OpenSessions);
+
+        // run.jsonl: the idle steps have no line and no tokens, their frames did not change, and they are 500 ms apart.
+        var log = scratch.Steps();
+        var idle = log.Where(s => s["outcome"]!.GetValue<string>() == "idle").ToList();
+        Assert.True(idle.Count >= 6, $"idle steps in run.jsonl: {idle.Count}");
+        Assert.All(idle, s =>
+        {
+            Assert.False(s.ContainsKey("line"));
+            Assert.False(s.ContainsKey("tokens"));
+            Assert.False(s["frame"]!["changed"]!.GetValue<bool>());
+            Assert.InRange(s["frame"]!["diff"]!.GetValue<double>(), 0, 1.99);
+        });
+        var gaps = idle.Zip(idle.Skip(1), (a, b) => (Tick(b) - Tick(a)).TotalMilliseconds).ToList();
+        _output.WriteLine("capture ticks of consecutive idle steps, ms apart: " + string.Join(" ", gaps.Select(g => g.ToString("0"))));
+        Assert.All(gaps, gap => Assert.InRange(gap, 450, 550));
+        Assert.Equal(new[] { "applied", "done" }, log.Where(s => s.ContainsKey("line")).Select(s => s["outcome"]!.GetValue<string>()));
+        // S11 as before: without recordEpisode and saveFrames the run folder holds no picture and no episode.
+        Assert.Equal(new[] { "run.jsonl", "summary.json" }, Directory.GetFiles(scratch.RunFolder()).Select(Path.GetFileName).OrderBy(n => n));
     }
 
     [Fact]

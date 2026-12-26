@@ -140,6 +140,14 @@
     "maxSteps": 0,
     "pointerSettleMs": 150,
     "idleRecheckMs": 500,
+    // The capture timer: one frame every this many ms, and one step per frame, so this is the loop's rate (500 = 2 steps a second).
+    "frameIntervalMs": 500,
+    // Frames the run keeps in memory: 120 at two a second are the last 60 s of frame history.
+    "ringFrames": 120,
+    // A frame counts as changed from this mean absolute difference (0..255) of its 64x36 grayscale thumbnail from the last changed frame.
+    "changeThreshold": 2.0,
+    // true: the run folder also gets episode.jsonl and every captured frame as f-<n>.jpg, for replaying the run against an engine.
+    "recordEpisode": false,
     // Every n-th frame is written into the run folder; 0 = none.
     "saveFrames": 0,
     "keepRuns": 20,

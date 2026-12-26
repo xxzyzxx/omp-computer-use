@@ -13,15 +13,9 @@ public interface IGameWindow
 
 public readonly record struct WindowProbe(bool Exists, bool IsGame, bool Foreground, bool Minimized, int ClientWidth, int ClientHeight);
 
-/// <summary>Before the next frame: take the newest, or first wait (at most <see cref="TimeoutMs"/>) for the picture to change from <see cref="Baseline"/>.</summary>
-public readonly record struct FrameAsk(bool WaitForChange, int TimeoutMs, ImageFrame? Baseline)
-{
-    public static FrameAsk Newest => new(false, 0, null);
-}
-
 /// <summary>
-/// One encoded frame, in a buffer the grabber reuses (valid until the next grab), with the frame's geometry for binding a
-/// pointer action and the time each stage took.
+/// One encoded frame, in a buffer the grabber reuses (valid until the next grab: the frame ring copies it), with the frame's
+/// geometry for binding a pointer action and the time each stage took.
 /// </summary>
 public sealed class GrabbedFrame
 {
@@ -33,20 +27,22 @@ public sealed class GrabbedFrame
     /// <summary>The frame's geometry (null for frames of the tests' synthetic source, which bind nothing).</summary>
     public ImageFrame? Frame { get; set; }
 
-    public double WaitMs { get; set; }
+    /// <summary>
+    /// The frame's <see cref="ChangeDetector"/> thumbnail (64x36 grayscale), also in a reused buffer; empty when the grabber
+    /// has none (the tests' synthetic source), and such a frame counts as changed.
+    /// </summary>
+    public ReadOnlyMemory<byte> Thumbnail { get; set; }
+
     public double CaptureMs { get; set; }
     public double EncodeMs { get; set; }
-
-    /// <summary>The wait for a change was satisfied (false: no wait, or it timed out).</summary>
-    public bool Changed { get; set; }
 
     public string Method { get; set; } = "";
 }
 
-/// <summary>Frames of the run's window at the run's frame geometry.</summary>
+/// <summary>The newest frame of the run's window at a frame geometry. Called by the frame ring's producer only, one grab at a time.</summary>
 public interface IFrameGrabber : IDisposable
 {
-    Task<GrabbedFrame> GrabAsync(FrameAsk ask, FrameGeometry geometry, CancellationToken cancel);
+    Task<GrabbedFrame> GrabAsync(FrameGeometry geometry, CancellationToken cancel);
 }
 
 /// <summary>
@@ -88,15 +84,28 @@ public interface IRunRecorder : IDisposable
     void Event(string kind, object details);
 
     /// <summary>A step: to the run log, and its frame into the folder when <c>saveFrames</c> says so.</summary>
-    void Step(StepRecord step, GrabbedFrame? frame);
+    void Step(StepRecord step, FrameEntry? frame);
 }
 
-/// <summary>Where one step's time went, in milliseconds.</summary>
+/// <summary>
+/// Where one step's time went, in milliseconds. <see cref="FrameWait"/> is the wait for the step's frame from the ring;
+/// <see cref="Capture"/> and <see cref="Encode"/> are what that frame cost on the capture timer (they overlap the wait and
+/// are not part of <see cref="Total"/>).
+/// </summary>
 public readonly record struct StepStages(double FrameWait, double Capture, double Encode, double FirstToken, double Decode, double Apply, double Rest, double Total);
 
-/// <summary>One step as the run log keeps it.</summary>
+/// <summary>
+/// The ring frame a step answered: its number, the wall-clock time of its capture tick, its age when the step used it (the
+/// turn's request start, or the decision to skip the turn), and the change detector's verdict on it.
+/// </summary>
+public readonly record struct StepCapture(long Frame, DateTime Tick, double AgeMs, bool Changed, double? Diff);
+
+/// <summary>One step as the run log keeps it. An idle step (outcome <c>idle</c>) sent no turn: it has no line and no tokens.</summary>
 public sealed record StepRecord(int Step, int Segment, double AtMs, StepStages Stages, string? Line, string Outcome, TurnUsage? Usage, TurnTimings? Timings,
-    int FrameWidth, int FrameHeight, string? Text);
+    int FrameWidth, int FrameHeight, string? Text)
+{
+    public StepCapture? Capture { get; init; }
+}
 
 /// <summary>The states of a run.</summary>
 public enum RunState

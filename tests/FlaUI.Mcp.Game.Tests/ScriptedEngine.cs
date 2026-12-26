@@ -18,8 +18,8 @@ public sealed record ScriptedTurn(int Index, string Session, bool HasImage, stri
 public sealed record ScriptedReply(string Text = "wait", int Status = 200, string? Code = null, int DelayMs = 0, bool Stall = false, bool Drop = false,
     int PromptTokens = -1);
 
-/// <summary>One request as the scripted engine saw it.</summary>
-public sealed record ScriptedRequest(string Method, string Path, int Connection, int BodyBytes, DateTime At);
+/// <summary>One request as the scripted engine saw it; <see cref="BodySha256"/> is the lower-case hex SHA-256 of its body.</summary>
+public sealed record ScriptedRequest(string Method, string Path, int Connection, int BodyBytes, DateTime At, string BodySha256 = "");
 
 /// <summary>
 /// A stand-in for the engine in the tests: the session routes over HTTP/1.1 as the real server speaks them where a client
@@ -144,7 +144,8 @@ public sealed class ScriptedEngine : IDisposable
                 var body = buffer.AsSpan(bodyStart, length).ToArray();
                 Buffer.BlockCopy(buffer, total, buffer, 0, have - total);
                 have -= total;
-                _requests.Enqueue(new ScriptedRequest(method, path, connection, length, DateTime.UtcNow));
+                _requests.Enqueue(new ScriptedRequest(method, path, connection, length, DateTime.UtcNow,
+                    Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(body)).ToLowerInvariant()));
 
                 if (!await AnswerAsync(stream, method, path, auth, body, connection)) return;
             }

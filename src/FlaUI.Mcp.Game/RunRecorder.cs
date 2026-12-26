@@ -7,9 +7,9 @@ namespace PlaywrightWindows.Mcp.Game;
 
 /// <summary>
 /// A run's folder and its records. The folder holds <c>run.jsonl</c> (one line per event and per step), <c>summary.json</c>
-/// (the final status) and, only with <c>saveFrames</c>, every n-th frame (S11); it never holds the API key, which the recorder
-/// never sees. The shared audit log gets one record each for run start, stop, pause, resume and segment start, not one per
-/// step (S12).
+/// (the final status) and, only with <c>saveFrames</c>, every n-th frame (S11; with <c>recordEpisode</c> the
+/// <see cref="EpisodeLog"/> adds its own file and every frame); it never holds the API key, which the recorder never sees. The
+/// shared audit log gets one record each for run start, stop, pause, resume and segment start, not one per step (S12).
 /// </summary>
 public sealed class RunRecorder : IRunRecorder
 {
@@ -55,8 +55,9 @@ public sealed class RunRecorder : IRunRecorder
         Write(line.ToJsonString(Options), flush: true);
     }
 
-    public void Step(StepRecord step, GrabbedFrame? frame)
+    public void Step(StepRecord step, FrameEntry? frame)
     {
+        var capture = step.Capture;
         Write(JsonSerializer.Serialize(new
         {
             step = step.Step,
@@ -65,21 +66,25 @@ public sealed class RunRecorder : IRunRecorder
             line = step.Line,
             outcome = step.Outcome,
             text = step.Text,
-            ms = new
-            {
-                total = Math.Round(step.Stages.Total, 2),
-                frame_wait = Math.Round(step.Stages.FrameWait, 2),
-                capture = Math.Round(step.Stages.Capture, 2),
-                encode = Math.Round(step.Stages.Encode, 2),
-                first_token = Math.Round(step.Stages.FirstToken, 2),
-                decode = Math.Round(step.Stages.Decode, 2),
-                apply = Math.Round(step.Stages.Apply, 2),
-                rest = Math.Round(step.Stages.Rest, 2)
-            },
+            ms = GameRun.StageTimes(step.Stages),
             tokens = step.Usage is { } u ? new { prompt = u.PromptTokens, cached = u.CachedTokens, completion = u.CompletionTokens } : null,
             engine = step.Timings is { } t ? new { prompt_ms = t.PromptMs, predicted_ms = t.PredictedMs, prompt_n = t.PromptN, cache_n = t.CacheN } : null,
-            frame = new { width = step.FrameWidth, height = step.FrameHeight, bytes = frame?.Encoded.Length }
+            frame = new
+            {
+                width = step.FrameWidth,
+                height = step.FrameHeight,
+                bytes = frame?.Encoded.Length,
+                // The ring frame the step answered: its number, its capture tick (UTC), its age when the step used it, and the
+                // change detector's verdict against the keyframe before it (diff null: nothing to compare with).
+                n = capture?.Frame,
+                tick = capture?.Tick.ToString("o", CultureInfo.InvariantCulture),
+                age_ms = capture is { } c ? Math.Round(c.AgeMs, 1) : (double?)null,
+                changed = capture?.Changed,
+                diff = capture?.Diff is { } d ? Math.Round(d, 3) : (double?)null
+            }
         }, Options), flush: false);
+        // An idle step sent nothing and keeps the number of the step before it.
+        if (step.Outcome == GameRun.IdleOutcome) return;
         if (Folder == null || frame == null || _saveFrames <= 0 || step.Step <= 0 || step.Step % _saveFrames != 0) return;
         var extension = frame.MimeType == "image/png" ? "png" : "jpg";
         using var file = new FileStream(Path.Combine(Folder, $"frame-{step.Step.ToString("D6", CultureInfo.InvariantCulture)}.{extension}"), FileMode.Create, FileAccess.Write);
