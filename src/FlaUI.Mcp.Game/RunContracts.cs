@@ -85,6 +85,14 @@ public interface IRunRecorder : IDisposable
 
     /// <summary>A step: to the run log, and its frame into the folder when <c>saveFrames</c> says so.</summary>
     void Step(StepRecord step, FrameEntry? frame);
+
+    /// <summary>
+    /// A turn of a slow tier (world, orientation): one line in the run log with the tier's name, never in the audit log (S12:
+    /// a tier turns about as often as the policy steps).
+    /// </summary>
+    void Tier(string tier, object record)
+    {
+    }
 }
 
 /// <summary>

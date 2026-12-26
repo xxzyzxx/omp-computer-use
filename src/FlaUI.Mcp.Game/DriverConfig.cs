@@ -153,6 +153,49 @@ public sealed class GameDriverConfig
     [JsonPropertyName("recordEpisode")]
     public bool RecordEpisode { get; set; }
 
+    /// <summary>
+    /// The world-model tier: a second session that is shown the ring's frames and keeps a small JSON state of the game, which
+    /// every policy turn carries as text (<c>world-state (age ...): {...}</c>). On by default; off leaves the policy alone
+    /// with its frames.
+    /// </summary>
+    [JsonPropertyName("worldModelOn")]
+    public bool WorldModelOn { get; set; } = true;
+
+    /// <summary>
+    /// A world-model turn every this many capture ticks: 2 at two frames a second is one turn a second, half the policy's
+    /// rate, because the state is read by the policy as text and may be a second old.
+    /// </summary>
+    [JsonPropertyName("worldModelCadenceTicks")]
+    public int WorldModelCadenceTicks { get; set; } = 2;
+
+    /// <summary>
+    /// Exchanges the world-model session gets again when it is cut back at its share of the context budget: 8 are its last
+    /// eight seconds, enough for its "what happened since" and its check of its own prediction.
+    /// </summary>
+    [JsonPropertyName("worldModelKeepTurns")]
+    public int WorldModelKeepTurns { get; set; } = 8;
+
+    /// <summary>
+    /// A frame that passes the change gate gets a world-model turn at once, but no two turns start closer than this: 500, one
+    /// capture tick, so a moving picture means a turn per frame and no more.
+    /// </summary>
+    [JsonPropertyName("worldModelMinIntervalMs")]
+    public int WorldModelMinIntervalMs { get; set; } = 500;
+
+    /// <summary>
+    /// The orientation tier: a third, text-only session that rewrites the run's long-term summary and may replace the goal.
+    /// On by default.
+    /// </summary>
+    [JsonPropertyName("orientationOn")]
+    public bool OrientationOn { get; set; } = true;
+
+    /// <summary>
+    /// An orientation pass every this many seconds (and when the loop falls still): 60, the horizon between the policy's
+    /// half second and a whole run; a pass is a few hundred tokens.
+    /// </summary>
+    [JsonPropertyName("orientationIntervalS")]
+    public int OrientationIntervalS { get; set; } = 60;
+
     /// <summary>Every n-th frame goes into the run folder; 0 = none (S11).</summary>
     [JsonPropertyName("saveFrames")]
     public int SaveFrames { get; set; }
@@ -228,6 +271,10 @@ public sealed class GameDriverConfig
         IdleRecheckMs = Clamp("idleRecheckMs", IdleRecheckMs, 0, 10_000);
         FrameIntervalMs = Clamp("frameIntervalMs", FrameIntervalMs, 10, 10_000);
         RingFrames = Clamp("ringFrames", RingFrames, 2, 10_000);
+        WorldModelCadenceTicks = Clamp("worldModelCadenceTicks", WorldModelCadenceTicks, 1, 1000);
+        WorldModelKeepTurns = Clamp("worldModelKeepTurns", WorldModelKeepTurns, 0, 64);
+        WorldModelMinIntervalMs = Clamp("worldModelMinIntervalMs", WorldModelMinIntervalMs, 0, 60_000);
+        OrientationIntervalS = Clamp("orientationIntervalS", OrientationIntervalS, 1, 86_400);
         if (double.IsNaN(ChangeThreshold) || ChangeThreshold is < 0 or > 255)
         {
             notes.Add($"gameDriver.changeThreshold {ChangeThreshold} is outside 0..255, using 2");

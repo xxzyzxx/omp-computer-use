@@ -48,8 +48,26 @@ public sealed record EpisodeExchange
     /// <summary>The ring frame the turn answered: the image in the request's body is this frame's file.</summary>
     public FrameEntry? Frame { get; init; }
 
+    /// <summary>The ring frames a tier's turn showed for the first time, oldest first (written as <c>frames</c>).</summary>
+    public IReadOnlyList<FrameEntry>? Frames { get; init; }
+
+    /// <summary>
+    /// The frames whose pictures the request's body carries, in the body's order, when that is more than <see cref="Frames"/>:
+    /// a turn that sends earlier exchanges again carries their pictures ahead of its own.
+    /// </summary>
+    public IReadOnlyList<FrameEntry>? BodyFrames { get; init; }
+
     /// <summary>The reply: for the policy tier the line with its finish reason, token counts and message count; for the others the reply's JSON.</summary>
     public object? Reply { get; init; }
+
+    /// <summary>A tier's reply as it came when it was not the JSON its schema asks for (cut off at the token cap).</summary>
+    public string? ReplyText { get; init; }
+
+    /// <summary>A tier's turn: the finish reason, the token counts and the session's message count after it (a policy turn has them in its reply).</summary>
+    public string? Finish { get; init; }
+
+    public TurnUsage? Usage { get; init; }
+    public int? Messages { get; init; }
 
     /// <summary>The failure of a request that got no reply (<c>engine:first_token_timeout</c>, ...).</summary>
     public string? Error { get; init; }
@@ -64,7 +82,10 @@ public sealed record EpisodeExchange
     /// <summary>The parsed action of a policy turn (<see cref="EpisodeLog.ActionNode"/>); absent for a rejected line.</summary>
     public JsonNode? Action { get; init; }
 
-    /// <summary>What became of a policy line: applied, rejected:&lt;error&gt;, refused:&lt;code&gt;, not_applied, done, fail, opening.</summary>
+    /// <summary>
+    /// What became of a policy line: applied, rejected:&lt;error&gt;, refused:&lt;code&gt;, not_applied, done, fail, opening. Of a
+    /// tier's reply: published, or rejected:&lt;why&gt; (the exchange is then taken out of the session again).
+    /// </summary>
     public string? Result { get; init; }
 
     /// <summary>Why a line was rejected.</summary>
@@ -74,7 +95,7 @@ public sealed record EpisodeExchange
     public string? Why { get; init; }
 
     // orientation
-    /// <summary>What started an orientation pass: interval, goal_done, idle.</summary>
+    /// <summary>What started an orientation pass: interval, idle, pause.</summary>
     public string? Trigger { get; init; }
 
     // impulse
@@ -204,12 +225,26 @@ public sealed class EpisodeLog : IDisposable
         if (exchange.Trigger != null) record["trigger"] = exchange.Trigger;
         if (exchange.Stimulus != null) record["stimulus"] = exchange.Stimulus;
         if (exchange.Frame != null) record["frame"] = exchange.Frame.Seq;
+        if (exchange.Frames != null)
+        {
+            var numbers = new JsonArray();
+            foreach (var frame in exchange.Frames) numbers.Add(frame.Seq);
+            record["frames"] = numbers;
+        }
         if (exchange.Why != null) record["why"] = exchange.Why;
         if (exchange.Request is { } sent)
         {
-            record["request"] = RequestNode(sent, exchange.Frame is { } frame && sent.ImageLength > 0 ? FrameFile(frame.Seq, frame.MimeType) : null);
+            var shown = exchange.BodyFrames ?? exchange.Frames ?? (exchange.Frame != null ? new[] { exchange.Frame } : null);
+            record["request"] = RequestNode(sent, shown);
         }
         if (exchange.Reply != null) record["reply"] = JsonSerializer.SerializeToNode(exchange.Reply, Options);
+        if (exchange.ReplyText != null) record["reply_text"] = exchange.ReplyText;
+        if (exchange.Finish != null) record["finish"] = exchange.Finish;
+        if (exchange.Usage is { } usage)
+        {
+            record["usage"] = new JsonObject { ["prompt"] = usage.PromptTokens, ["cached"] = usage.CachedTokens, ["completion"] = usage.CompletionTokens };
+        }
+        if (exchange.Messages is { } messages) record["messages"] = messages;
         if (exchange.Error != null) record["error"] = exchange.Error;
         if (exchange.Action != null) record["action"] = exchange.Action.DeepClone();
         if (exchange.Result != null) record["result"] = exchange.Result;
@@ -258,21 +293,26 @@ public sealed class EpisodeLog : IDisposable
         return array;
     }
 
-    /// <summary>The body in pieces: text as sent, and the image's base64 as a reference to the frame's file when there is one.</summary>
-    private static JsonObject RequestNode(SentRequest sent, string? frameFile)
+    /// <summary>
+    /// The body in pieces: text as sent, and each picture's base64 as a reference to its frame's file when the frames of all
+    /// its pictures are known (<paramref name="shown"/>, in the body's order); else the body whole.
+    /// </summary>
+    private static JsonObject RequestNode(SentRequest sent, IReadOnlyList<FrameEntry>? shown)
     {
         var body = sent.Body.Span;
         var parts = new JsonArray();
-        if (frameFile != null)
+        var at = 0;
+        if (shown != null && shown.Count == sent.Images.Count)
         {
-            parts.Add(Encoding.UTF8.GetString(body[..sent.ImageOffset]));
-            parts.Add(new JsonObject { ["frame"] = frameFile });
-            parts.Add(Encoding.UTF8.GetString(body[(sent.ImageOffset + sent.ImageLength)..]));
+            for (var i = 0; i < shown.Count; i++)
+            {
+                var span = sent.Images[i];
+                parts.Add(Encoding.UTF8.GetString(body[at..span.Offset]));
+                parts.Add(new JsonObject { ["frame"] = FrameFile(shown[i].Seq, shown[i].MimeType) });
+                at = span.Offset + span.Length;
+            }
         }
-        else if (!body.IsEmpty)
-        {
-            parts.Add(Encoding.UTF8.GetString(body));
-        }
+        if (at < body.Length) parts.Add(Encoding.UTF8.GetString(body[at..]));
         return new JsonObject
         {
             ["method"] = sent.Method,

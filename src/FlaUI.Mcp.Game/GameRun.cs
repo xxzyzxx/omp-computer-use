@@ -13,6 +13,13 @@ public sealed class RunSettings
     public required ActionRules Rules { get; init; }
 
     public required string SystemPrompt { get; init; }
+
+    /// <summary>The profile's description of the game, for the slow tiers' prompts (the policy's is in <see cref="SystemPrompt"/>).</summary>
+    public string? Brief { get; init; }
+
+    /// <summary>The least time between an orientation pass and a pass that stillness (an idle policy, a pause) asks for.</summary>
+    public int OrientationTriggerGapMs { get; init; } = 10_000;
+
     public string WindowHandle { get; init; } = "";
     public string Profile { get; init; } = "";
     public int MaxSeconds { get; init; }
@@ -44,6 +51,12 @@ public sealed class RunParts
     /// <summary>The episode log (<c>recordEpisode</c>); null records none.</summary>
     public EpisodeLog? Episode { get; init; }
 
+    /// <summary>The world-model tier's own client (<c>worldModelOn</c>); null runs without the tier.</summary>
+    public IEngine? WorldEngine { get; init; }
+
+    /// <summary>The orientation tier's own client (<c>orientationOn</c>); null runs without the tier.</summary>
+    public IEngine? OrientationEngine { get; init; }
+
     public TimeProvider Time { get; init; } = TimeProvider.System;
 }
 
@@ -57,6 +70,9 @@ public sealed class RunParts
 /// the input's one release path, at once (also while a turn is in flight: a monitor timer checks the pause conditions every
 /// <see cref="RunSettings.MonitorMs"/>), and an action that arrives after that is not applied; frames are taken only while the
 /// run is running. The safety rules this class enforces are listed in DESIGN.md, "Run states and safety rules".
+/// The run is also the supervisor of the two slow tiers (<see cref="WorldModelTier"/>, <see cref="OrientationTier"/>): each
+/// runs on a task and a client of its own, a policy step reads what they last published and never waits for them, and only
+/// the policy's client pauses or stops the run for the engine.
 /// </summary>
 public sealed class GameRun
 {
@@ -70,7 +86,10 @@ public sealed class GameRun
     private readonly RunMemory _memory = new();
     private readonly CancellationTokenSource _shutdown = new();
     private readonly FrameRing _ring;
+    private readonly CancellationTokenSource _tierStop;
     private FrameProducer? _producer;
+    private WorldModelTier? _world;
+    private OrientationTier? _orientation;
     private Task _loop = Task.CompletedTask;
     private ITimer? _monitor;
 
@@ -125,6 +144,12 @@ public sealed class GameRun
     /// <summary>When the last action was applied, the capture tick of the frame last answered or skipped, and that frame's keyframe.</summary>
     private long _appliedAt, _answeredAt, _sentKeyframe;
 
+    /// <summary>The turn number of the world state the policy was last told; a newer one goes into its next turn.</summary>
+    private int _worldTold;
+
+    /// <summary>The policy is in a stretch of idle steps (its first one asked the orientation tier for a pass).</summary>
+    private bool _idling;
+
     public GameRun(RunSettings settings, RunParts parts)
     {
         _s = settings;
@@ -133,7 +158,14 @@ public sealed class GameRun
         _time = parts.Time;
         _goal = settings.Goal;
         _ring = new FrameRing(_c.RingFrames, _c.ChangeThreshold);
+        _tierStop = CancellationTokenSource.CreateLinkedTokenSource(_shutdown.Token);
     }
+
+    /// <summary>The world-model tier of this run; null when it runs without one.</summary>
+    public WorldModelTier? World => _world;
+
+    /// <summary>The orientation tier of this run; null when it runs without one.</summary>
+    public OrientationTier? Orientation => _orientation;
 
     /// <summary>The run's frame memory: the newest <c>ringFrames</c> frames the capture timer took.</summary>
     public FrameRing Frames => _ring;
@@ -191,7 +223,9 @@ public sealed class GameRun
             frame_interval_ms = _c.FrameIntervalMs,
             ring_frames = _c.RingFrames,
             change_threshold = _c.ChangeThreshold,
-            episode = _p.Episode != null
+            episode = _p.Episode != null,
+            world_model = _p.WorldEngine != null,
+            orientation = _p.OrientationEngine != null
         });
         _p.Episode?.Start(new
         {
@@ -210,7 +244,25 @@ public sealed class GameRun
         _monitor = _time.CreateTimer(_ => Monitor(), null, TimeSpan.FromMilliseconds(_s.MonitorMs), TimeSpan.FromMilliseconds(_s.MonitorMs));
         _producer = new FrameProducer(_ring, _p.Frames, _time, _c.FrameIntervalMs, CaptureGeometry, _p.Episode == null ? null : _p.Episode.Frame, CaptureFailed);
         _producer.Start();
+        if (_p.WorldEngine != null)
+        {
+            _world = new WorldModelTier(_c, _s.Brief, _p.WorldEngine, _ring, _p.Episode, _p.Recorder, _time, RunMs, _s.KeepAliveMs);
+            _world.Start(_tierStop.Token);
+        }
+        if (_p.OrientationEngine != null)
+        {
+            _orientation = new OrientationTier(_c, _s.Brief, _p.OrientationEngine, _world, _p.Episode, _p.Recorder, _time, RunMs, CurrentGoal, ReplaceGoal,
+                () => State == RunState.Running, _s.KeepAliveMs, _s.OrientationTriggerGapMs);
+            _orientation.Start(_tierStop.Token);
+        }
         _loop = Task.Run(LoopAsync);
+    }
+
+    private double RunMs() => _time.GetElapsedTime(_startedAt).TotalMilliseconds;
+
+    private string CurrentGoal()
+    {
+        lock (_lock) return _goal;
     }
 
     /// <summary>
@@ -264,12 +316,28 @@ public sealed class GameRun
 
     public void SetGoal(string goal)
     {
+        lock (_lock) AssignGoal(goal);
+    }
+
+    /// <summary>
+    /// The same as <see cref="SetGoal"/>, but only while the goal still is <paramref name="was"/>: the orientation tier
+    /// answers the goal it read when its pass began, and a goal the supervisor set meanwhile is not replaced by that answer.
+    /// </summary>
+    public bool ReplaceGoal(string was, string goal)
+    {
         lock (_lock)
         {
-            _goal = goal;
-            _goalChanged = true;
-            Changed();
+            if (!string.Equals(_goal, was, StringComparison.Ordinal)) return false;
+            AssignGoal(goal);
+            return true;
         }
+    }
+
+    private void AssignGoal(string goal)
+    {
+        _goal = goal;
+        _goalChanged = true;
+        Changed();
     }
 
     /// <summary>Stops the run (once): input is released at once; the loop ends after its turn in flight and deletes the session.</summary>
@@ -357,6 +425,7 @@ public sealed class GameRun
         string? pause;
         string? resumedFrom = null;
         long pausedMs = 0;
+        var leftRunning = false;
         lock (_lock)
         {
             if (_state is RunState.Stopped or RunState.Idle) return;
@@ -386,6 +455,7 @@ public sealed class GameRun
                     _p.Input.ReleaseAll();
                     Changed();
                     _interrupt.Cancel();
+                    leftRunning = true;
                 }
                 else if (_pauseReason != pause)
                 {
@@ -415,6 +485,8 @@ public sealed class GameRun
         if (pause != null)
         {
             _p.Recorder.Event("game_run_pause", new { reason = pause, step = Volatile.Read(ref _steps), by });
+            // The loop falls still: time for the long view to consolidate (not when the engine is why it fell still).
+            if (leftRunning && pause is not (PauseReasons.EngineUnavailable or PauseReasons.EngineSlow)) _orientation?.Trigger(OrientationTier.PauseTrigger);
         }
         else
         {
@@ -529,6 +601,9 @@ public sealed class GameRun
         {
             _monitor?.Dispose();
             _p.Input.ReleaseAll();
+            _tierStop.Cancel();
+            if (_world != null) await _world.StopAsync();
+            if (_orientation != null) await _orientation.StopAsync();
             if (_producer != null) await _producer.DisposeAsync();
             await DeleteSessionAsync();
             string? reason, message;
@@ -550,7 +625,9 @@ public sealed class GameRun
                 elapsed_s = Math.Round(_time.GetElapsedTime(_startedAt).TotalSeconds, 1),
                 session_deleted = _sessionDeleted,
                 idle_steps = _idleSteps,
-                frames = _ring.LastSeq
+                frames = _ring.LastSeq,
+                world_turns = _world?.Turns,
+                orientation_passes = _orientation?.Passes
             });
         }
     }
@@ -859,12 +936,20 @@ public sealed class GameRun
         {
             news = _goalChanged;
         }
+        // A world state the policy has not been told that carries a salient event is news too: the watcher saw what the
+        // change gate did not (the gate looks at the whole picture; a heart less is a few pixels).
+        if (_world?.Latest is { Salient: true } salient && salient.Turn != _worldTold) news = true;
         if (waitedOut && _lastIdle && !news && _pendingNote == null)
         {
             // The default loop idles: the model's last line was "." or "wait", nothing is held, the picture has not changed for
             // the recheck time and there is nothing new to tell, so its answer would be the same line. No turn is sent.
             _answeredAt = frame.Timestamp;
             _idleSteps++;
+            if (!_idling)
+            {
+                _idling = true;
+                _orientation?.Trigger(OrientationTier.IdleTrigger);
+            }
             var idleCapture = new StepCapture(frame.Seq, frame.Utc, Ms(frame.Timestamp, _time.GetTimestamp()), frame.Changed, frame.Diff);
             Record(stepStart, frame, idleCapture, frameWaitMs, null, null, IdleOutcome, 0, "");
             _p.Episode?.Exchange(new EpisodeExchange { Kind = EpisodeKinds.Policy, Tier = EpisodeTiers.Policy, Op = EpisodeOps.Idle, Session = sessionId, Frame = frame });
@@ -873,12 +958,14 @@ public sealed class GameRun
             return;
         }
 
+        _idling = false;
         var segmentStart = _segmentPending;
         string text;
         bool goalSent;
+        int worldSent;
         lock (_lock)
         {
-            text = ComposeText(segmentStart, out goalSent);
+            text = ComposeText(segmentStart, out goalSent, out worldSent);
         }
         var countBefore = _messages;
         var capture = new StepCapture(frame.Seq, frame.Utc, Ms(frame.Timestamp, _time.GetTimestamp()), frame.Changed, frame.Diff);
@@ -902,6 +989,7 @@ public sealed class GameRun
         _steps++;
         _messages = turn.SessionMessages ?? countBefore + 2;
         _pendingNote = null;
+        _worldTold = worldSent;
         if (goalSent)
         {
             lock (_lock) _goalChanged = false;
@@ -1041,13 +1129,24 @@ public sealed class GameRun
         rest = Math.Round(stages.Rest, 2)
     };
 
-    /// <summary>The user message's text: the carry-over at a segment start, a new goal, and what became of the last line; empty normally.</summary>
-    private string ComposeText(bool segmentStart, out bool goalSent)
+    /// <summary>
+    /// The user message's text: the carry-over at a segment start, a new goal, the world model's state when the policy has not
+    /// been told this one yet (always at a segment start, where the context forgot it), and what became of the last line;
+    /// empty when there is none of these. The state's line shows its age, the seconds since it was published: the policy
+    /// reads what the world tier last said and never waits for it.
+    /// </summary>
+    private string ComposeText(bool segmentStart, out bool goalSent, out int worldSent)
     {
         goalSent = segmentStart || _goalChanged;
-        var parts = new List<string>(3);
+        worldSent = _worldTold;
+        var parts = new List<string>(4);
         if (segmentStart) parts.Add(_memory.CarryOver(_goal, _time.GetElapsedTime(_startedAt).TotalSeconds, _steps));
         else if (_goalChanged) parts.Add("new goal: " + _goal);
+        if (_world?.Latest is { } world && (segmentStart || world.Turn != _worldTold))
+        {
+            parts.Add(world.Line(_time));
+            worldSent = world.Turn;
+        }
         if (_pendingNote != null) parts.Add(_pendingNote);
         return parts.Count == 0 ? "" : string.Join('\n', parts);
     }
@@ -1194,7 +1293,7 @@ public sealed class GameRun
 
     private static string Quote(string text) => text.Length <= 80 ? text : text[..80] + "…";
 
-    private static string Name(EngineFailure failure) => failure switch
+    internal static string Name(EngineFailure failure) => failure switch
     {
         EngineFailure.FirstTokenTimeout => "first_token_timeout",
         EngineFailure.TurnTimeout => "turn_timeout",
@@ -1258,6 +1357,8 @@ public sealed class GameRun
                 Steps = _steps,
                 IdleSteps = _idleSteps,
                 FramesCaptured = _ring.LastSeq,
+                World = _world?.Status(),
+                Orientation = _orientation?.Status(),
                 StepsPerSecond = Math.Round(_stats.StepsPerSecond(now, _time.TimestampFrequency, 10_000, age), 2),
                 StepTimes = _stats.Summary(),
                 LastActions = _memory.Recent.ToList(),
@@ -1299,6 +1400,12 @@ public sealed record RunStatus
 
     /// <summary>Frames the capture timer has put into the ring.</summary>
     public long FramesCaptured { get; init; }
+
+    /// <summary>The world-model tier: its turns, its failures and the state it last published with its age; null without the tier.</summary>
+    public object? World { get; init; }
+
+    /// <summary>The orientation tier: its passes, the goal's status, its note and its summary; null without the tier.</summary>
+    public object? Orientation { get; init; }
 
     public double StepsPerSecond { get; init; }
     public object? StepTimes { get; init; }
@@ -1352,6 +1459,8 @@ public sealed record RunStatus
         max_seconds = MaxSeconds,
         max_steps = MaxSteps,
         idle_steps = IdleSteps,
-        frames_captured = FramesCaptured
+        frames_captured = FramesCaptured,
+        world = World,
+        orientation = Orientation
     };
 }

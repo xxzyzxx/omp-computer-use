@@ -148,6 +148,20 @@
     "changeThreshold": 2.0,
     // true: the run folder also gets episode.jsonl and every captured frame as f-<n>.jpg, for replaying the run against an engine.
     "recordEpisode": false,
+    // The world model: a second session that is shown the frames and keeps a small JSON state of the game (what the picture
+    // shows, what happened, what it expects); the policy is told each new state with its age. false: the run has none.
+    "worldModelOn": true,
+    // A world turn every this many capture ticks (2 at frameIntervalMs 500: once a second) while the picture is not standing still.
+    "worldModelCadenceTicks": 2,
+    // A frame the change gate marks as changed starts a world turn at once, but not within this many ms of the turn before.
+    "worldModelMinIntervalMs": 500,
+    // Turns the world session keeps when it is cut back at its share (a quarter) of contextBudgetTokens.
+    "worldModelKeepTurns": 8,
+    // The orientation tier: a third session without pictures that keeps a summary of the run, says whether the goal still
+    // fits and may replace it (the policy then reads "new goal: ..."). false: the run has none.
+    "orientationOn": true,
+    // An orientation pass every this many seconds, and when the policy falls idle or the run is paused.
+    "orientationIntervalS": 60,
     // Every n-th frame is written into the run folder; 0 = none.
     "saveFrames": 0,
     "keepRuns": 20,

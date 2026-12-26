@@ -91,6 +91,14 @@ public sealed class RunRecorder : IRunRecorder
         file.Write(frame.Encoded.Span);
     }
 
+    public void Tier(string tier, object record)
+    {
+        var node = JsonSerializer.SerializeToNode(record, Options) as JsonObject ?? new JsonObject();
+        var line = new JsonObject { ["tier"] = tier };
+        foreach (var (key, value) in node) line[key] = value?.DeepClone();
+        Write(line.ToJsonString(Options), flush: false);
+    }
+
     /// <summary>The final status, written when the run has ended.</summary>
     public void Summary(object status)
     {

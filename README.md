@@ -266,6 +266,13 @@ of a session on a local engine, read one short action line, apply it as input, r
 gated by its capture timer: one step per captured frame, `frameIntervalMs` apart (500 by default,
 two steps a second; a lower value makes it faster), and while the model waits and the frame shows
 no change a step sends no turn.
+Two slower sessions run beside that loop on the same engine, each on a connection of its own. The
+world model (`worldModelOn`) is shown the frames about once a second and keeps a small JSON state
+of the game: what the picture shows, what happened, what it expects. The loop's model is told each
+new state with its age and never waits for one. The orientation tier (`orientationOn`) sees no
+pictures: every `orientationIntervalS` (60 s), and when the loop falls idle or the run is paused,
+it rewrites a summary of the run from the world model's events, says whether the goal still fits
+and may replace it.
 A model in the harness only supervises: start, goal, status, stop.
 
 It needs an engine that speaks the session API (`POST /v1/sessions`, `POST
@@ -281,7 +288,7 @@ section to `config.json` (every key is in `config.example.json`; the least you n
 | Tool | Purpose |
 |---|---|
 | `game_start {window, goal, max_seconds?, max_steps?}` | Start a run on a game window, or resume a paused one. Returns at once. |
-| `game_status {wait_ms?, image?}` | State, reason, goal, steps, step times, last actions, notes, tokens; waits up to 30 s for a change; `image: true` adds the newest frame. Without a run: the game windows it sees. |
+| `game_status {wait_ms?, image?}` | State, reason, goal, steps, step times, last actions, notes, tokens, the world model's state and the orientation tier's summary; waits up to 30 s for a change; `image: true` adds the newest frame. Without a run: the game windows it sees. |
 | `game_goal {goal}` | Replace the goal of the running run. |
 | `game_stop {}` | Stop and return the final status. |
 
@@ -304,9 +311,11 @@ unauthorized, 10 error, 11 driver busy, 12 engine not local.
 | `... # note` | A note the run keeps across context segments. |
 
 A line the parser rejects is not applied and is removed from the session; five in a row end the
-run. Each run writes `run.jsonl` (one record per step with stage times and tokens) and
-`summary.json` into a folder under `game-runs` beside `config.json`; with `recordEpisode` also
-`episode.jsonl` and every captured frame as `f-<n>.jpg`.
+run. Each run writes `run.jsonl` (one record per step with stage times and tokens, one per turn
+of a slow tier) and `summary.json` into a folder under `game-runs` beside `config.json`, the
+world model its latest state as `world-state.json` and the orientation tier its summary as
+`long-term-summary.json`; with `recordEpisode` also `episode.jsonl` and every captured frame as
+`f-<n>.jpg`.
 
 **Safety.** The kill switch works as in the server. A person's key or button press pauses the run;
 it resumes after `resumeAfterIdleMs` without one. The driver acts only while the game is in front

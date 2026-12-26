@@ -58,6 +58,9 @@ public class M10_GameDriverTests
             Config = Path.Combine(Folder, "config.json");
             var gameDriver = JsonSerializer.SerializeToNode(driver ?? new { })!.AsObject();
             if (!gameDriver.ContainsKey("frameIntervalMs")) gameDriver["frameIntervalMs"] = FastFrameMs;
+            // The two slow tiers have sessions and requests of their own; the tests that count the policy's switch them off.
+            if (!gameDriver.ContainsKey("worldModelOn")) gameDriver["worldModelOn"] = false;
+            if (!gameDriver.ContainsKey("orientationOn")) gameDriver["orientationOn"] = false;
             gameDriver["engine"] = new JsonObject { ["url"] = engineUrl, ["model"] = "scripted-model", ["apiKeyEnv"] = "M10_NO_SUCH_VARIABLE" };
             gameDriver["runRoot"] = Path.Combine(Folder, "runs");
             var root = new JsonObject
@@ -81,8 +84,11 @@ public class M10_GameDriverTests
         public List<JsonObject> Lines(string file) => ReadShared(Path.Combine(RunFolder(), file))
             .Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries).Select(line => JsonNode.Parse(line)!.AsObject()).ToList();
 
-        /// <summary>The step records of run.jsonl (the event records have no outcome).</summary>
-        public List<JsonObject> Steps() => Lines("run.jsonl").Where(line => line.ContainsKey("outcome")).ToList();
+        /// <summary>The step records of run.jsonl (the event records have no outcome; a tier's line names its tier).</summary>
+        public List<JsonObject> Steps() => Lines("run.jsonl").Where(line => line.ContainsKey("outcome") && !line.ContainsKey("tier")).ToList();
+
+        /// <summary>The lines a slow tier wrote into run.jsonl, one per turn.</summary>
+        public List<JsonObject> Tier(string tier) => Lines("run.jsonl").Where(line => line["tier"]?.GetValue<string>() == tier).ToList();
 
         public static string ReadShared(string path)
         {
@@ -483,6 +489,148 @@ public class M10_GameDriverTests
             _output.WriteLine($"episode kept in {keep}");
         }
     }
+
+    [Fact]
+    public async Task TheWorldModelAndTheOrientationTier_RunBesideThePolicy_EachInItsOwnSession_AndTheEpisodeHoldsAllThree()
+    {
+        static string World(int n) => JsonSerializer.Serialize(new
+        {
+            state = $"a room, view {n}",
+            events = new[] { new { kind = "discovery", text = $"thing {n}", salient = n == 2 } },
+            predict = new[] { "the view keeps turning" },
+            check = new { verdict = n == 1 ? "unclear" : "confirmed", text = "" }
+        });
+        using var engine = new ScriptedEngine();
+        int worldTurns = 0, passes = 0;
+        var told = false;
+        var worldReplies = new System.Collections.Concurrent.ConcurrentQueue<string>();
+        engine.OnTurn = turn =>
+        {
+            switch (turn.Schema)
+            {
+                case "world_state":
+                    var state = World(Interlocked.Increment(ref worldTurns));
+                    worldReplies.Enqueue(state);
+                    return new ScriptedReply(state, DelayMs: 60);
+                case "orientation":
+                    // The second pass moves the goal on; the policy script ends the run when it is told.
+                    return Interlocked.Increment(ref passes) == 1
+                        ? new ScriptedReply("""{"summary_update": "Looked around the room.", "goal_status": "on_track"}""", DelayMs: 60)
+                        : new ScriptedReply("""{"summary_update": "Looked around; the door is the way on.", "goal_status": "done", "new_long_goal": "open the door", "plan_note": "it is on the left"}""", DelayMs: 60);
+                default:
+                    if (!turn.HasImage) return new ScriptedReply("ok");
+                    if (turn.Text != null && turn.Text.Contains("new goal: open the door")) Volatile.Write(ref told, true);
+                    return new ScriptedReply(Volatile.Read(ref told) ? "done the door" : "w +2 +0", DelayMs: 40);
+            }
+        };
+        // The default capture rate and world cadence (a turn every 2 ticks); a minimum interval longer than the run, so that the
+        // cadence alone starts the world's turns; the orientation pass every 2 s. --detail: a picture that changes every frame.
+        using var scratch = new Scratch(engine.Url, new
+        {
+            frameIntervalMs = 500, recordEpisode = true, lookMs = 30, worldModelOn = true, worldModelMinIntervalMs = 60000, orientationOn = true, orientationIntervalS = 2
+        });
+        using var game = await GameAsync("--detail");
+        using var driver = new Driver(Run(scratch, game, "--max-seconds 40"));
+        var (code, output) = await driver.ExitAsync(60000);
+        _output.WriteLine(output);
+        Assert.True(code == 0, $"exit {code}: {output} {driver.Err}");
+
+        var folder = scratch.RunFolder();
+        var steps = scratch.Steps();
+        Assert.Equal("done", steps[^1]["outcome"]!.GetValue<string>());
+        // The policy kept its rate beside the tiers: consecutive steps answer consecutive frames, 500 ms apart.
+        var gaps = steps.Zip(steps.Skip(1), (a, b) => (Tick(b) - Tick(a)).TotalMilliseconds).ToList();
+        _output.WriteLine("capture ticks of consecutive policy steps, ms apart: " + string.Join(" ", gaps.Select(g => g.ToString("0"))));
+        Assert.All(gaps, gap => Assert.InRange(gap, 450, 550));
+
+        // Three sessions, each on a connection of its own, all deleted at the end.
+        var sessions = new[] { (string?)null, "world_state", "orientation" }.ToDictionary(schema => schema ?? "policy", schema => Assert.Single(engine.SessionsOf(schema)));
+        var connections = sessions.Values.Select(id => engine.Requests.Where(r => r.Path.Contains(id)).Select(r => r.Connection).Distinct().ToArray()).ToArray();
+        Assert.All(connections, c => Assert.Single(c));
+        Assert.Equal(3, connections.Select(c => c[0]).Distinct().Count());
+        Assert.Empty(engine.OpenSessions);
+
+        // The world tier: a turn every 2 capture ticks, each showing the frames since the one before, none twice.
+        var world = scratch.Tier("world");
+        Assert.True(world.Count >= 4, $"{world.Count} world turns");
+        Assert.All(world, w => Assert.Equal("published", w["outcome"]!.GetValue<string>()));
+        var shown = world.Select(w => w["frames"]!.AsArray().Select(f => f!.GetValue<long>()).ToArray()).ToList();
+        Assert.Equal(new long[] { 1 }, shown[0]);
+        for (var i = 1; i < shown.Count; i++) Assert.Equal(new[] { shown[i - 1][^1] + 1, shown[i - 1][^1] + 2 }, shown[i]);
+        var episode = scratch.Lines("episode.jsonl");
+        var frameAt = episode.Where(r => r["kind"]!.GetValue<string>() == "frame").ToDictionary(f => f["n"]!.GetValue<long>(), f => f["t_ms"]!.GetValue<double>());
+        var worldGaps = shown.Zip(shown.Skip(1), (a, b) => frameAt[b[^1]] - frameAt[a[^1]]).ToList();
+        _output.WriteLine("newest frames of consecutive world turns, ms apart: " + string.Join(" ", worldGaps.Select(g => g.ToString("0"))));
+        Assert.All(worldGaps, gap => Assert.InRange(gap, 900, 1100));
+        _output.WriteLine("world turns, ms (total): " + string.Join(" ", world.Select(w => w["ms"]!["total"]!.GetValue<double>().ToString("0"))));
+
+        // The orientation tier: its passes on the interval, 2 s apart; the second one's goal reached the policy as a new goal.
+        var orientation = scratch.Tier("orientation");
+        Assert.True(orientation.Count >= 2, $"{orientation.Count} orientation passes");
+        Assert.All(orientation, o => Assert.Equal(("interval", "published"), (o["trigger"]!.GetValue<string>(), o["outcome"]!.GetValue<string>())));
+        var passGaps = orientation.Zip(orientation.Skip(1), (a, b) => b["at_ms"]!.GetValue<double>() - a["at_ms"]!.GetValue<double>()).ToList();
+        _output.WriteLine("orientation passes, ms apart: " + string.Join(" ", passGaps.Select(g => g.ToString("0"))));
+        Assert.All(passGaps, gap => Assert.InRange(gap, 1900, 2400));
+        Assert.Equal(("done", "open the door"), (orientation[1]["goal_status"]!.GetValue<string>(), orientation[1]["new_goal"]!.GetValue<string>()));
+        var goal = Assert.Single(scratch.Lines("run.jsonl"), l => l["event"]?.GetValue<string>() == "game_run_goal");
+        Assert.Equal(("orientation", "open the door", "test goal"), (goal["details"]!["by"]!.GetValue<string>(), goal["details"]!["goal"]!.GetValue<string>(), goal["details"]!["was"]!.GetValue<string>()));
+        Assert.True(Volatile.Read(ref told));
+
+        // What they keep in the run folder: the last world state, and the summary with the goal as it now is.
+        Assert.Contains(File.ReadAllText(Path.Combine(folder, "world-state.json")), worldReplies);
+        var summary = JsonNode.Parse(File.ReadAllText(Path.Combine(folder, "long-term-summary.json")))!;
+        Assert.Equal(("Looked around; the door is the way on.", "done", "open the door"), (summary["summary"]!.GetValue<string>(), summary["goal_status"]!.GetValue<string>(), summary["goal"]!.GetValue<string>()));
+
+        // The episode: every record of the three tiers, each request rebuilding to the bytes its session received, in order.
+        Assert.All(episode.Skip(1), r => Assert.Contains(r["kind"]!.GetValue<string>(), new[] { "frame", "policy", "world", "orientation" }));
+        foreach (var (tier, session) in sessions.Select(s => (s.Key == "world_state" ? "world" : s.Key, s.Value)))
+        {
+            var mine = episode.Where(r => r["kind"]!.GetValue<string>() == tier).ToList();
+            Assert.All(mine, r => Assert.Equal((tier, session), (r["tier"]!.GetValue<string>(), r["session"]!.GetValue<string>())));
+            Assert.Equal(("create", "delete"), (mine[0]["op"]!.GetValue<string>(), mine[^1]["op"]!.GetValue<string>()));
+            var logged = mine.Where(r => r.ContainsKey("request")).Select(r => r["request"]!).ToList();
+            var rebuilt = logged.Select(request => RebuildBody(folder, request)).ToList();
+            for (var i = 0; i < logged.Count; i++)
+            {
+                Assert.Equal((logged[i]["bytes"]!.GetValue<int>(), logged[i]["sha256"]!.GetValue<string>()), (rebuilt[i].Length, Sha256(rebuilt[i])));
+            }
+            var wire = engine.Requests.Where(r => r.Method != "GET" && r.Path.Contains(session)).Select(r => (r.Method, r.Path, r.BodySha256)).ToArray();
+            Assert.Equal(wire, logged.Skip(1).Select((request, i) => (request["method"]!.GetValue<string>(), request["path"]!.GetValue<string>(), Sha256(rebuilt[i + 1]))));
+            Assert.Contains(engine.Requests, r => r.Path == "/v1/sessions" && r.BodySha256 == Sha256(rebuilt[0]));
+        }
+        var worldRecords = episode.Where(r => r["kind"]!.GetValue<string>() == "world" && r["op"]!.GetValue<string>() == "turn").ToList();
+        Assert.Equal(shown.Select(f => string.Join(",", f)), worldRecords.Select(r => string.Join(",", r["frames"]!.AsArray().Select(f => f!.GetValue<long>()))));
+        Assert.Equal(worldReplies.Take(worldRecords.Count), worldRecords.Select(r => r["reply"]!.ToJsonString(Relaxed)));
+        Assert.All(worldRecords, r => Assert.True(r["ms"]!["first_token"]!.GetValue<double>() >= 60 && r["usage"]!["prompt"]!.GetValue<int>() > 0));
+        var passRecords = episode.Where(r => r["kind"]!.GetValue<string>() == "orientation" && r["op"]!.GetValue<string>() == "turn").ToList();
+        Assert.Equal(orientation.Count, passRecords.Count);
+        Assert.Equal(("interval", "goal: open the door"), (passRecords[1]["trigger"]!.GetValue<string>(), passRecords[1]["applied"]!.GetValue<string>()));
+        var passText = Encoding.UTF8.GetString(RebuildBody(folder, passRecords[1]["request"]!));
+        Assert.Contains("goal: test goal\\nsummary so far: Looked around the room.\\nrunning for ", passText);
+        Assert.Matches(@"events since the last pass: \d+\\n- at \d+ s discovery( \(salient\))?: thing \d+\\n", passText);
+
+        // The policy was told the world's state in its turns, with its age, as the world tier had published it.
+        var policyTexts = episode.Where(r => r["kind"]!.GetValue<string>() == "policy" && r["op"]!.GetValue<string>() == "turn")
+            .Select(r => Encoding.UTF8.GetString(RebuildBody(folder, r["request"]!))).ToList();
+        var lines = policyTexts.Select(t => System.Text.RegularExpressions.Regex.Match(t, @"world-state \(age (\d+\.\d) s\): (\{.*?\})(\\n|"")")).Where(m => m.Success).ToList();
+        Assert.True(lines.Count >= 3, $"{lines.Count} policy turns were told a world state");
+        _output.WriteLine("age of the world state in the policy turns that were told one, s: " + string.Join(" ", lines.Select(m => m.Groups[1].Value)));
+        Assert.All(lines, m => Assert.InRange(double.Parse(m.Groups[1].Value, System.Globalization.CultureInfo.InvariantCulture), 0, 1.5));
+        Assert.All(lines, m => Assert.Contains(JsonNode.Parse("\"" + m.Groups[2].Value + "\"")!.GetValue<string>(), worldReplies));
+        Assert.Contains(policyTexts, t => t.Contains("new goal: open the door"));
+        // Tier turns are run-log lines, never audit lines (S12).
+        Assert.DoesNotContain("\"tier\"", scratch.AuditText());
+
+        // M10_KEEP_TIERS_EPISODE=<folder> keeps this run's folder for the replay harness.
+        if (Environment.GetEnvironmentVariable("M10_KEEP_TIERS_EPISODE") is { Length: > 0 } keep)
+        {
+            Directory.CreateDirectory(keep);
+            foreach (var file in Directory.GetFiles(folder)) File.Copy(file, Path.Combine(keep, Path.GetFileName(file)), overwrite: true);
+            _output.WriteLine($"episode kept in {keep}");
+        }
+    }
+
+    private static readonly JsonSerializerOptions Relaxed = new() { Encoder = System.Text.Encodings.Web.JavaScriptEncoder.UnsafeRelaxedJsonEscaping };
 
     [Fact]
     public async Task OnAStillPicture_AfterWait_TheLoopSendsNoTurn_UntilTheGoalChanges()
