@@ -1,0 +1,33 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <!--
+    The MCP side both executables share: the stdio transport (McpServer), the JSON-RPC and MCP message types and the
+    tool-result shapes. No tools, no safety gate, no UI Automation: the server's tool registry and the game driver's four
+    tools plug into McpServer through IMcpToolHost (see DESIGN.md, "Projects: the core, the protocol and two executables").
+    It references the core only for ToolException, which a tool result is made from; the core's target framework is
+    therefore this one's too.
+  -->
+  <PropertyGroup>
+    <TargetFramework>net8.0-windows10.0.22621.0</TargetFramework>
+    <SupportedOSPlatformVersion>7.0</SupportedOSPlatformVersion>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <AssemblyName>FlaUI.Mcp.Protocol</AssemblyName>
+    <RootNamespace>PlaywrightWindows.Mcp</RootNamespace>
+    <Authors>Scott Hanselman; OMP computer-use fork</Authors>
+    <Description>MCP stdio transport and protocol types shared by the Windows computer-use server and the game driver</Description>
+    <RepositoryUrl>https://github.com/xxzyzxx/FlaUI-MCP</RepositoryUrl>
+    <PackageLicenseExpression>MIT</PackageLicenseExpression>
+    <SatelliteResourceLanguages>en</SatelliteResourceLanguages>
+    <IsPackable>false</IsPackable>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <PackageReference Include="System.Text.Json" Version="10.0.16" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\FlaUI.Mcp.Core\FlaUI.Mcp.Core.csproj" />
+  </ItemGroup>
+
+</Project>

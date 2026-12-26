@@ -51,6 +51,27 @@ public sealed class GameProfile
     [JsonPropertyName("ignoreMouseMoveYield")]
     public bool IgnoreMouseMoveYield { get; set; } = true;
 
+    /// <summary>
+    /// Game driver only: free text for the local model's system prompt (what the game is, what the keys do). The server
+    /// does not read it.
+    /// </summary>
+    [JsonPropertyName("brief")]
+    public string? Brief { get; set; }
+
+    /// <summary>
+    /// Game driver only: when set, the local model may use only these key names (as the game input takes them) and the
+    /// mouse buttons <c>lmb</c>, <c>rmb</c>, <c>mmb</c>. The driver's own forbidden keys stay forbidden either way.
+    /// </summary>
+    [JsonPropertyName("allowKeys")]
+    public List<string>? AllowKeys { get; set; }
+
+    /// <summary>
+    /// Game driver only: lets the local model type text. Off by default: text typed into a game can be a chat message to
+    /// other people.
+    /// </summary>
+    [JsonPropertyName("allowText")]
+    public bool AllowText { get; set; }
+
     private Regex? _title;
     private Regex? _class;
     private bool _compiled;

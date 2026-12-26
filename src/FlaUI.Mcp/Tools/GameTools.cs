@@ -7,7 +7,8 @@ namespace PlaywrightWindows.Mcp.Tools;
 /// <summary>
 /// Game mode: an alternate control path that only applies to windows matching a <c>gameProfiles</c> entry.
 /// Launchers, dialogs and every other application keep the UI Automation tools; once the game window exists
-/// the model switches to windows_game_input + windows_screenshot, and back again when the game ends.
+/// the model switches to windows_game_input + windows_screenshot, and back again when the game ends. Which windows are
+/// game windows, and how a spec resolves to one, is the core's <see cref="GameWindows"/>.
 /// </summary>
 public static class GameTools
 {
@@ -16,70 +17,6 @@ public static class GameTools
         var tracker = new GameProcessTracker();
         registry.RegisterTool(new GameStatusTool(services, tracker));
         registry.RegisterTool(new GameInputTool(services, tracker));
-    }
-
-    /// <summary>Open game windows, front to back, with the profile each one matched.</summary>
-    internal static List<(WindowInfo Window, GameProfile Profile)> OpenGames(Services s)
-    {
-        var result = new List<(WindowInfo, GameProfile)>();
-        if (s.Config.GameProfiles.Count == 0) return result;
-        foreach (var window in s.Session.ListTopLevelWindows())
-        {
-            var profile = s.Config.MatchGame(window);
-            if (profile != null) result.Add((window, profile));
-        }
-        return result;
-    }
-
-    internal const string FixProfile =
-        "If one of these is the game, do NOT drive it with windows_click/windows_key: fix gameProfiles in config.json " +
-        "(set windowClass/title to match the actual values shown, or add a profile for them), restart the MCP server " +
-        "(config is read at startup only), then call windows_game_status again. If none is the game, ignore them.";
-
-    /// <summary>
-    /// Open windows of a profiled process that no profile accepts, with the constraints that failed.
-    /// Informational only: nothing here is a game window, so game input and game capture still refuse them.
-    /// </summary>
-    internal static List<object> Candidates(Services s)
-    {
-        var result = new List<object>();
-        if (s.Config.GameProfiles.Count == 0) return result;
-        foreach (var window in s.Session.ListTopLevelWindows())
-        {
-            var misses = s.Config.NearMisses(window.ProcessName, window.Title, window.ClassName);
-            if (misses.Count > 0) result.Add(DescribeCandidate(window, misses));
-        }
-        return result;
-    }
-
-    internal static object DescribeCandidate(WindowInfo window, List<(GameProfile Profile, IReadOnlyList<string> Failed)> misses) => new
-    {
-        handle = window.Handle,
-        title = window.Title,
-        process = window.ProcessName,
-        pid = window.Pid,
-        windowClass = window.ClassName,
-        foreground = WindowActivation.IsForeground(window),
-        profiles = misses.Select(m => new { profile = m.Profile.DisplayName, failed = m.Failed })
-    };
-
-    internal static object Describe(WindowInfo window, GameProfile profile)
-    {
-        var client = GameCapture.ClientRectOnScreen(window.Hwnd);
-        return new
-        {
-            handle = window.Handle,
-            title = window.Title,
-            process = window.ProcessName,
-            pid = window.Pid,
-            profile = profile.DisplayName,
-            foreground = WindowActivation.IsForeground(window),
-            minimized = window.Minimized,
-            maximized = Native.IsZoomed(window.Hwnd),
-            responding = !Native.IsHungAppWindow(window.Hwnd),
-            client = client == null ? null : new { x = client.Value.X, y = client.Value.Y, width = client.Value.Width, height = client.Value.Height },
-            capture = profile.Capture
-        };
     }
 }
 
@@ -134,19 +71,19 @@ public sealed class GameStatusTool : ToolBase
             }));
         }
 
-        var games = GameTools.OpenGames(_s);
+        var games = GameWindows.Open(_s.Config, _s.Session);
         foreach (var (window, profile) in games)
         {
             _tracker.Observe(window, profile);
         }
-        var candidates = GameTools.Candidates(_s);
+        var candidates = GameWindows.Candidates(_s.Config, _s.Session);
         var front = games.FirstOrDefault(g => WindowActivation.IsForeground(g.Window));
         var (keys, buttons) = GameInput.Held();
         var mode = front.Window != null ? "game" : "desktop";
         var detection = games.Count > 0 ? "matched" : candidates.Count > 0 ? "candidate_unmatched" : "none";
         var next = games.Count == 0
             ? candidates.Count > 0
-                ? "No window matches a game profile, but candidates lists open windows of a profiled process that failed a title/windowClass constraint. " + GameTools.FixProfile
+                ? "No window matches a game profile, but candidates lists open windows of a profiled process that failed a title/windowClass constraint. " + GameWindows.FixProfile
                 : "No window of any profiled game process is open: use the normal windows_* tools (launcher, files), then call windows_game_status again."
             : front.Window != null
                 ? "A game window is in front: drive it with windows_game_input and look with windows_screenshot window=<handle>."
@@ -159,7 +96,7 @@ public sealed class GameStatusTool : ToolBase
             detection,
             configured = true,
             profiles = profiles.Select(p => new { name = p.DisplayName, process = p.Process, title = p.Title, windowClass = p.WindowClass, usable = p.Validate() == null }),
-            games = games.Select(g => GameTools.Describe(g.Window, g.Profile)),
+            games = games.Select(g => GameWindows.Describe(g.Window, g.Profile)),
             candidates,
             processes = _tracker.Report(),
             held = new { keys, buttons },
@@ -319,7 +256,7 @@ public sealed class GameInputTool : ToolBase
             return JsonResult(new { ok = true, released = new { keys = before.Keys, buttons = before.Buttons } });
         }
 
-        var (window, profile) = ResolveGame(GetStringArgument(arguments, "window"));
+        var (window, profile) = GameWindows.Resolve(_s.Config, _s.Session, GetStringArgument(arguments, "window"));
         _tracker.Observe(window, profile);
         if (GameSequence.IsStateCall(arguments))
         {
@@ -521,56 +458,6 @@ public sealed class GameInputTool : ToolBase
         });
         await AppendScreenshotAsync(result, wantScreenshot, window, format, ctx);
         return result;
-    }
-
-    private (WindowInfo Window, GameProfile Profile) ResolveGame(string? spec)
-    {
-        if (_s.Config.GameProfiles.Count == 0)
-        {
-            throw new ToolException("game_mode_off", "No gameProfiles are configured, so there are no game windows.",
-                "Use the normal windows_* tools, or ask the user to add a gameProfiles entry to config.json and reload the MCP server.");
-        }
-
-        if (string.IsNullOrWhiteSpace(spec))
-        {
-            var games = GameTools.OpenGames(_s);
-            if (games.Count == 0)
-            {
-                var candidates = GameTools.Candidates(_s);
-                if (candidates.Count > 0)
-                {
-                    throw new ToolException("game_profile_mismatch",
-                        "No window matches a game profile, but a window of a profiled process is open and failed a title/windowClass constraint.",
-                        GameTools.FixProfile)
-                    {
-                        Payload = new { candidates }
-                    };
-                }
-                throw new ToolException("no_game_window", "No window of any profiled game process is open.",
-                    "Start the game with the normal windows_* tools (launcher), wait for its window, then call windows_game_status.");
-            }
-            return games[0];
-        }
-
-        var window = _s.Session.ResolveWindow(spec);
-        var profile = _s.Config.MatchGame(window);
-        if (profile == null)
-        {
-            var misses = _s.Config.NearMisses(window.ProcessName, window.Title, window.ClassName);
-            if (misses.Count > 0)
-            {
-                throw new ToolException("game_profile_mismatch",
-                    $"{window.Handle} (\"{window.Title}\", {window.ProcessName}, class {window.ClassName}) belongs to a profiled process but failed a title/windowClass constraint; game input is only sent to game windows.",
-                    GameTools.FixProfile)
-                {
-                    Payload = new { candidates = new[] { GameTools.DescribeCandidate(window, misses) } }
-                };
-            }
-            throw new ToolException("not_game_window",
-                $"{window.Handle} (\"{window.Title}\", {window.ProcessName}) does not match any gameProfiles entry; game input is only sent to game windows.",
-                "Use windows_snapshot / windows_click / windows_key for this window, or call windows_game_status to find the game window.");
-        }
-        return (window, profile);
     }
 
     /// <summary>

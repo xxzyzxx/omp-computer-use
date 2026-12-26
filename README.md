@@ -257,6 +257,68 @@ Notes:
 - Injected input can trip anti-cheat. Use this on your own builds and offline or
   private test worlds.
 
+## Game driver
+
+`FlaUI.Mcp.Game.exe` is a second executable for one job: letting a **local** model play a game
+window. With the server's game tools a model pays one tool call per step, which in practice is
+seconds per step. The driver runs the loop itself: capture a small frame, send it as one new turn
+of a session on a local engine, read one short action line, apply it as input, repeat. Measured on
+the test target with Qwen4-35B-A3B on a local Basalt engine: 106 ms a step, about 9 steps a second.
+A model in the harness only supervises: start, goal, status, stop.
+
+It needs an engine that speaks the session API (`POST /v1/sessions`, `POST
+/v1/sessions/{id}/turns` with `stream: true`, `truncate`, `GET`, `DELETE`) on a kept-open HTTP/1.1
+connection, and at least one `gameProfiles` entry. It contains no UI Automation and none of the
+desktop tools, and it acts on nothing but a window that matches a game profile.
+
+**Setup.** Publish (`scripts/publish.ps1` writes `publish/win-x64-game`), add the `gameDriver`
+section to `config.json` (every key is in `config.example.json`; the least you need is the API key:
+`engine.apiKeyFile` or the environment variable `BASALT_API_KEY`), and register the second server
+(`harness/omp/mcp.example.json`, server name `windows-game`).
+
+| Tool | Purpose |
+|---|---|
+| `game_start {window, goal, max_seconds?, max_steps?}` | Start a run on a game window, or resume a paused one. Returns at once. |
+| `game_status {wait_ms?, image?}` | State, reason, goal, steps, step times, last actions, notes, tokens; waits up to 30 s for a change; `image: true` adds the newest frame. Without a run: the game windows it sees. |
+| `game_goal {goal}` | Replace the goal of the running run. |
+| `game_stop {}` | Stop and return the final status. |
+
+From the command line: `FlaUI.Mcp.Game.exe run --window <spec> --goal "<text>" [--max-seconds n]
+[--max-steps n] [--engine <url>] [--frame-width n] [--run-dir <path>] [--config <path>]`. It prints
+one status line a second; Ctrl+C stops. Exit codes: 0 done, 1 failed, 2 usage or setup, 3 stopped,
+4 kill switch, 5 window gone, 6 max seconds, 7 max steps, 8 engine unavailable, 9 engine
+unauthorized, 10 error, 11 driver busy, 12 engine not local.
+
+**What the model writes.** One line per frame, the complete input from now on:
+
+| Line | Meaning |
+|---|---|
+| `w shift` | Hold these keys and buttons (`lmb rmb mmb`); everything else is released. |
+| `w +12 -3` | The same with a look: dx dy in units of `lookUnit` mouse counts. |
+| `w tap space` | Hold W, press Space once. |
+| `.` / `wait` | The same as before / hold nothing. |
+| `click 224 128` (`rclick`, `dclick`, `move`) | Act at a point of the frame this line answers. |
+| `done <text>` / `fail <text>` | End the run with that message. |
+| `... # note` | A note the run keeps across context segments. |
+
+A line the parser rejects is not applied and is removed from the session; five in a row end the
+run. Each run writes `run.jsonl` (one record per step with stage times and tokens) and
+`summary.json` into a folder under `game-runs` beside `config.json`.
+
+**Safety.** The kill switch works as in the server. A person's key or button press pauses the run;
+it resumes after `resumeAfterIdleMs` without one. The driver acts only while the game is in front
+and never takes the foreground back. Every action expires after `deadManMs` unless the next one
+arrives. The held-input watchdog releases what a dead driver held, also after a kill of its process
+tree. The model can never send the Windows keys, Alt+Tab, Alt+Esc, Ctrl+Esc, Alt+F4, Ctrl+Alt+Del,
+Print Screen or the kill chord; a profile's `allowKeys` narrows it further, and text is typed only
+with `allowText`. Runs are capped by `maxSeconds`. One driver runs per machine. Frames go only to a
+loopback engine unless `engine.allowRemote` is true.
+
+**Limits.** How well a model plays is not something this project tests. The first step after a
+pause of ten seconds or more takes 200 to 300 ms (the engine side). Another client on the same
+engine can double the step time. OpenGL games in borderless full screen cannot be captured (see
+Known limits).
+
 ## Coordinate model
 
 Inside the server every coordinate is a **physical pixel** (Per-Monitor-DPI-Aware v2;
@@ -505,9 +567,13 @@ use an isolated account or machine when that distinction matters.
   crash runs no cleanup, so a drag or a game key could stay down for the whole
   desktop. The first time input is about to be held (a chord, a click, a drag,
   `hold_ms`, game keys and buttons), the server starts a copy of its own executable
-  with a hidden argument, before the down event goes out; a server that never holds
-  input never starts one. After every change of the held set the server writes the
-  complete set to the watchdog's stdin as one line. When that pipe ends, the server
+  with a hidden argument, which starts the watchdog (a second copy) and exits, before
+  the down event goes out; a server that never holds input never starts one. The
+  watchdog's parent is then gone, so a process-tree kill of the server or of what
+  started it (`taskkill /F /T`) does not reach it, and it starts outside the server's
+  job object when the job allows breakaway, so closing that job does not end it.
+  After every change of the held set the server writes the complete set to the
+  watchdog's stdin as one line. When that pipe ends, the server
   is gone: the watchdog releases every item of the last set that Windows still
   reports down, with the same kind of event it was pressed with and the server's
   signature, and exits. On a clean shutdown the server releases its input itself
@@ -515,11 +581,14 @@ use an isolated account or machine when that distinction matters.
   breaks, the server logs one line to stderr, sends the input anyway and starts it
   again at the next hold (`inputWatchdog` in `windows_status`; config
   `inputWatchdog`). Measured on the development machine: starting it adds about
-  2 ms to the first hold, a state line costs about 4 µs, and its working set is
-  about 23 MB. Limits: nothing is released when the watchdog is killed together
-  with the server (a kill by image name, a process-tree kill, a job object that
-  kills its children); a server that hangs without dying is not covered; and a key
-  the user is physically holding at that moment is released logically.
+  43 ms to the first hold (one .NET start of the copy in between), a state line costs
+  about 6 µs, its working set is about 23 MB, and after a kill of the server, of its
+  tree, of its launcher's tree or of a job that allows breakaway the game saw the key
+  come up within 8–192 ms. Limits: nothing is released when the watchdog is killed
+  together with the server (a kill by image name, a job object without breakaway
+  permission that kills its processes on close); a server that hangs without dying
+  is not covered; and a key the user is physically holding at that moment is
+  released logically.
 - **Overlay.** A topmost "agent is driving" frame while the control lock is held; it
   is excluded from captures.
 - **Untrusted screen text.** Content is delimited with `<untrusted_screen_text>`;

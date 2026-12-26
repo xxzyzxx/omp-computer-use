@@ -1,0 +1,41 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <!--
+    The game driver: a game-only executable that runs the look-and-act loop itself against a local model over the engine's
+    session API (see DESIGN.md, "The game driver"). It references the core and the protocol library and nothing that
+    carries UI Automation: no FlaUI.UIA2/UIA3, no server project (a unit test checks the built output). Same target
+    framework, version, manifest and DPI settings as the server; the manifest is the server's file, not a copy.
+  -->
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net8.0-windows10.0.22621.0</TargetFramework>
+    <SupportedOSPlatformVersion>7.0</SupportedOSPlatformVersion>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <UseWindowsForms>true</UseWindowsForms>
+    <AssemblyName>FlaUI.Mcp.Game</AssemblyName>
+    <RootNamespace>PlaywrightWindows.Mcp.Game</RootNamespace>
+    <Version>0.4.0</Version>
+    <Authors>Scott Hanselman; OMP computer-use fork</Authors>
+    <Description>Game driver for Windows computer use: plays a game window through a local model over a session API, with the server's input safety (kill switch, dead-man limit, held-input watchdog)</Description>
+    <RepositoryUrl>https://github.com/xxzyzxx/FlaUI-MCP</RepositoryUrl>
+    <PackageLicenseExpression>MIT</PackageLicenseExpression>
+    <ApplicationManifest>..\FlaUI.Mcp\app.manifest</ApplicationManifest>
+    <ApplicationHighDpiMode>PerMonitorV2</ApplicationHighDpiMode>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <SatelliteResourceLanguages>en</SatelliteResourceLanguages>
+    <RuntimeIdentifiers>win-x64;win-arm64</RuntimeIdentifiers>
+    <SelfContained Condition="'$(SelfContained)' == ''">false</SelfContained>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\FlaUI.Mcp.Core\FlaUI.Mcp.Core.csproj" />
+    <ProjectReference Include="..\FlaUI.Mcp.Protocol\FlaUI.Mcp.Protocol.csproj" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <InternalsVisibleTo Include="FlaUI.Mcp.Game.Tests" />
+    <InternalsVisibleTo Include="FlaUI.Mcp.IntegrationTests" />
+  </ItemGroup>
+
+</Project>

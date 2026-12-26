@@ -1,23 +1,66 @@
+using System.ComponentModel;
+using System.Globalization;
 using System.Text;
 
 namespace PlaywrightWindows.Mcp.Core;
 
 /// <summary>
-/// The watchdog process (<see cref="InputWatchdog.Argument"/>; Program.cs runs it before config, UI
-/// Automation, WinForms or MCP setup, so it starts fast and stays small). It reads the server's held-set lines
-/// and remembers the last one. End of input means the server is gone (clean exit, crash or TerminateProcess):
-/// it then releases, newest first, every item of that last set Windows still reports down, with the same kind
-/// of event it was pressed with and the server's signature (so other server instances do not count the
-/// releases as the user), and exits. Its exit code is the number of items it released.
+/// What a copy of the host's executable started with <see cref="InputWatchdog.Argument"/> runs (the host's entry
+/// point calls <see cref="Run"/> before any other setup, so it starts fast and stays small). Two copies run in a
+/// row. The one the host started is the starter: it starts the second copy with the same stdin and exits with
+/// that copy's process id, so the copy's parent is gone before the host sends its first down event; the copy
+/// inherits the starter's job, which is not the host's when the host's job allowed breakaway. The second copy is
+/// the watchdog: it reads the host's held-set lines and remembers the last one. End of input means the host is
+/// gone (clean exit, crash, TerminateProcess, a kill of its process tree, its job closed): it then releases,
+/// newest first, every item of that last set Windows still reports down, with the same kind of event it was
+/// pressed with and the injector's signature (so other instances do not count the releases as the user), and
+/// exits. Its exit code is the number of items it released.
 /// </summary>
 public static class InputWatchdogProcess
 {
+    /// <summary>Set by the starter for the copy it starts, to its own process id: the copy is the watchdog.</summary>
+    internal const string StarterVariable = "INPUT_WATCHDOG_STARTER";
+
     private const uint MAPVK_VK_TO_VSC = 0, MAPVK_VSC_TO_VK_EX = 3;
 
+    /// <summary>The whole watchdog process: the starter's work or the watchdog's. Returns the process exit code.</summary>
     public static int Run()
     {
+        var starter = Environment.GetEnvironmentVariable(StarterVariable);
+        if (starter == null || !IsWatchdog(starter, Native.GetParentProcessId((uint)Environment.ProcessId))) return StartWatchdog();
         using var input = new StreamReader(Console.OpenStandardInput(), Encoding.ASCII);
         return Watch(input, IsDown, item => Injector.Send(ReleaseInput(item)));
+    }
+
+    /// <summary>
+    /// True when the starter variable names this process's parent: a starter started it. A variable left in an
+    /// environment a host inherited names another process, so that host's copy still starts as a starter. Pure;
+    /// unit-tested.
+    /// </summary>
+    internal static bool IsWatchdog(string? starter, uint parentProcessId)
+        => parentProcessId != 0 && starter == parentProcessId.ToString(CultureInfo.InvariantCulture);
+
+    /// <summary>
+    /// The watchdog's process id from the starter's exit code: positive is a process id; zero or negative (the
+    /// negated Win32 error of a failed start, or the code of a crash) is none. Pure; unit-tested.
+    /// </summary>
+    internal static int? WatchdogId(uint starterExitCode) => (int)starterExitCode > 0 ? (int)starterExitCode : null;
+
+    /// <summary>The starter's work: start the watchdog with this process's stdin and exit with its process id.</summary>
+    private static int StartWatchdog()
+    {
+        Environment.SetEnvironmentVariable(StarterVariable, Environment.ProcessId.ToString(CultureInfo.InvariantCulture));
+        try
+        {
+            var watchdog = InputWatchdogLaunch.Start(Environment.ProcessPath!, Native.GetStdHandle(Native.STD_INPUT_HANDLE), leaveJob: false);
+            Native.CloseHandle(watchdog.hThread);
+            Native.CloseHandle(watchdog.hProcess);
+            return watchdog.dwProcessId;
+        }
+        catch (Win32Exception ex)
+        {
+            return -ex.NativeErrorCode;
+        }
     }
 
     /// <summary>Reads to the end of <paramref name="input"/>, then releases what the last line still holds. Returns how many items were released.</summary>
@@ -30,7 +73,7 @@ public static class InputWatchdogProcess
         }
         catch (IOException)
         {
-            // A broken pipe is the end of input too: the server is gone either way.
+            // A broken pipe is the end of input too: the host is gone either way.
         }
         var plan = ReleasePlan(last, isDown);
         foreach (var item in plan)

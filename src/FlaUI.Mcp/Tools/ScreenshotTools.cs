@@ -352,21 +352,18 @@ public sealed class ScreenshotTool : ToolBase
         timing.ScaleMs = (timing.ScaleMs ?? 0) + StageTiming.Since(scaleStart);
         timing.Method = captured.Method;
         // A game image of exactly the client area keeps its grid, the baseline a later wait can name; the ordinary
-        // window capture (the last fallback) shows the whole window and keeps none.
-        var gameGrid = game && captured.Method is GameCapture.WgcMethod or GameCapture.ScreenClientMethod ? GameGrid.Of(image) : null;
-        var frame = new ImageFrame(_s.Frames.NextId("screenshot"), "screenshot", physical, image.Width, image.Height,
-            scale, monitorId, frameWindow, DateTime.UtcNow)
-        {
-            CreatedTick = capturedTick, WindowRect = windowRect, Thumbnail = thumbnail, Luma = luma, Game = game,
-            RenderedByWindow = captured.Method is ScreenCapture.WindowMethod or GameCapture.WgcMethod,
-            Client = game ? (gameGrid != null ? physical : client) : null,
-            Grid = gameGrid,
-            // What a mouse_to bound to this frame checks: its client geometry and time, and (newest few only) its pixels.
-            ClientOrigin = clientGeometry?.Origin,
-            ClientSize = clientGeometry?.Size,
-            PictureTimestamp = pictureTimestamp,
-            ImageLuma = gameGrid != null ? ImageOps.QuarterLuma(image) : null
-        };
+        // window capture (the last fallback) shows the whole window and keeps none. What a mouse_to bound to a game frame
+        // checks: its client geometry and time, and (newest few only) its pixels.
+        var frame = game
+            ? GameImages.Frame(_s.Frames.NextId("screenshot"), image, captured, scale, monitorId, frameWindow!, client, clientGeometry,
+                pictureTimestamp!.Value, capturedTick, windowRect,
+                wholeClient: captured.Method is GameCapture.WgcMethod or GameCapture.ScreenClientMethod, keepLuma: true)
+            : new ImageFrame(_s.Frames.NextId("screenshot"), "screenshot", physical, image.Width, image.Height,
+                scale, monitorId, frameWindow, DateTime.UtcNow)
+            {
+                CreatedTick = capturedTick, WindowRect = windowRect, Thumbnail = thumbnail, Luma = luma,
+                RenderedByWindow = captured.Method is ScreenCapture.WindowMethod or GameCapture.WgcMethod
+            };
         try
         {
             Dictionary<int, string>? map = null;

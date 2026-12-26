@@ -664,6 +664,73 @@ from 152,722,039 bytes in 254 files to 179,391,781 bytes in 256 files (+26.7 MB,
 +17.5 %): `Microsoft.Windows.SDK.NET.dll` (the Windows SDK projection, 26 MB) and
 `WinRT.Runtime.dll`. The hand-written Direct3D interop added no file.
 
+## The held-input watchdog outlives a tree kill
+
+What: the held-input watchdog (`InputWatchdog`, `InputWatchdogProcess`, `InputWatchdogLaunch`, core library) was a
+child of its host. A kill of the process tree (`taskkill /F /T` of the host or of the program that started it, a
+job object that ends its processes when it is closed) ended it in the same sweep, and a held W stayed down in the
+game. Now the host starts a copy of its executable with `--input-watchdog`, the starter, which starts the
+watchdog, a second copy with the same standard input, and exits. The first hold waits for that hand-over.
+
+Why: the game driver is a second host that holds input at five to ten steps a second and is started and stopped
+by a harness; for it a stuck key after a tree kill is the expected failure, not a rare one.
+
+How:
+
+- A tree walk follows parent process ids. The watchdog's parent is the starter, which has exited before the
+  host's first down event goes out, so a walk from the host or from anything above it does not reach the
+  watchdog. The host waits for the starter's exit (normally one .NET start, about 40 ms; at most 2 s, after which
+  the starter is ended and the start counts as failed: one stderr line, the input goes out, the next hold tries
+  again). Nothing has been written to the pipe before the hand-over, so an abandoned watchdog reads end of input
+  with no line and sends nothing.
+- Both copies get the same command line, the quoted executable and `--input-watchdog`, so a host's entry point
+  keeps its one branch `args is [InputWatchdog.Argument]` → `InputWatchdogProcess.Run()`, and the server's
+  `Program.cs` did not change. Which copy is which comes from the environment: the starter sets
+  `INPUT_WATCHDOG_STARTER` to its own process id for the copy it starts, and a copy is the watchdog only when that
+  variable names its parent; a variable a host inherited names some other process, so that host's copy still
+  starts as a starter.
+- The starter's exit code is the watchdog's process id (the negated Win32 error when it could not start it); the
+  host opens that process for `inputWatchdog` in `windows_status` and to notice a dead watchdog before the next
+  line, as before. The watchdog's exit code is still the number of items it released.
+- The channel did not change: one held-set line per change on the watchdog's standard input, an anonymous pipe
+  whose only write end lives in the host and is not inheritable, so end of input means the host is gone however
+  it ended. Each copy is started by `CreateProcessW` with `PROC_THREAD_ATTRIBUTE_HANDLE_LIST` holding only the
+  read end (no other handle of the host is inherited, which replaces clearing the inherit flag of the host's
+  standard handles before `Process.Start`) and with `DETACHED_PROCESS` (no console: no window, no conhost).
+- The host starts the starter with `CREATE_BREAKAWAY_FROM_JOB`. Where its job allows breakaway
+  (`JOB_OBJECT_LIMIT_BREAKAWAY_OK`; with `SILENT_BREAKAWAY_OK` every child is outside anyway), the starter and the
+  watchdog it starts are outside that job, and closing the job ends the host alone. Where the job does not,
+  Windows answers `ERROR_ACCESS_DENIED` and the starter is started again without the flag, inside the job.
+
+Limit: a job with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` and no breakaway permission ends the watchdog together with
+the host, and what was held stays down (M6 asserts this outcome). Tried, in a process put in such a job: the
+breakaway flag is refused with `ERROR_ACCESS_DENIED` (5); a plain start lands in the job; a start with
+`PROC_THREAD_ATTRIBUTE_PARENT_PROCESS` naming a process outside the job is created outside it. That last one is a
+spoofed parent: it overrides the job owner's explicit choice that nothing leaves the job, it looks like process
+hiding to security software, and the only process outside the job a host can name is the program that started it
+(whose tree kill then takes the watchdog) or an unrelated one. It is not used.
+
+Weighed and not taken: giving the watchdog a placeholder parent of its own with `PROC_THREAD_ATTRIBUTE_PARENT_PROCESS`
+(a few milliseconds instead of one .NET start, but a spoofed parent, and the pipe would have to be duplicated into
+the placeholder); a named pipe (only needed with another parent; the inherited pipe reaches the watchdog through
+the starter); the watchdog also waiting on a handle of the host (the pipe's only write end is in the host already);
+`CREATE_BREAKAWAY_FROM_JOB` alone (covers the job, not a tree walk). Nothing hides a process: both copies are
+created by their real parent with plain `CreateProcessW`, and the watchdog's recorded parent is a process that has
+exited, as for any program whose launcher exited.
+
+Measured on the development machine (Debug build; a harness outside the repository drives `InputWatchdog`'s first
+hold; 20 starts each, medians): first hold to watchdog ready, that is until the call returns and the down event
+may go out, 1.6 ms before (the watchdog created, not yet running, and inside the host's tree) and 42.7 and 43.3 ms
+after in two runs (p90 46.8 ms; 56.4 ms, p90 66.6, in an earlier run while other builds ran); an empty .NET 8
+console app starts and exits in 39–50 ms here, so the difference is the starter's runtime start. First hold to the
+watchdog having read the line and exited at end of input: 50–52 ms before, 78–80 ms after. Reporting a held set:
+4.5–6.2 µs before, 5.6–5.8 µs after. Working set of the watchdog: 23.4 MB before, 23.8 MB after (and no conhost
+child any more). M6 in three runs, from the kill to the key-up the game saw: TerminateProcess of the server
+8.0–10.7 ms; `taskkill /F /T` of the server 128.2–147.1 ms and of its launcher 123.6–191.8 ms (both include the
+taskkill run); a job with `BREAKAWAY_OK` or `SILENT_BREAKAWAY_OK` closed 7.9–13.5 ms. 50 clean start-and-stop
+cycles of a server that held and released a key: the watchdog exited 11.2 ms before the server (median), at most
+8.5 ms after it, and none was left.
+
 ## `windows_list_windows` is ungated
 
 Listing top-level windows reveals titles and pids but grants no control and no
@@ -758,6 +825,92 @@ held-input watchdog, the kill switch and the user-input monitor, and must share 
 rather than carry a copy: a fix to stuck-key release or to the stop chord that reaches
 only one copy is a safety defect. The watchdog stays "this executable with a hidden
 argument": the server branches to `InputWatchdogProcess.Run` on `--input-watchdog`.
+
+## The game driver
+
+**Shape.** A third project, `src/FlaUI.Mcp.Game` (executable `FlaUI.Mcp.Game`), references the core
+and `src/FlaUI.Mcp.Protocol` and nothing that carries UI Automation; a unit test checks its
+references and its output folder. What it shares with the server moved rather than being copied:
+the MCP stdio transport, protocol types and result shapes went to the small library
+`FlaUI.Mcp.Protocol` (the core is defined as having no MCP layer; `McpServer` takes an
+`IMcpToolHost`, which the server's `ToolRegistry` and the driver's `DriverTools` implement), and
+the window lookup (`WindowDirectory`), game-window resolution (`GameWindows`) and game-frame
+building (`GameImages`) went to the core. The tool registry stays in the server because its
+context needs `SafetyGate`. One executable, three ways to run: no arguments is the MCP server
+`windows-game`, `run ...` is the same loop from the command line, `--input-watchdog` is the
+watchdog branch, first in the entry point as in the server.
+
+**Why a driver at all.** In the audit log of five real game sessions (311 calls) the median time
+between calls outside the server was 16.6 s: the model round trip through the harness is the
+cost, not the server. The driver keeps the harness out of the loop; MCP is only start, goal,
+status and stop.
+
+**The loop** (`GameRun`, with engine, window, frames, input, user activity and recorder behind
+interfaces, so the unit tests run it on plain objects and a scripted engine): check the window,
+take the newest frame, send it as one turn, parse the one line, apply it, record the step. No
+fixed sleep. After a pointer action the next frame first waits for the picture to change (at most
+`pointerSettleMs`); after a line that held nothing, an unchanged picture is not sent again for
+`idleRecheckMs`, so a static menu does not fill the context. A 25 ms monitor checks the pause
+conditions while a turn is in flight; a pause or stop releases input at once and a reply that
+arrives afterwards is not applied.
+
+**The engine client** (`SessionEngine`): one `SocketsHttpHandler` connection, HTTP/1.1, Nagle
+off, the turn body built in a reused buffer with the frame's base64 written straight into it.
+The session is created with `reasoning_effort: "none"` (fixed at creation on this engine; with
+it the reply is the action line alone), `stop: ["\n"]`, `max_tokens` and `temperature` as
+defaults, so a turn carries only its message. Usage, timings and the session's message count
+arrive in the finish event. While paused, a `GET` of the session every 15 s keeps the connection
+(the server closes an idle one after 30 s; new loopback connections stall on the development
+machine). Failures: unreachable pauses and retries, then stops after 30 s; 401 stops; a session
+that is gone is created again with the carry-over; a turn without a first token in time is
+abandoned, three in a row pause as `engine_slow`, and no answered turn for 30 s stops the run.
+
+**The action grammar** (`ActionGrammar`, `ActionParser`; the system prompt is written from the
+same definition): space-separated lower-case words. Keys and buttons to hold; a look as two
+numbers at the end, dx with a sign (`+12 -3`; the sign is what tells a look from the digit keys,
+dy may come without one), in units of `lookUnit` counts; `tap <key>`; `.` for "the same";
+`wait`; `click|rclick|dclick|move x y`; `done|fail <text>`; `type <text>` with `allowText`;
+`# note`. Measured on the engine's tokenizer: numbers cost one token per digit, a sign after a
+space is one token, key names are one token each, so `w +5 0` is 5 tokens and JSON would be
+about twice a plain line. Constrained output is not used: grammars are off on the engine and a
+JSON `response_format` costs about 10 tokens more per reply. A state line maps onto the core's
+`GameInputState` and is applied through it with `ttl_ms = deadManMs`; pointer actions go through
+`GameFrameBinder`. A rejected line is not applied, is removed from the session with `truncate`,
+and its reason is the next turn's text; five in a row end the run.
+
+**Frames.** The client area through the core's game capture, cropped to the frame's aspect and
+scaled in one pass to `frameWidth` by a height on the model's grid. For Qwen4-35B-A3B the grid is
+32 pixels and a picture costs (w/32)·(h/32) tokens: 448×256 is 112 tokens, and a step adds 126
+prompt tokens plus the reply. JPEG quality changes bytes only, not tokens or time.
+
+**Context segments.** The conversation only grows, because the engine's cache is exact by
+prefix. At `contextBudgetTokens` (32,000; a step is about 135 tokens, so at nine steps a second a
+segment lasts about 25 s) the session is truncated
+and the next turn carries goal, notes, the last actions and the elapsed time. Truncating to the
+system prompt alone loses its cache: the engine resumes only where an earlier prompt or reply
+ended. So each session opens with one text-only exchange and a segment keeps those three
+messages; measured on the engine, the rollover turn then reads with 292 tokens cached in
+140–170 ms instead of 160–200 ms uncached.
+
+**Safety rules and what checks them.** S1 only game windows, S2 only in front and never taking
+the foreground back, S4 a person's key or button pauses and the run resumes after the idle time,
+S5 the dead-man limit, S8 the caps, the engine failures: `RunTests` (unit) and M10. S3 the kill
+switch: wired as in the server (`KillSwitch`, `InputMonitor`, the same notification); not driven
+by a test, because a chord press on the development machine reaches the harness's own server.
+S6 the watchdog: M10 kills the driver's tree and its launcher's and reads the key-up from the
+game. S7 the never-keys, `allowKeys`, `allowText`: `GrammarTests`. S9 one driver per machine (a
+named mutex): M10. S10 loopback only: `GrammarTests` and M10. S11 frames on disk only with
+`saveFrames`, S12 run events but no steps in the audit log: M10.
+
+**Latency** (2026-12-26, the development machine of "Game-loop latency", Debug build, game test
+target `--detail` at 1280×720, frame 448×256 JPEG, Qwen4-35B-A3B NVFP4 on Basalt v0.11.0 with the
+session API, one 20 s run, 115 steps): the step 105.8 ms median, 109.3 p90; capture and scale
+2.2 ms, encode 0.3, request start to first token 90.4, first token to the end of the line 12.4
+(the model wrote a 16-token line with a note every step), apply under 0.1, the rest 0.2. That is
+about 9.4 steps a second against the 200 ms target. A run where the model answered `wait` showed
+43 ms more per step: the wait for a changed picture after a line that holds nothing. Not
+measured: other frame widths, a Release build, the flip-model full-screen target, a rollover on
+the live engine.
 
 ## Build process: parallel slices, sequential verification
 

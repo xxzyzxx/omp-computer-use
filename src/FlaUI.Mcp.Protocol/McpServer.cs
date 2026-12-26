@@ -12,22 +12,36 @@ public interface INotificationSink
 }
 
 /// <summary>
+/// The tools an <see cref="McpServer"/> serves: the computer-use server's tool registry, the game driver's four tools.
+/// The host decides how calls are serialized, timed out and audited.
+/// </summary>
+public interface IMcpToolHost
+{
+    List<McpTool> GetToolDefinitions();
+
+    Task<McpToolResult> ExecuteToolAsync(string name, JsonElement? arguments, CancellationToken cancel = default);
+}
+
+/// <summary>
 /// MCP server over stdio. Requests are read continuously so that
 /// <c>notifications/cancelled</c> and <c>ping</c> are honoured while a long tool call
-/// (batch, wait) is in flight; tool execution itself is serialized by the <see cref="ToolRegistry"/>.
+/// (batch, wait) is in flight; tool execution itself is serialized by the <see cref="IMcpToolHost"/>.
 /// </summary>
 public class McpServer : INotificationSink
 {
-    private readonly ToolRegistry _toolRegistry;
+    private readonly IMcpToolHost _toolRegistry;
     private readonly Func<string> _instructions;
+    private readonly McpServerInfo _serverInfo;
     private readonly SemaphoreSlim _writeLock = new(1, 1);
     private readonly ConcurrentDictionary<string, CancellationTokenSource> _inFlight = new();
     private StreamWriter? _writer;
 
-    public McpServer(ToolRegistry toolRegistry, Func<string>? instructions = null)
+    /// <param name="serverInfo">Name and version in the initialize result; null = the computer-use server's.</param>
+    public McpServer(IMcpToolHost toolRegistry, Func<string>? instructions = null, McpServerInfo? serverInfo = null)
     {
         _toolRegistry = toolRegistry;
         _instructions = instructions ?? (() => "");
+        _serverInfo = serverInfo ?? new McpServerInfo();
     }
 
     public async Task RunAsync(CancellationToken cancellationToken = default)
@@ -172,7 +186,7 @@ public class McpServer : INotificationSink
         {
             ProtocolVersion = requested,
             Capabilities = new McpCapabilities { Tools = new ToolsCapability { ListChanged = false } },
-            ServerInfo = new McpServerInfo(),
+            ServerInfo = _serverInfo,
             Instructions = string.IsNullOrWhiteSpace(instructions) ? null : instructions
         };
     }

@@ -100,6 +100,53 @@
   // JPEG quality, 50..100.
   "jpegQuality": 85,
 
+  // The game driver (FlaUI.Mcp.Game.exe) reads this section from the same file; the server ignores it.
+  // A game profile may add "brief" (what the game is and what the keys do, for the local model), "allowKeys"
+  // (the only keys and buttons the model may use) and "allowText" (false: the model may not type text).
+  "gameDriver": {
+    "engine": {
+      // The engine's API. Frames of the screen go only to a loopback address unless allowRemote is true.
+      "url": "http://127.0.0.1:8080",
+      // The API key: the environment variable first, else the first line of the file. Never logged.
+      "apiKeyEnv": "BASALT_API_KEY",
+      "apiKeyFile": null,
+      // null: the first model the engine lists.
+      "model": null,
+      "allowRemote": false
+    },
+    // Frame sent per step: this wide, the height from the window's aspect ratio, both multiples of frameGrid
+    // (32 for Qwen4-35B-A3B: a frame costs (w/32)*(h/32) tokens, 448x256 = 112).
+    "frameWidth": 448,
+    "frameGrid": 32,
+    "frameFormat": "jpeg",
+    "maxTokens": 24,
+    "temperature": 0,
+    // Every applied action is released again unless the next one arrives within this many ms.
+    "deadManMs": 1000,
+    // A look is spread over lookMs; one look unit is lookUnit mouse counts, at most maxLook units per step.
+    "lookMs": 100,
+    "lookUnit": 10,
+    "maxLook": 99,
+    // Coordinates of click/rclick/dclick/move: "pixels" of the frame, or "1000" (0..1000 across and down).
+    "pointerSpace": "pixels",
+    // A new context segment starts when a turn's prompt reaches this many tokens.
+    "contextBudgetTokens": 32000,
+    "firstTokenTimeoutMs": 3000,
+    "turnTimeoutMs": 6000,
+    // A key or button press by a person pauses the run; it resumes after this long without one (0: only game_start).
+    "resumeAfterIdleMs": 3000,
+    // Caps per run (0 = none); game_start may lower them, never raise them.
+    "maxSeconds": 600,
+    "maxSteps": 0,
+    "pointerSettleMs": 150,
+    "idleRecheckMs": 500,
+    // Every n-th frame is written into the run folder; 0 = none.
+    "saveFrames": 0,
+    "keepRuns": 20,
+    // null: game-runs beside config.json.
+    "runRoot": null
+  },
+
   // Electron/Chromium hosts: thin trees get a hint to use marks and --force-renderer-accessibility.
   "electronApps": [
     "Code.exe", "VSCodium.exe", "Discord.exe", "slack.exe", "Teams.exe", "ms-teams.exe", "obsidian.exe",
