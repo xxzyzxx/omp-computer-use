@@ -295,10 +295,24 @@ public static class ImageOps
     {
         if (format != Jpeg) return ToPng(bitmap);
         using var ms = new MemoryStream();
+        EncodeTo(bitmap, format, jpegQuality, ms);
+        return ms.ToArray();
+    }
+
+    /// <summary>
+    /// <see cref="Encode"/> written to <paramref name="output"/>, so a caller that encodes a frame several times a second keeps
+    /// one buffer (the game driver).
+    /// </summary>
+    public static void EncodeTo(Bitmap bitmap, string format, int jpegQuality, Stream output)
+    {
+        if (format != Jpeg)
+        {
+            bitmap.Save(output, ImageFormat.Png);
+            return;
+        }
         using var parameters = new EncoderParameters(1);
         parameters.Param[0] = new EncoderParameter(Encoder.Quality, (long)Math.Clamp(jpegQuality, 50, 100));
-        bitmap.Save(ms, JpegCodec.Value, parameters);
-        return ms.ToArray();
+        bitmap.Save(output, JpegCodec.Value, parameters);
     }
 
     public static string Sha256Hex(byte[] data) => Convert.ToHexString(SHA256.HashData(data)).ToLowerInvariant();

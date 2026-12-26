@@ -4,14 +4,15 @@
 # M8 (Settle: windows_wait stable speed, screen change reports, x,y hit element, keyboard risky gate),
 # M9 (Game mode against GameTestApp: status, scan-code keys, raw mouse motion, clicks, wheel, text, held keys,
 # client-area capture and its frame strip, game_exited, the watchdog after a kill, change-driven waits,
-# mouse_to bound to its frame, the state interface and its dead-man limit).
+# mouse_to bound to its frame, the state interface and its dead-man limit),
+# M10 (the game driver executable with a scripted engine against GameTestApp).
 # Usage: ./scripts/run-acceptance.ps1 [-Milestone M3] [-ContinueOnFailure]
 # Without -ContinueOnFailure the run stops at the first failing milestone; with it every milestone runs, a
 # per-milestone summary is printed and the exit code is non-zero when any of them failed.
 
 param(
     [Parameter(Mandatory = $false)]
-    [ValidateSet("M1", "M2", "M3", "M4", "M5", "M6", "M7", "M8", "M9")]
+    [ValidateSet("M1", "M2", "M3", "M4", "M5", "M6", "M7", "M8", "M9", "M10")]
     [string]$Milestone = "",
 
     [Parameter(Mandatory = $false)]
@@ -68,10 +69,18 @@ if ($unit.ExitCode -ne 0) {
 }
 Write-Host "=== Unit tests OK ==="
 Write-Host ($unit.Output -join [Environment]::NewLine)
+$driverUnit = Invoke-Dotnet test (Join-Path $repoRoot "tests\FlaUI.Mcp.Game.Tests") --no-build --nologo
+if ($driverUnit.ExitCode -ne 0) {
+    Write-Host "=== Game driver unit tests FAILED ==="
+    Write-Host ($driverUnit.Output -join [Environment]::NewLine)
+    exit 1
+}
+Write-Host "=== Game driver unit tests OK ==="
+Write-Host ($driverUnit.Output -join [Environment]::NewLine)
 
 # 3. Integration tests.
 $integrationTestsCsproj = Join-Path $integrationTests "FlaUI.Mcp.IntegrationTests.csproj"
-$milestones = if ($Milestone) { @($Milestone) } else { @("M1", "M2", "M3", "M4", "M5", "M6", "M7", "M8", "M9") }
+$milestones = if ($Milestone) { @($Milestone) } else { @("M1", "M2", "M3", "M4", "M5", "M6", "M7", "M8", "M9", "M10") }
 $summary = @()
 foreach ($name in $milestones) {
     $run = Invoke-Dotnet test $integrationTestsCsproj --no-build --nologo --filter "FullyQualifiedName~${name}_"

@@ -33,6 +33,7 @@
 
   <ItemGroup>
     <ProjectReference Include="..\FlaUI.Mcp.Core\FlaUI.Mcp.Core.csproj" />
+    <ProjectReference Include="..\FlaUI.Mcp.Protocol\FlaUI.Mcp.Protocol.csproj" />
   </ItemGroup>
 
   <ItemGroup>

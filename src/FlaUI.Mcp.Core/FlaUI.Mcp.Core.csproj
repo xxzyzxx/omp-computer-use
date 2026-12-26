@@ -37,6 +37,7 @@
 
   <ItemGroup>
     <InternalsVisibleTo Include="FlaUI.Mcp" />
+    <InternalsVisibleTo Include="FlaUI.Mcp.Game" />
     <InternalsVisibleTo Include="FlaUI.Mcp.Tests" />
   </ItemGroup>
 

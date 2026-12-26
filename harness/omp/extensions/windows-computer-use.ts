@@ -21,7 +21,8 @@ const nextTurnNote = (reason: string) =>
 
 export default function (pi: ExtensionAPI) {
 	pi.on("mcp_notification", async (event, ctx) => {
-		if (event.server !== "windows" || event.method !== "notifications/windows/kill_switch") {
+		// Both servers send it: the computer-use server ("windows") and the game driver ("windows-game").
+		if ((event.server !== "windows" && event.server !== "windows-game") || event.method !== "notifications/windows/kill_switch") {
 			return;
 		}
 		const params = (event.params ?? {}) as KillSwitchParams;

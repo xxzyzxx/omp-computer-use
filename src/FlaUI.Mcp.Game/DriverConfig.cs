@@ -1,0 +1,258 @@
+using System.Text.Json;
+using System.Text.Json.Nodes;
+using System.Text.Json.Serialization;
+
+namespace PlaywrightWindows.Mcp.Game;
+
+/// <summary>Where the engine is and how to reach it (<c>gameDriver.engine</c> in config.json).</summary>
+public sealed class EngineSettings
+{
+    /// <summary>Base URL of the engine's API. Frames go only to a loopback address unless <see cref="AllowRemote"/> (S10).</summary>
+    [JsonPropertyName("url")]
+    public string Url { get; set; } = "http://127.0.0.1:8080";
+
+    /// <summary>A file whose first line is the API key; used when the environment variable <see cref="ApiKeyEnv"/> is not set.</summary>
+    [JsonPropertyName("apiKeyFile")]
+    public string? ApiKeyFile { get; set; }
+
+    /// <summary>The environment variable that holds the API key (checked first).</summary>
+    [JsonPropertyName("apiKeyEnv")]
+    public string? ApiKeyEnv { get; set; } = "BASALT_API_KEY";
+
+    /// <summary>The model to use; null asks the engine once at the start of a run (<c>GET /v1/models</c>).</summary>
+    [JsonPropertyName("model")]
+    public string? Model { get; set; }
+
+    /// <summary>Allows an engine URL that is not a loopback address: frames of the screen would leave the machine.</summary>
+    [JsonPropertyName("allowRemote")]
+    public bool AllowRemote { get; set; }
+}
+
+/// <summary>
+/// The <c>gameDriver</c> section of config.json. The server ignores the section (it never reads unknown keys); the driver
+/// reads it from the same file the server reads (<see cref="Core.ConfigLoader"/>). Every value has a documented default
+/// and is clamped to a sane range on load, with a note.
+/// </summary>
+public sealed class GameDriverConfig
+{
+    [JsonPropertyName("engine")]
+    public EngineSettings Engine { get; set; } = new();
+
+    /// <summary>Width of the frame sent per step; the height follows the client area's aspect ratio, both on <see cref="FrameGrid"/>.</summary>
+    [JsonPropertyName("frameWidth")]
+    public int FrameWidth { get; set; } = 448;
+
+    /// <summary>
+    /// The model's picture grid in pixels (E5: Qwen4-35B-A3B rounds each side to a multiple of 32 and a picture costs
+    /// (w/32)·(h/32) tokens): frame sides are multiples of it, so the engine resizes nothing and a frame's token count is fixed.
+    /// </summary>
+    [JsonPropertyName("frameGrid")]
+    public int FrameGrid { get; set; } = 32;
+
+    /// <summary>"jpeg" or "png".</summary>
+    [JsonPropertyName("frameFormat")]
+    public string FrameFormat { get; set; } = "jpeg";
+
+    /// <summary>JPEG quality of the frames (50..100); null uses the top-level <c>jpegQuality</c>.</summary>
+    [JsonPropertyName("frameQuality")]
+    public int? FrameQuality { get; set; }
+
+    [JsonPropertyName("maxTokens")]
+    public int MaxTokens { get; set; } = 24;
+
+    [JsonPropertyName("temperature")]
+    public double Temperature { get; set; } = 0;
+
+    /// <summary>Every applied state carries this dead-man limit: no next action in time and everything is released (S5).</summary>
+    [JsonPropertyName("deadManMs")]
+    public int DeadManMs { get; set; } = 1000;
+
+    /// <summary>A look is spread over this long.</summary>
+    [JsonPropertyName("lookMs")]
+    public int LookMs { get; set; } = 100;
+
+    /// <summary>Mouse counts per look unit: the model writes a look as signed units (<c>+12 -3</c>).</summary>
+    [JsonPropertyName("lookUnit")]
+    public int LookUnit { get; set; } = 10;
+
+    /// <summary>The largest look per step and axis, in units.</summary>
+    [JsonPropertyName("maxLook")]
+    public int MaxLook { get; set; } = 99;
+
+    /// <summary>
+    /// The coordinate space of click, rclick, dclick and move: "pixels" (pixels of the frame the line answers) or "1000"
+    /// (0 to 1000 across and down the frame).
+    /// </summary>
+    [JsonPropertyName("pointerSpace")]
+    public string PointerSpace { get; set; } = ActionRules.PixelSpace;
+
+    /// <summary>When a turn's prompt reaches this many tokens, the next step starts a new context segment.</summary>
+    [JsonPropertyName("contextBudgetTokens")]
+    public int ContextBudgetTokens { get; set; } = 32000;
+
+    [JsonPropertyName("firstTokenTimeoutMs")]
+    public int FirstTokenTimeoutMs { get; set; } = 3000;
+
+    [JsonPropertyName("turnTimeoutMs")]
+    public int TurnTimeoutMs { get; set; } = 6000;
+
+    /// <summary>A pause by user input ends after this long without key or button input; 0: only game_start ends it.</summary>
+    [JsonPropertyName("resumeAfterIdleMs")]
+    public int ResumeAfterIdleMs { get; set; } = 3000;
+
+    /// <summary>Per run; 0 = no limit. game_start and --max-seconds may lower it, never raise it past this.</summary>
+    [JsonPropertyName("maxSeconds")]
+    public int MaxSeconds { get; set; } = 600;
+
+    /// <summary>Per run; 0 = no limit. game_start and --max-steps may lower it, never raise it past this.</summary>
+    [JsonPropertyName("maxSteps")]
+    public int MaxSteps { get; set; }
+
+    /// <summary>After a pointer action, wait at most this long for the picture to change before the next frame.</summary>
+    [JsonPropertyName("pointerSettleMs")]
+    public int PointerSettleMs { get; set; } = 150;
+
+    /// <summary>After an action that held nothing, wait at most this long for a change before sending an unchanged picture again.</summary>
+    [JsonPropertyName("idleRecheckMs")]
+    public int IdleRecheckMs { get; set; } = 500;
+
+    /// <summary>Every n-th frame goes into the run folder; 0 = none (S11).</summary>
+    [JsonPropertyName("saveFrames")]
+    public int SaveFrames { get; set; }
+
+    /// <summary>Run folders kept under the default run root; older ones are deleted when a run starts.</summary>
+    [JsonPropertyName("keepRuns")]
+    public int KeepRuns { get; set; } = 20;
+
+    /// <summary>The run root; null = <c>game-runs</c> beside config.json.</summary>
+    [JsonPropertyName("runRoot")]
+    public string? RunRoot { get; set; }
+
+    private static readonly JsonSerializerOptions FileOptions = new()
+    {
+        ReadCommentHandling = JsonCommentHandling.Skip,
+        AllowTrailingCommas = true,
+        PropertyNameCaseInsensitive = true
+    };
+
+    /// <summary>
+    /// The <c>gameDriver</c> section of the config file at <paramref name="configPath"/>, clamped (see <see cref="Normalize"/>);
+    /// defaults when the file or the section is missing or unreadable, with a note.
+    /// </summary>
+    public static GameDriverConfig Load(string configPath, List<string> notes)
+    {
+        GameDriverConfig config;
+        try
+        {
+            config = File.Exists(configPath) ? Parse(File.ReadAllText(configPath)) : new GameDriverConfig();
+        }
+        catch (Exception ex) when (ex is JsonException or IOException or UnauthorizedAccessException or InvalidOperationException)
+        {
+            notes.Add($"gameDriver section of {configPath} unreadable ({ex.Message}); using defaults");
+            config = new GameDriverConfig();
+        }
+        config.Normalize(notes);
+        return config;
+    }
+
+    /// <summary>The <c>gameDriver</c> section of a config file's text; defaults when it has none.</summary>
+    public static GameDriverConfig Parse(string json)
+    {
+        var root = JsonNode.Parse(json, documentOptions: new JsonDocumentOptions { CommentHandling = JsonCommentHandling.Skip, AllowTrailingCommas = true });
+        if (root is not JsonObject obj) return new GameDriverConfig();
+        var section = obj.FirstOrDefault(p => string.Equals(p.Key, "gameDriver", StringComparison.OrdinalIgnoreCase)).Value;
+        return section == null ? new GameDriverConfig() : section.Deserialize<GameDriverConfig>(FileOptions) ?? new GameDriverConfig();
+    }
+
+    /// <summary>Clamps every value to its range and fixes unknown enumerations, adding a note for each change.</summary>
+    public void Normalize(List<string> notes)
+    {
+        Engine ??= new EngineSettings();
+        int Clamp(string name, int value, int min, int max)
+        {
+            var clamped = Math.Clamp(value, min, max);
+            if (clamped != value) notes.Add($"gameDriver.{name} {value} is outside {min}..{max}, using {clamped}");
+            return clamped;
+        }
+        FrameGrid = Clamp("frameGrid", FrameGrid, 1, 256);
+        FrameWidth = Clamp("frameWidth", FrameWidth, FrameGrid, 4096);
+        MaxTokens = Clamp("maxTokens", MaxTokens, 1, 512);
+        DeadManMs = Clamp("deadManMs", DeadManMs, Core.DesiredState.MinTtlMs, Core.DesiredState.MaxTtlMs);
+        LookMs = Clamp("lookMs", LookMs, 1, Core.GameSequence.MaxStepMs);
+        LookUnit = Clamp("lookUnit", LookUnit, 1, 1000);
+        MaxLook = Clamp("maxLook", MaxLook, 1, Core.GameSequence.MaxDelta / LookUnit);
+        ContextBudgetTokens = Clamp("contextBudgetTokens", ContextBudgetTokens, 1000, 10_000_000);
+        FirstTokenTimeoutMs = Clamp("firstTokenTimeoutMs", FirstTokenTimeoutMs, 100, 600_000);
+        TurnTimeoutMs = Clamp("turnTimeoutMs", TurnTimeoutMs, FirstTokenTimeoutMs, 600_000);
+        ResumeAfterIdleMs = Clamp("resumeAfterIdleMs", ResumeAfterIdleMs, 0, 3_600_000);
+        MaxSeconds = Clamp("maxSeconds", MaxSeconds, 0, 7 * 24 * 3600);
+        MaxSteps = Clamp("maxSteps", MaxSteps, 0, int.MaxValue);
+        PointerSettleMs = Clamp("pointerSettleMs", PointerSettleMs, 0, 10_000);
+        IdleRecheckMs = Clamp("idleRecheckMs", IdleRecheckMs, 0, 10_000);
+        SaveFrames = Clamp("saveFrames", SaveFrames, 0, int.MaxValue);
+        KeepRuns = Clamp("keepRuns", KeepRuns, 1, 10_000);
+        if (FrameQuality is { } quality) FrameQuality = Clamp("frameQuality", quality, 50, 100);
+        if (double.IsNaN(Temperature) || Temperature is < 0 or > 2)
+        {
+            notes.Add($"gameDriver.temperature {Temperature} is outside 0..2, using 0");
+            Temperature = 0;
+        }
+        var format = (FrameFormat ?? "jpeg").Trim().ToLowerInvariant();
+        if (format is not (Core.ImageOps.Jpeg or Core.ImageOps.Png))
+        {
+            notes.Add($"unknown gameDriver.frameFormat '{FrameFormat}', using 'jpeg'");
+            format = Core.ImageOps.Jpeg;
+        }
+        FrameFormat = format;
+        var space = (PointerSpace ?? ActionRules.PixelSpace).Trim().ToLowerInvariant();
+        if (space is not (ActionRules.PixelSpace or ActionRules.ThousandSpace))
+        {
+            notes.Add($"unknown gameDriver.pointerSpace '{PointerSpace}', using '{ActionRules.PixelSpace}'");
+            space = ActionRules.PixelSpace;
+        }
+        PointerSpace = space;
+        Engine.Url = string.IsNullOrWhiteSpace(Engine.Url) ? "http://127.0.0.1:8080" : Engine.Url.Trim();
+        if (string.IsNullOrWhiteSpace(Engine.Model)) Engine.Model = null;
+    }
+
+    /// <summary>
+    /// The run cap from the configured one and a requested one: the request may lower the configured cap, never raise it
+    /// past it; 0 means no cap on either side.
+    /// </summary>
+    public static int Cap(int configured, int? requested)
+    {
+        if (requested is not { } wanted || wanted <= 0) return configured;
+        return configured <= 0 ? wanted : Math.Min(configured, wanted);
+    }
+}
+
+/// <summary>The API key: from the environment variable, else the first line of the file. Never logged or reported.</summary>
+public static class EngineKey
+{
+    public static string? Resolve(EngineSettings engine)
+    {
+        if (!string.IsNullOrWhiteSpace(engine.ApiKeyEnv) && Environment.GetEnvironmentVariable(engine.ApiKeyEnv.Trim()) is { Length: > 0 } fromEnv)
+        {
+            return fromEnv.Trim();
+        }
+        if (string.IsNullOrWhiteSpace(engine.ApiKeyFile)) return null;
+        try
+        {
+            using var reader = new StreamReader(Environment.ExpandEnvironmentVariables(engine.ApiKeyFile.Trim()));
+            var line = reader.ReadLine()?.Trim();
+            return string.IsNullOrEmpty(line) ? null : line;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException)
+        {
+            return null;
+        }
+    }
+
+    /// <summary>S10: the URL's host is a loopback address (localhost, 127.0.0.0/8, ::1).</summary>
+    public static bool IsLoopback(string url)
+    {
+        if (!Uri.TryCreate(url, UriKind.Absolute, out var uri) || uri.Scheme is not ("http" or "https")) return false;
+        if (string.Equals(uri.Host, "localhost", StringComparison.OrdinalIgnoreCase)) return true;
+        return System.Net.IPAddress.TryParse(uri.Host.Trim('[', ']'), out var address) && System.Net.IPAddress.IsLoopback(address);
+    }
+}

@@ -25,11 +25,15 @@
     <ProjectReference Include="..\TestApps\WinFormsTestApp\WinFormsTestApp.csproj" ReferenceOutputAssembly="false" />
     <ProjectReference Include="..\TestApps\WpfTestApp\WpfTestApp.csproj" ReferenceOutputAssembly="false" />
     <ProjectReference Include="..\TestApps\GameTestApp\GameTestApp.csproj" ReferenceOutputAssembly="false" />
+    <!-- M10 starts the driver executable; it is built with the tests, never referenced. -->
+    <ProjectReference Include="..\..\src\FlaUI.Mcp.Game\FlaUI.Mcp.Game.csproj" ReferenceOutputAssembly="false" />
   </ItemGroup>
 
   <ItemGroup>
     <!-- The game's strip layout and side-channel block, shared by source so both sides agree on every offset. -->
     <Compile Include="..\TestApps\GameTestApp\Shared\*.cs" Link="GameTestApp\%(Filename)%(Extension)" />
+    <!-- The scripted engine of the driver's unit tests, the same file. -->
+    <Compile Include="..\FlaUI.Mcp.Game.Tests\ScriptedEngine.cs" Link="GameDriver\ScriptedEngine.cs" />
   </ItemGroup>
 
   <ItemGroup>

@@ -78,7 +78,7 @@ public sealed class GameShotHandoff
 /// <summary>
 /// Registry for MCP tools - maps tool names to handlers, serializes execution, enforces timeouts, writes audit entries.
 /// </summary>
-public class ToolRegistry
+public class ToolRegistry : IMcpToolHost
 {
     private readonly Dictionary<string, ToolBase> _tools = new();
     private readonly TimeSpan _toolTimeout;
@@ -378,58 +378,20 @@ public abstract class ToolBase
 
     public abstract Task<McpToolResult> ExecuteAsync(JsonElement? arguments, ToolContext ctx);
 
-    // ----- result helpers -----
+    // ----- result helpers (the shapes are the protocol library's McpResults, shared with the game driver) -----
 
-    public static McpToolResult TextResult(string text) => new()
-    {
-        Content = new List<McpContent> { new() { Type = "text", Text = text } }
-    };
+    public static McpToolResult TextResult(string text) => McpResults.Text(text);
 
     /// <summary>Error result. <paramref name="next"/> tells the model what to do now; always provide one.</summary>
-    public static McpToolResult ErrorResult(string message, string? next = null) => new()
-    {
-        Content = new List<McpContent>
-        {
-            new() { Type = "text", Text = next == null ? message : $"{message} Next: {next}" }
-        },
-        IsError = true
-    };
+    public static McpToolResult ErrorResult(string message, string? next = null) => McpResults.Error(message, next);
 
-    public static McpToolResult FromToolException(ToolException ex)
-    {
-        var payload = new Dictionary<string, object?>
-        {
-            ["ok"] = false,
-            [ex.IsError ? "code" : "status"] = ex.Code,
-            ["message"] = ex.Message,
-            ["next"] = ex.Next
-        };
-        if (ex.Payload is { } data)
-        {
-            payload["data"] = data;
-        }
-        return new McpToolResult
-        {
-            Content = new List<McpContent> { new() { Type = "text", Text = JsonSerializer.Serialize(payload, McpProtocol.JsonOptions) } },
-            IsError = ex.IsError ? true : null
-        };
-    }
+    public static McpToolResult FromToolException(ToolException ex) => McpResults.FromToolException(ex);
 
     /// <summary>Structured JSON result (single-line JSON so the host shows it compactly).</summary>
-    public static McpToolResult JsonResult(object payload) => new()
-    {
-        Content = new List<McpContent> { new() { Type = "text", Text = JsonSerializer.Serialize(payload, McpProtocol.JsonOptions) } }
-    };
+    public static McpToolResult JsonResult(object payload) => McpResults.Json(payload);
 
     /// <summary>JSON header + image (screenshots, zooms, marks); <paramref name="mimeType"/> must match the encoding of <paramref name="image"/>.</summary>
-    public static McpToolResult JsonImageResult(object payload, byte[] image, string mimeType = "image/png") => new()
-    {
-        Content = new List<McpContent>
-        {
-            new() { Type = "text", Text = JsonSerializer.Serialize(payload, McpProtocol.JsonOptions) },
-            new() { Type = "image", Data = Convert.ToBase64String(image), MimeType = mimeType }
-        }
-    };
+    public static McpToolResult JsonImageResult(object payload, byte[] image, string mimeType = "image/png") => McpResults.JsonImage(payload, image, mimeType);
 
     /// <summary>
     /// JSON header plus screen-derived text in a clearly delimited <c>untrusted_screen_text</c> block.

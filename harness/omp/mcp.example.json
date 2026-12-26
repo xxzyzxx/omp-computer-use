@@ -6,6 +6,12 @@
       "command": "C:\\tmp\\FlaUI-MCP\\publish\\win-x64\\FlaUI.Mcp.exe",
       "args": [],
       "timeout": 200000
+    },
+    "windows-game": {
+      "type": "stdio",
+      "command": "C:\\tmp\\FlaUI-MCP\\publish\\win-x64-game\\FlaUI.Mcp.Game.exe",
+      "args": [],
+      "timeout": 60000
     }
   }
 }
