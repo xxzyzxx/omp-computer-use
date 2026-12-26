@@ -505,9 +505,13 @@ use an isolated account or machine when that distinction matters.
   crash runs no cleanup, so a drag or a game key could stay down for the whole
   desktop. The first time input is about to be held (a chord, a click, a drag,
   `hold_ms`, game keys and buttons), the server starts a copy of its own executable
-  with a hidden argument, before the down event goes out; a server that never holds
-  input never starts one. After every change of the held set the server writes the
-  complete set to the watchdog's stdin as one line. When that pipe ends, the server
+  with a hidden argument, which starts the watchdog (a second copy) and exits, before
+  the down event goes out; a server that never holds input never starts one. The
+  watchdog's parent is then gone, so a process-tree kill of the server or of what
+  started it (`taskkill /F /T`) does not reach it, and it starts outside the server's
+  job object when the job allows breakaway, so closing that job does not end it.
+  After every change of the held set the server writes the complete set to the
+  watchdog's stdin as one line. When that pipe ends, the server
   is gone: the watchdog releases every item of the last set that Windows still
   reports down, with the same kind of event it was pressed with and the server's
   signature, and exits. On a clean shutdown the server releases its input itself
@@ -515,11 +519,14 @@ use an isolated account or machine when that distinction matters.
   breaks, the server logs one line to stderr, sends the input anyway and starts it
   again at the next hold (`inputWatchdog` in `windows_status`; config
   `inputWatchdog`). Measured on the development machine: starting it adds about
-  2 ms to the first hold, a state line costs about 4 µs, and its working set is
-  about 23 MB. Limits: nothing is released when the watchdog is killed together
-  with the server (a kill by image name, a process-tree kill, a job object that
-  kills its children); a server that hangs without dying is not covered; and a key
-  the user is physically holding at that moment is released logically.
+  43 ms to the first hold (one .NET start of the copy in between), a state line costs
+  about 6 µs, its working set is about 23 MB, and after a kill of the server, of its
+  tree, of its launcher's tree or of a job that allows breakaway the game saw the key
+  come up within 8–192 ms. Limits: nothing is released when the watchdog is killed
+  together with the server (a kill by image name, a job object without breakaway
+  permission that kills its processes on close); a server that hangs without dying
+  is not covered; and a key the user is physically holding at that moment is
+  released logically.
 - **Overlay.** A topmost "agent is driving" frame while the control lock is held; it
   is excluded from captures.
 - **Untrusted screen text.** Content is delimited with `<untrusted_screen_text>`;
