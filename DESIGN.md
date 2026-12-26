@@ -887,7 +887,8 @@ answered or skipped) and there is nothing new to tell (no new goal, no note abou
 the step sends no turn: the same picture in the same context would get the same line. It is
 written to `run.jsonl` as a step with outcome `idle` (no line, no tokens, the number of the last
 answered step), and while the run idles a `GET` of the session keeps the connection, as in a
-pause. A changed frame, a new goal or a note ends the idling with the next frame. Two cases are
+pause. A changed frame, a new goal, a note or a world state with a salient event (below) ends
+the idling with the next frame. Two cases are
 sent on purpose. A `.` that renews held keys: skipping it would either let the dead-man limit
 release the keys or renew input on a picture the model has not seen, and a held key on a still
 picture (walking into a wall) is where the model must be asked again. A line that holds nothing
@@ -895,6 +896,79 @@ but is neither (`tap e`, `type ...`): the unchanged picture is sent once more af
 `idleRecheckMs`, as before. The dead-man limit has to outlast a step: with `deadManMs` 1000 and
 `frameIntervalMs` 500 a held key survives a turn of up to one interval; a turn that takes longer
 makes the step's period two intervals and the limit lets the key go until the next line.
+
+**The slow tiers** (`TierSession`, `WorldModelTier`, `OrientationTier`). Beside the policy
+session a run keeps up to two more, each on a `SessionEngine` of its own (one kept-open
+connection per session, as for the policy) and on a task of its own; the engine admits them next
+to a policy turn. The run is their supervisor: it starts them with the capture timer, stops them
+and deletes their sessions before its own at the end, and is the only place they meet the
+policy. A policy step reads what a tier last published under a lock and never waits for a turn
+in flight; a tier's engine failure is the tier's (the world tier tries again 1 s to 8 s apart,
+the orientation tier at its next pass) and neither pauses nor stops the run, except that a key
+the engine refuses ends the tier, as it ends the run through the policy. Both sessions are
+created with `reasoning_effort: "none"`, temperature 0.2,
+no `stop`, and a `response_format` of type `json_schema` with `strict: true`, so the reply is
+one JSON object of the tier's format (the format's `maxLength` and `maxItems` are enforced by
+the engine's grammar: a text over its limit ends there). What they share is `TierSession`: the
+session is created at the tier's first turn; a reply that is no JSON object (cut off at the
+token cap, `rejected:length`, or anything else, `rejected:invalid_json`) is taken out of the
+session again with `truncate` and not published; a session the engine lost (404) is created
+again with an opening the tier gives; and at the tier's share of `contextBudgetTokens` the
+session is cut back to its opening and the next turn carries the last exchanges again ahead of
+its own message, pictures included (the engine truncates to a prefix only, so "the system
+message and the last n turns" is that prefix plus a resend, and a picture the engine has seen
+costs almost nothing a second time). Every turn of a tier is one line in `run.jsonl` (`tier`,
+its number, `at_ms`, `outcome`, `ms`, `tokens`, `messages`; never an audit line) and, with
+`recordEpisode`, a record of the episode log.
+
+*The world model* (`worldModelOn`, default true) is shown the ring's frames and keeps a small
+state of the game. Format `world_state`: `state` (what the newest picture shows, up to 160
+characters), `events` (up to 3 of `kind` damage, death, discovery, mob, chat, block_change,
+prediction_miss or other, `text` up to 60 characters, `salient`), `predict` (up to 2 of 50
+characters) and `check` (`verdict` confirmed, refuted or unclear and up to 40 characters why:
+its predictions of the turn before against these pictures). The token cap is 280: the largest
+reply those limits admit is about 245 tokens on one line, a usual one 90 to 180; a cap of 220
+cut off one of five replies of the live model in a functional sample, and a reply that is cut
+off is thrown away. A turn starts every `worldModelCadenceTicks` capture ticks (2: once a
+second) when the frames since the last turn are not all the very same picture, and at once on a
+frame the change gate marks as changed, but then not within `worldModelMinIntervalMs` (500) of
+the start of the turn before. A turn shows the frames the session has not been shown yet, at
+most 4 (the newest ones), and one line of text with their ages (`2 pictures, taken 0.6, 0.1 s
+ago.`); the history is the session's. Its share of the budget is a quarter, and it keeps
+`worldModelKeepTurns` (8) turns across a rollover. Every reply is published: it replaces the
+state a policy step reads, its events go into a list the orientation tier reads from (the last
+200), and it replaces `world-state.json` in the run folder. A session created again after a 404
+opens with the system message and the last state as an exchange (`The world state so far?` and
+that JSON) and its first turn shows the newest frame alone. The policy is told a state once: the
+first policy turn after its publication carries the line `world-state (age 0.4 s): {…}` (the
+age is the time since it was published; a segment's first turn always carries the current
+state, because the context forgot it), and the policy's system prompt says what the line is
+when the tier is on. A new state with a salient event counts as news for an idling policy; one
+without does not.
+
+*The orientation tier* (`orientationOn`, default true) keeps the long view and sees no
+pictures. Format `orientation`: `summary_update` (the whole summary written again, up to 600
+characters), `goal_status` (on_track, done, blocked, stalled) and, optional, `new_long_goal` and
+`plan_note`; token cap 320. A pass comes every `orientationIntervalS` (60), and when the run
+falls still: at the first idle step of an idle stretch and when the run leaves Running for a
+pause that is not the engine's. A pass that stillness asks for is skipped when the world tier
+reported no event since the last pass or the last pass is less than 10 s ago (a policy that
+waits on a moving picture falls idle again and again); the interval's pass is skipped only
+while the run is paused and nothing was reported. There is no pass at the run's end. A pass
+reads the standing goal, the summary so far (`(none yet)` at first), the run's time, the world
+tier's events since the last answered pass (the newest 40, each with its time and `(salient)`),
+the latest state and a line `persona candidates: (none)` reserved for the persona tier. Its
+summary replaces `long-term-summary.json` in the run folder (`summary`, `goal_status`, `goal`,
+`plan_note`, `pass`, `trigger`, `at_s`). A `new_long_goal` that differs from the standing goal goes through the run's own goal
+path, the one `game_goal` uses, so the policy reads `new goal: …` in its next turn, and the
+run event `game_run_goal` says `by: orientation` with the goal it replaced; a goal that was set
+while the pass was in flight is not replaced by that pass. Its share of the budget is an eighth, it keeps 4
+passes across a rollover, and a session created again opens with its last reply as an exchange.
+
+The status gains `world` (`turns`, `published`, `failures`, `sessions`, `rollovers`, `state` and
+its `age_s`) and `orientation` (`passes`, `failures`, `sessions`, `goal_status`, `plan_note`,
+`summary`, `age_s`); `game_run_start` says which tiers run and `game_run_stop` how many turns
+they took.
 
 **The episode log** (`EpisodeLog`, `gameDriver.recordEpisode`; off by default because it puts every
 frame on disk). In the run folder: `episode.jsonl`, one JSON object per line, and every ring
@@ -907,32 +981,39 @@ needs to send a tier's requests to an engine again without the game. Every recor
 | `episode` | first line: `version` (1), driver version, goal, window, profile, frame width and format, `frame_interval_ms`, `ring_frames`, `change_threshold`, `idle_recheck_ms`, `pointer_settle_ms` |
 | `frame` | `n`, `file`, `changed`, `diff` (null: nothing to compare with), `keyframe`, `width`, `height`, `bytes`, `capture_ms`, `encode_ms`, `method` |
 | `policy` | `tier` (`policy`), `op` (`create`, `turn`, `truncate`, `delete`, `idle`), `session`, `step`, `segment`, `frame` (n), `request`, `reply` (`line`, `finish`, `messages`, `usage`, `engine`; for the other ops the session's id and message count), `action` (the parsed line: `kind`, `keys`, `buttons`, `tap_keys`, `tap_buttons`, `look`, `pointer`, `x`, `y`, `text`, `note`), `result` (`applied`, `rejected:<error>`, `refused:<code>`, `not_applied`, `done`, `fail`, `opening`), `reason`, `why` (of a truncate), `error` (a turn without a reply), `ms` (the step's stage times) |
-| `world` | `tier` (`world`), `op`, `session`, `frame`, `request`, `reply` (the reply's JSON), `ms` (`total`, `first_token`, `decode`), `error` |
-| `orientation` | as `world` with `tier` `orientation`, and `trigger` (`interval`, `goal_done`, `idle`) |
+| `world` | `tier` (`world`), `op` (`create`, `turn`, `truncate`, `delete`), `session`, `frames` (the n of the frames the turn showed for the first time), `request`, `reply` (the reply's JSON object; for the other ops the session's id and message count), `reply_text` (instead of `reply`: the text of a reply that was no JSON object), `finish`, `usage` (`prompt`, `cached`, `completion`), `messages` (the session's count after the turn), `result` (`published`, `rejected:length`, `rejected:invalid_json`), `why` (of a truncate: `budget`, `rejected`), `ms` (`total`, `first_token`, `decode`), `error` (a turn without a reply) |
+| `orientation` | as `world` with `tier` `orientation` and no frames, `trigger` (`interval`, `idle`, `pause`) and `applied` (`goal: <text>` when the pass replaced the goal) |
 | `impulse` | the persona tier's turn: as `world` with `tier` `persona`, `stimulus` (`say`, `salient_event`) and `applied` (what the run did with the impulse) |
 | `say` | `text`, `source` (`mcp`, `cli`), `speech`, `impulse`, `queued` |
 
-Only `episode`, `frame` and `policy` are written so far; the others are defined (the writer and
-its unit test cover them) for the tiers to come. A request is kept exactly as sent without
-storing a frame twice: `request` has `method`, `path`, `parts`, `bytes` and `sha256`, where
-`parts` is the body in pieces, a string for text as it was and `{"frame": "f-000012.jpg"}` for
-the base64 of that file's bytes. A reader joins the parts and proves with the length and the
-hash that it has the body that was sent; M10 holds the rebuilt bodies against what the scripted
-engine received, request by request. The client hands the log its last request
-(`IEngine.LastSent`: the body in its reused buffer and where the image's base64 lies), so no
-body is built twice, and the API key, a header, is never part of one. A rejected line's
-`truncate` follows its turn in the log, as on the wire. The replay harness is not part of this
-repository (a Python script beside the engine's test tools): with `--canned` it rebuilds every
-body, answers each request from the log only if it is the logged one at its place, keeps the
-session's message count as the server does, and must get the logged timeline back exactly; with
-an engine URL it sends the same requests to a session of its own and reports how the replies
-differ (for the policy tier: the action, the line without its note).
+`episode`, `frame`, `policy`, `world` and `orientation` are written; `impulse` and `say` are
+defined (the writer and its unit test cover them) for the tier to come. A request is kept
+exactly as sent without storing a frame twice: `request` has `method`, `path`, `parts`, `bytes`
+and `sha256`, where `parts` is the body in pieces, a string for text as it was and
+`{"frame": "f-000012.jpg"}` for the base64 of that file's bytes; a body with several pictures
+(a world turn, or the turn after a tier cut its session back) names each in its place. A reader
+joins the parts and proves with the length and the hash that it has the body that was sent; M10
+holds the rebuilt bodies against what the scripted engine received, request by request and
+session by session. The client hands the log its last request (`IEngine.LastSent`: the body in
+its reused buffer and where each image's base64 lies), so no body is built twice, and the API
+key, a header, is never part of one. A rejected reply's `truncate` follows its turn in the log,
+as on the wire. The replay harness is not part of this repository (a Python script beside the
+engine's test tools): with `--canned` it rebuilds every body of a tier, answers each request
+from the log only if it is the logged one at its place, keeps the session's message count as
+the server does (per answered turn the messages its body carries and one for the reply), and
+must get the logged timeline back exactly; with an engine URL it sends the same requests to a
+session of its own and reports how the replies differ (for the policy tier: the action, the
+line without its note; for the other tiers: whether each reply is the JSON its format asks for,
+and which fields differ).
 
 **The engine client** (`SessionEngine`): one `SocketsHttpHandler` connection, HTTP/1.1, Nagle
 off, the turn body built in a reused buffer with the frame's base64 written straight into it.
 The session is created with `reasoning_effort: "none"` (fixed at creation on this engine; with
 it the reply is the action line alone), `stop: ["\n"]`, `max_tokens` and `temperature` as
-defaults, so a turn carries only its message. Usage, timings and the session's message count
+defaults, so a turn carries only its message. A tier's session is created with a
+`response_format` instead of the `stop`, and may open with more than the system message; a
+tier's turn may carry several pictures in its message and earlier exchanges ahead of it, and
+its reply is read whole, not up to the first line's end. Usage, timings and the session's message count
 arrive in the finish event. While paused or idling, a `GET` of the session every 15 s keeps the
 connection (the server closes an idle one after 30 s; new loopback connections stall on the
 development machine). Failures: unreachable pauses and retries, then stops after 30 s; 401
@@ -947,8 +1028,9 @@ dy may come without one), in units of `lookUnit` counts; `tap <key>`; `.` for "t
 `wait`; `click|rclick|dclick|move x y`; `done|fail <text>`; `type <text>` with `allowText`;
 `# note`. Measured on the engine's tokenizer: numbers cost one token per digit, a sign after a
 space is one token, key names are one token each, so `w +5 0` is 5 tokens and JSON would be
-about twice a plain line. Constrained output is not used: grammars are off on the engine and a
-JSON `response_format` costs about 10 tokens more per reply. A state line maps onto the core's
+about twice a plain line. Constrained output is not used for the policy: a JSON
+`response_format` costs about 10 tokens more per reply (the slow tiers, whose replies are JSON
+anyway, ask for theirs with `strict: true`). A state line maps onto the core's
 `GameInputState` and is applied through it with `ttl_ms = deadManMs`; pointer actions go through
 `GameFrameBinder`. A rejected line is not applied, is removed from the session with `truncate`,
 and its reason is the next turn's text; five in a row end the run.
@@ -977,9 +1059,13 @@ S6 the watchdog: M10 kills the driver's tree and its launcher's and reads the ke
 game. S7 the never-keys, `allowKeys`, `allowText`: `GrammarTests`. S9 one driver per machine (a
 named mutex): M10. S10 loopback only: `GrammarTests` and M10. S11 frames on disk only with
 `saveFrames` or `recordEpisode` (M10: a run folder without them holds `run.jsonl` and
-`summary.json` and nothing else), S12 run events but no steps in the audit log: M10. The frame
-ring, the change detector, the idle steps and the episode log: `FrameRingTests` and
-`VisionLoopTests` (unit), and M10 at the default capture rate.
+`summary.json` and nothing else; the slow tiers add `world-state.json` and
+`long-term-summary.json`, text only), S12 run events but no steps and no tier turns in the audit
+log: M10. The frame ring, the change detector, the idle steps and the episode log:
+`FrameRingTests` and `VisionLoopTests` (unit), and M10 at the default capture rate. The slow
+tiers: `TierTests` (unit: the session's budget, loss and unusable replies with their episode
+records; the world tier's cadence, rate limit and frames; what the policy is told; the
+orientation tier's passes, triggers and goal) and M10 with the three sessions of one run.
 
 **Latency** (2026-12-26, the development machine of "Game-loop latency", Debug build, game test
 target `--detail` at 1280×720, frame 448×256 JPEG, Qwen4-35B-A3B NVFP4 on Basalt v0.11.0 with the
@@ -996,7 +1082,16 @@ a step answers one frame of the timer. M10 at the default 500 ms (scripted engin
 `--detail`) shows the capture ticks of consecutive steps 492 to 514 ms apart (four runs, 24
 gaps) and those of consecutive idle steps on a frozen picture 493 to 511 ms apart (three runs,
 18 gaps); a frame of that scene is about 33 KB, 120 of them 4.0 MB. Not measured with the ring:
-steps a second on the live engine.
+steps a second on the live engine. With both slow tiers beside the policy (M10, scripted engine,
+`worldModelMinIntervalMs` above the run's length so that the cadence alone starts world turns,
+`orientationIntervalS` 2; seven runs): the newest frames of consecutive world turns 990 to
+1013 ms apart (28 gaps), orientation passes 1985 to 2000 ms apart (7), the policy's steps 492 to
+515 ms apart (63 gaps), and the world state a policy turn was told 0.1 to 0.4 s old. On the
+live model the two formats were only sampled for function, never for time: every reply of 5
+world turns and 2 orientation passes was the JSON asked for, 89 to 123 completion tokens for a
+world turn (its prompt grew by about 380 tokens a turn of two frames) and 86 to 91 for a pass. Not
+measured: how long a world turn or a pass takes on an engine, and what they cost the policy's
+step when they share it.
 
 ## Build process: parallel slices, sequential verification
 

@@ -24,8 +24,12 @@ no local engine is running, use the `windows_game_input` and `windows_screenshot
 3. `game_status {wait_ms: 20000, image: true}`: returns early when the run pauses, stops or the
    local model reports `done` or `fail`; otherwise after the wait, with the newest frame, the last
    actions, the model's notes, steps per second and step times. Look at the frame; do not trust the
-   notes alone.
+   notes alone. `world.state` is what the driver's world model last saw (`age_s` seconds ago) and
+   `orientation` its own summary of the run with `goal_status` (`on_track`, `done`, `blocked`,
+   `stalled`): the local model's words, useful hints, not facts.
 4. `game_goal {goal}` when the next thing should happen; the run continues with the new goal.
+   Read `goal` in the status first: the driver may have replaced the goal itself when it judged it
+   done or out of reach (the run log's `game_run_goal` event then says `by: orientation`).
 5. `game_stop {}` when finished. A run also ends by itself at `max_seconds`.
 
 ## What the states mean

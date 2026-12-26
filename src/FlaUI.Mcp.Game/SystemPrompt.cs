@@ -10,7 +10,11 @@ namespace PlaywrightWindows.Mcp.Game;
 /// </summary>
 public static class SystemPrompt
 {
-    public static string Build(ActionRules rules, string? brief)
+    /// <summary>
+    /// <paramref name="worldState"/>: the run has a world-model tier, so some turns carry its state; the prompt says what that
+    /// line is. Without the tier the prompt is the same text as before the tier existed.
+    /// </summary>
+    public static string Build(ActionRules rules, string? brief, bool worldState = false)
     {
         var allowed = rules.AllowKeys;
         var keys = allowed == null ? ActionGrammar.CanonicalKeys : ActionGrammar.CanonicalKeys.Where(allowed.Contains).ToList();
@@ -41,6 +45,10 @@ public static class SystemPrompt
         if (buttons.Count > 0) b.Append("Mouse buttons: ").Append(string.Join(' ', buttons)).Append('\n');
         b.Append("Never: Windows keys, print screen, alt+tab, alt+esc, ctrl+esc, alt+f4, ctrl+alt+del.\n");
         b.Append("Some user turns start with text: the goal, your notes, or why your last line was not used.");
+        if (worldState)
+        {
+            b.Append("\nA line \"world-state (age N s): {...}\" is a watcher's report of the game from N seconds ago: state is what the picture showed, events what happened, predict what it expects. Use it; the picture is newer.");
+        }
         if (!string.IsNullOrWhiteSpace(brief)) b.Append("\nThe game: ").Append(brief.Trim());
         return b.ToString();
     }

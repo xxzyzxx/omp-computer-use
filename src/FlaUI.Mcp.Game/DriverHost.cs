@@ -129,7 +129,7 @@ public sealed class RunController : IAsyncDisposable
     private RunRecorder? _recorder;
     private EpisodeLog? _episode;
     private RunLock? _runLock;
-    private IAsyncDisposable? _engine;
+    private IAsyncDisposable[]? _engines;
     private IDisposable? _grabber;
     private WindowInfo? _window;
     private GameProfile? _profile;
@@ -218,14 +218,19 @@ public sealed class RunController : IAsyncDisposable
                     VirtualKeyOf = GameInput.VirtualKeyOf,
                     IsKillChord = _host.Config.IsKillChord
                 };
-                var engine = new SessionEngine(engineUrl, EngineKey.Resolve(config.Engine));
+                // One client, and so one kept-open connection, per session: the policy's, and one for each slow tier that is on.
+                var key = EngineKey.Resolve(config.Engine);
+                var engine = new SessionEngine(engineUrl, key);
+                var worldEngine = config.WorldModelOn ? new SessionEngine(engineUrl, key) : null;
+                var orientationEngine = config.OrientationOn ? new SessionEngine(engineUrl, key) : null;
                 var grabber = new WindowFrameGrabber(profile, _host.Frames, window, config.FrameFormat, config.FrameQuality ?? _host.Config.JpegQuality);
                 var run = new GameRun(new RunSettings
                 {
                     Goal = goal.Trim(),
                     Driver = config,
                     Rules = rules,
-                    SystemPrompt = SystemPrompt.Build(rules, profile.Brief),
+                    SystemPrompt = SystemPrompt.Build(rules, profile.Brief, worldState: worldEngine != null),
+                    Brief = profile.Brief,
                     WindowHandle = window.Handle,
                     Profile = profile.DisplayName,
                     MaxSeconds = GameDriverConfig.Cap(driver.MaxSeconds, maxSeconds),
@@ -238,9 +243,12 @@ public sealed class RunController : IAsyncDisposable
                     Input = new CoreInput(window, GameFrameBinder.For(profile, _host.Frames, window, CancellationToken.None)),
                     User = new MonitorActivity(_host.Safety),
                     Recorder = recorder,
-                    Episode = episode
+                    Episode = episode,
+                    WorldEngine = worldEngine,
+                    OrientationEngine = orientationEngine
                 });
-                (_run, _recorder, _episode, _runLock, _engine, _grabber, _window, _profile) = (run, recorder, episode, runLock, engine, grabber, window, profile);
+                var engines = new IAsyncDisposable?[] { engine, worldEngine, orientationEngine }.Where(e => e != null).Select(e => e!).ToArray();
+                (_run, _recorder, _episode, _runLock, _engines, _grabber, _window, _profile) = (run, recorder, episode, runLock, engines, grabber, window, profile);
                 run.Start();
                 _ = run.Completion.ContinueWith(_ => Finished(run), TaskScheduler.Default);
                 return run.Status();
@@ -270,13 +278,13 @@ public sealed class RunController : IAsyncDisposable
         RunRecorder? recorder;
         EpisodeLog? episode;
         RunLock? runLock;
-        IAsyncDisposable? engine;
+        IAsyncDisposable[]? engines;
         IDisposable? grabber;
         lock (_lock)
         {
             if (_run != run) return;
-            (recorder, episode, runLock, engine, grabber) = (_recorder, _episode, _runLock, _engine, _grabber);
-            (_recorder, _episode, _runLock, _engine, _grabber) = (null, null, null, null, null);
+            (recorder, episode, runLock, engines, grabber) = (_recorder, _episode, _runLock, _engines, _grabber);
+            (_recorder, _episode, _runLock, _engines, _grabber) = (null, null, null, null, null);
         }
         try
         {
@@ -289,7 +297,7 @@ public sealed class RunController : IAsyncDisposable
         recorder?.Dispose();
         episode?.Dispose();
         grabber?.Dispose();
-        engine?.DisposeAsync().AsTask().Wait(2000);
+        foreach (var engine in engines ?? Array.Empty<IAsyncDisposable>()) engine.DisposeAsync().AsTask().Wait(2000);
         runLock?.Dispose();
     }
 

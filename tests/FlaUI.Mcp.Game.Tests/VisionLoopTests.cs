@@ -24,18 +24,22 @@ public class VisionLoopTests
     /// A picture of one gray level, in buffers reused for every frame as the real grabber's are. Changing <see cref="Picture"/>
     /// by n changes the next frame by a difference of n; every frame's bytes differ, as a JPEG's would.
     /// </summary>
-    private sealed class PictureFrames : IFrameGrabber
+    internal sealed class PictureFrames : IFrameGrabber
     {
         private readonly byte[] _encoded = new byte[1500];
         private readonly byte[] _thumbnail = new byte[ChangeDetector.Cells];
         private readonly GrabbedFrame _frame = new() { Method = "picture" };
         public volatile int Picture = 100;
+
+        /// <summary>Added to <see cref="Picture"/> after every frame: a picture that changes by itself.</summary>
+        public volatile int Drift;
         public int Grabs;
 
         public Task<GrabbedFrame> GrabAsync(FrameGeometry geometry, CancellationToken cancel)
         {
             var n = Interlocked.Increment(ref Grabs);
             var level = (byte)Picture;
+            if (Drift != 0) Picture = level + Drift;
             Array.Fill(_thumbnail, level);
             Array.Fill(_encoded, level);
             (_encoded[0], _encoded[1]) = (0xFF, 0xD8);
@@ -50,7 +54,7 @@ public class VisionLoopTests
         public void Dispose() { }
     }
 
-    private sealed class Input : IDriverInput
+    internal sealed class Input : IDriverInput
     {
         private readonly object _lock = new();
         private readonly List<(DesiredState State, DateTime At)> _states = new();
@@ -76,7 +80,7 @@ public class VisionLoopTests
         public DateTime[] Clicks() { lock (_lock) return _clicks.ToArray(); }
     }
 
-    private sealed class Nobody : IUserActivity
+    internal sealed class Nobody : IUserActivity
     {
         public long LastInputTick => long.MinValue;
         public long NowTick => Environment.TickCount64;
@@ -364,7 +368,7 @@ public class VisionLoopTests
         using var engine = new ScriptedEngine();
         await using var client = new SessionEngine(engine.Url, null);
         var session = await client.CreateSessionAsync(new SessionSpec("scripted-model", "system \"prompt\"", 24, 0), default);
-        Assert.Equal(("POST", "v1/sessions", 0), (client.LastSent.Method, client.LastSent.Path, client.LastSent.ImageLength));
+        Assert.Equal(("POST", "v1/sessions", 0), (client.LastSent.Method, client.LastSent.Path, client.LastSent.Images.Count));
         Assert.Equal(engine.Requests[^1].BodySha256, Sha(client.LastSent.Body.ToArray()));
 
         var image = Enumerable.Range(0, 3001).Select(i => (byte)(i * 7)).ToArray();
@@ -372,10 +376,11 @@ public class VisionLoopTests
         var sent = client.LastSent;
         Assert.Equal($"v1/sessions/{session.Id}/turns", sent.Path);
         Assert.Equal(engine.Requests[^1].BodySha256, Sha(sent.Body.ToArray()));
-        Assert.Equal(image, Convert.FromBase64String(Encoding.ASCII.GetString(sent.Body.Span.Slice(sent.ImageOffset, sent.ImageLength))));
+        var span = Assert.Single(sent.Images);
+        Assert.Equal(image, Convert.FromBase64String(Encoding.ASCII.GetString(sent.Body.Span.Slice(span.Offset, span.Length))));
 
         await client.TurnAsync(session.Id, new TurnRequest(default, "", "text only", 2000, 4000), default);
-        Assert.Equal(0, client.LastSent.ImageLength);
+        Assert.Empty(client.LastSent.Images);
         Assert.Equal(engine.Requests[^1].BodySha256, Sha(client.LastSent.Body.ToArray()));
 
         await client.TruncateAsync(session.Id, 1, default);
@@ -408,6 +413,9 @@ public class VisionLoopTests
             var parsed = ActionParser.Parse("w shift tap space lmb +5 -2 # door on the left", new ActionRules()).Action!;
             var worldReply = JsonNode.Parse("""{"state":"a quiet room","events":[{"kind":"discovery","text":"a chest","salient":true}],"predict":["nothing moves"],"check":{"verdict":"unclear","text":""}}""");
 
+            // Where the picture's base64 lies in the turn body, as the client reports it; the text-only bodies have none.
+            var picture = new[] { new ImageSpan(head.Length, base64.Length) };
+            var none = Array.Empty<ImageSpan>();
             using (var log = new EpisodeLog(folder))
             {
                 log.Start(new { goal = "reach the exit", frame_interval_ms = 500 });
@@ -415,12 +423,12 @@ public class VisionLoopTests
                 log.Exchange(new EpisodeExchange
                 {
                     Kind = EpisodeKinds.Policy, Tier = EpisodeTiers.Policy, Op = EpisodeOps.Create, Session = "sess_1",
-                    Request = new SentRequest("POST", "v1/sessions", createBody, 0, 0), Reply = new { id = "sess_1", messages = 1, model = "m" }
+                    Request = new SentRequest("POST", "v1/sessions", createBody, none), Reply = new { id = "sess_1", messages = 1, model = "m" }
                 });
                 log.Exchange(new EpisodeExchange
                 {
                     Kind = EpisodeKinds.Policy, Tier = EpisodeTiers.Policy, Op = EpisodeOps.Turn, Session = "sess_1", Step = 1, Segment = 1, Frame = entry,
-                    Request = new SentRequest("POST", "v1/sessions/sess_1/turns", turnBody, head.Length, base64.Length),
+                    Request = new SentRequest("POST", "v1/sessions/sess_1/turns", turnBody, picture),
                     Reply = new { line = "w shift tap space lmb +5 -2 # door on the left", finish = "stop", messages = 5 },
                     Action = EpisodeLog.ActionNode(parsed), Result = "applied",
                     Ms = GameRun.StageTimes(new StepStages(1.5, 2.25, 0.31, 90.4, 12.4, 0.05, 0.2, 104.55))
@@ -429,26 +437,26 @@ public class VisionLoopTests
                 log.Exchange(new EpisodeExchange
                 {
                     Kind = EpisodeKinds.World, Tier = EpisodeTiers.World, Op = EpisodeOps.Turn, Session = "sess_2", Frame = entry,
-                    Request = new SentRequest("POST", "v1/sessions/sess_2/turns", turnBody, head.Length, base64.Length), Reply = worldReply,
+                    Request = new SentRequest("POST", "v1/sessions/sess_2/turns", turnBody, picture), Reply = worldReply,
                     Ms = new { total = 310.2, first_token = 95.0, decode = 215.2 }
                 });
                 log.Exchange(new EpisodeExchange
                 {
                     Kind = EpisodeKinds.Orientation, Tier = EpisodeTiers.Orientation, Op = EpisodeOps.Turn, Session = "sess_3", Trigger = "interval",
-                    Request = new SentRequest("POST", "v1/sessions/sess_3/turns", Encoding.UTF8.GetBytes("{\"messages\":[]}"), 0, 0),
+                    Request = new SentRequest("POST", "v1/sessions/sess_3/turns", Encoding.UTF8.GetBytes("{\"messages\":[]}"), none),
                     Reply = new { summary_update = "found a chest", goal_status = "on_track" }, Ms = new { total = 400.0 }
                 });
                 log.Exchange(new EpisodeExchange
                 {
                     Kind = EpisodeKinds.Impulse, Tier = EpisodeTiers.Persona, Op = EpisodeOps.Turn, Session = "sess_4", Stimulus = "say", Applied = "goal_change",
-                    Request = new SentRequest("POST", "v1/sessions/sess_4/turns", Encoding.UTF8.GetBytes("{\"messages\":[]}"), 0, 0),
+                    Request = new SentRequest("POST", "v1/sessions/sess_4/turns", Encoding.UTF8.GetBytes("{\"messages\":[]}"), none),
                     Reply = new { speech = "On my way.", impulse = new { kind = "goal_change", durability = "momentary", new_goal = "open the chest" } },
                     Error = null
                 });
                 log.Exchange(new EpisodeExchange
                 {
                     Kind = EpisodeKinds.Policy, Tier = EpisodeTiers.Policy, Op = EpisodeOps.Turn, Session = "sess_1", Step = 2, Frame = entry,
-                    Request = new SentRequest("POST", "v1/sessions/sess_1/turns", turnBody, head.Length, base64.Length), Error = "engine:first_token_timeout"
+                    Request = new SentRequest("POST", "v1/sessions/sess_1/turns", turnBody, picture), Error = "engine:first_token_timeout"
                 });
                 log.Say(new EpisodeSay { Text = "open the chest", Source = "mcp", Speech = "On my way.", Impulse = new { kind = "goal_change", durability = "momentary" } });
                 log.Say(new EpisodeSay { Text = "and then?", Source = "cli", Queued = true });

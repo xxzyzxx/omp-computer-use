@@ -7,16 +7,25 @@ using System.Text.Json.Nodes;
 
 namespace FlaUI.Mcp.Game.Tests;
 
-/// <summary>What the scripted engine knows about a turn when it asks the script for the reply.</summary>
-public sealed record ScriptedTurn(int Index, string Session, bool HasImage, string? Text, int ImageBytes, int Connection);
+/// <summary>
+/// What the scripted engine knows about a turn when it asks the script for the reply. <see cref="HasImage"/>,
+/// <see cref="Text"/> and <see cref="Images"/> are of the turn's own (last) message; <see cref="Messages"/> counts the
+/// messages the request carries (more than one when a tier sends earlier exchanges again) and <see cref="AllImages"/> the
+/// pictures in all of them. <see cref="Schema"/> is the name of the session's response format (<c>world_state</c>,
+/// <c>orientation</c>; null for the policy session, which has none), and <see cref="SessionTurn"/> numbers the turns of that
+/// session from 1.
+/// </summary>
+public sealed record ScriptedTurn(int Index, string Session, bool HasImage, string? Text, int ImageBytes, int Connection, string? Schema = null, int Images = 0,
+    int Messages = 1, int SessionTurn = 0, int AllImages = 0);
 
 /// <summary>
 /// A scripted reply. <see cref="Status"/> other than 200 answers an error body with <see cref="Code"/>;
 /// <see cref="DelayMs"/> waits before the first content event; <see cref="Stall"/> sends the response head and then
-/// nothing; <see cref="Drop"/> closes the connection without an answer.
+/// nothing; <see cref="Drop"/> closes the connection without an answer; <see cref="Finish"/> is the finish reason
+/// (<c>length</c>: the reply was cut off at the token cap).
 /// </summary>
 public sealed record ScriptedReply(string Text = "wait", int Status = 200, string? Code = null, int DelayMs = 0, bool Stall = false, bool Drop = false,
-    int PromptTokens = -1);
+    int PromptTokens = -1, string Finish = "stop");
 
 /// <summary>One request as the scripted engine saw it; <see cref="BodySha256"/> is the lower-case hex SHA-256 of its body.</summary>
 public sealed record ScriptedRequest(string Method, string Path, int Connection, int BodyBytes, DateTime At, string BodySha256 = "");
@@ -33,6 +42,8 @@ public sealed class ScriptedEngine : IDisposable
     private readonly TcpListener _listener;
     private readonly CancellationTokenSource _stop = new();
     private readonly ConcurrentDictionary<string, int> _sessions = new();
+    private readonly ConcurrentDictionary<string, (string? Schema, int Turns)> _kinds = new();
+    private readonly ConcurrentQueue<(string Id, JsonObject Body)> _creations = new();
     private readonly ConcurrentQueue<ScriptedRequest> _requests = new();
     private readonly ConcurrentBag<TcpClient> _clients = new();
     private int _connections, _turns, _created;
@@ -63,6 +74,14 @@ public sealed class ScriptedEngine : IDisposable
     public int SessionsCreated => Volatile.Read(ref _created);
     public IReadOnlyList<ScriptedRequest> Requests => _requests.ToArray();
     public IReadOnlyCollection<string> OpenSessions => _sessions.Keys.ToArray();
+
+    /// <summary>Every session created, in order, with the body that created it.</summary>
+    public IReadOnlyList<(string Id, JsonObject Body)> Created => _creations.ToArray();
+
+    /// <summary>The sessions created with that response format's name (null: the policy sessions).</summary>
+    public IReadOnlyList<string> SessionsOf(string? schema) => _creations.Where(c => SchemaOf(c.Body) == schema).Select(c => c.Id).ToArray();
+
+    private static string? SchemaOf(JsonObject body) => body["response_format"]?["json_schema"]?["name"]?.GetValue<string>();
 
     public int Count(string method, string pathEnd) => _requests.Count(r => r.Method == method && r.Path.EndsWith(pathEnd, StringComparison.Ordinal));
 
@@ -175,6 +194,8 @@ public sealed class ScriptedEngine : IDisposable
             var id = "sess_" + Guid.NewGuid().ToString("N")[..24];
             var count = request["messages"] is JsonArray messages ? messages.Count : 0;
             _sessions[id] = count;
+            _kinds[id] = (SchemaOf(request), 0);
+            _creations.Enqueue((id, request));
             Interlocked.Increment(ref _created);
             await JsonAsync(stream, 200, JsonSerializer.Serialize(new { id, @object = "session", created = 0, model = request["model"]?.GetValue<string>() ?? "scripted-model", messages = count }), true);
             return true;
@@ -226,7 +247,11 @@ public sealed class ScriptedEngine : IDisposable
         string? text = null;
         var hasImage = false;
         var imageBytes = 0;
-        if (request["messages"]?[0]?["content"] is JsonArray parts)
+        var images = 0;
+        var sent = request["messages"] as JsonArray;
+        var count = sent?.Count ?? 0;
+        // The turn's own message is the last one; a tier may send earlier exchanges ahead of it.
+        if (count > 0 && sent![count - 1]?["content"] is JsonArray parts)
         {
             foreach (var part in parts)
             {
@@ -234,12 +259,19 @@ public sealed class ScriptedEngine : IDisposable
                 if (part?["type"]?.GetValue<string>() == "image_url")
                 {
                     hasImage = true;
+                    images++;
                     imageBytes = part["image_url"]?["url"]?.GetValue<string>().Length ?? 0;
                 }
             }
         }
+        var allImages = 0;
+        foreach (var message in sent ?? new JsonArray())
+        {
+            if (message?["content"] is JsonArray content) allImages += content.Count(part => part?["type"]?.GetValue<string>() == "image_url");
+        }
         var index = Interlocked.Increment(ref _turns);
-        var reply = OnTurn(new ScriptedTurn(index, session, hasImage, text, imageBytes, connection));
+        var kind = _kinds.AddOrUpdate(session, (null, 1), (_, was) => (was.Schema, was.Turns + 1));
+        var reply = OnTurn(new ScriptedTurn(index, session, hasImage, text, imageBytes, connection, kind.Schema, images, count, kind.Turns, allImages));
         if (reply.Drop) return false;
         if (reply.Status != 200)
         {
@@ -267,11 +299,11 @@ public sealed class ScriptedEngine : IDisposable
             var piece = (i == 0 ? "" : " ") + words[i];
             await EventAsync(stream, JsonSerializer.Serialize(new { id = "chatcmpl-s", choices = new[] { new { index = 0, delta = new { content = piece }, finish_reason = (string?)null } } }));
         }
-        var after = stored + 2;
+        var after = stored + Math.Max(1, count) + 1;
         if (!_sessions.TryUpdate(session, after, stored)) after = stored; // forgotten or truncated meanwhile
-        var prompt = reply.PromptTokens >= 0 ? reply.PromptTokens : (stored + 1) * TokensPerMessage;
+        var prompt = reply.PromptTokens >= 0 ? reply.PromptTokens : (stored + Math.Max(1, count)) * TokensPerMessage;
         var cached = Math.Max(0, prompt - TokensPerMessage);
-        await EventAsync(stream, "{\"id\": \"chatcmpl-s\", \"choices\": [{\"index\": 0, \"delta\": {}, \"finish_reason\": \"stop\"}], "
+        await EventAsync(stream, "{\"id\": \"chatcmpl-s\", \"choices\": [{\"index\": 0, \"delta\": {}, \"finish_reason\": \"" + reply.Finish + "\"}], "
             + $"\"usage\": {{\"prompt_tokens\": {prompt}, \"completion_tokens\": {words.Length + 1}, \"total_tokens\": {prompt + words.Length + 1}, \"prompt_tokens_details\": {{\"cached_tokens\": {cached}}}}}, "
             + $"\"timings\": {{\"cache_n\": {cached}, \"prompt_n\": {prompt - cached}, \"prompt_ms\": 1.0, \"predicted_ms\": 1.0}}, "
             + $"\"session\": {{\"id\": \"{session}\", \"messages\": {after}}}}}");

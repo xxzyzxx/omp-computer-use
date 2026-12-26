@@ -52,13 +52,46 @@ public sealed class EngineException : Exception
     public string? Code { get; }
 }
 
-/// <summary>A session's fixed part: its model, its one system message and the defaults every turn inherits.</summary>
-public sealed record SessionSpec(string Model, string SystemPrompt, int MaxTokens, double Temperature);
+/// <summary>
+/// A session's fixed part: its model, its system message and the defaults every turn inherits. Without a
+/// <see cref="ResponseFormat"/> the reply is one line (the session stops at the line end, the policy session); with one the
+/// reply is the JSON value the format's schema describes (a tier's session).
+/// </summary>
+public sealed record SessionSpec(string Model, string SystemPrompt, int MaxTokens, double Temperature)
+{
+    /// <summary>The session's <c>response_format</c> as JSON text (<c>{"type":"json_schema","json_schema":{...}}</c>); null for the one-line reply.</summary>
+    public string? ResponseFormat { get; init; }
+
+    /// <summary>
+    /// Text messages after the system message that open the conversation without a turn (the engine generates nothing at
+    /// creation): a tier's exchange that carries its last state into a new session.
+    /// </summary>
+    public IReadOnlyList<TurnMessage>? Opening { get; init; }
+}
 
 public sealed record EngineSession(string Id, int Messages, string Model);
 
-/// <summary>One turn: the frame (an encoded image) and an optional short text, with the turn's two timeouts.</summary>
-public readonly record struct TurnRequest(ReadOnlyMemory<byte> Image, string MimeType, string? Text, int FirstTokenTimeoutMs, int TurnTimeoutMs);
+/// <summary>A message of a conversation as a turn or a session body carries it: a user message with pictures and text, or an assistant's text.</summary>
+public sealed record TurnMessage(string Role, string? Text, IReadOnlyList<ReadOnlyMemory<byte>>? Images = null, string MimeType = "image/jpeg");
+
+/// <summary>
+/// One turn: the frame (an encoded image) and an optional short text, with the turn's two timeouts. A tier's turn may carry
+/// several pictures (<see cref="Images"/>), messages ahead of its own (<see cref="Prior"/>) and take the whole reply.
+/// </summary>
+public readonly record struct TurnRequest(ReadOnlyMemory<byte> Image, string MimeType, string? Text, int FirstTokenTimeoutMs, int TurnTimeoutMs)
+{
+    /// <summary>The turn's pictures, oldest first, when it has more than <see cref="Image"/> alone (then <see cref="Image"/> is empty).</summary>
+    public IReadOnlyList<ReadOnlyMemory<byte>>? Images { get; init; }
+
+    /// <summary>
+    /// Messages sent ahead of the turn's own user message: the exchanges a tier keeps when it has truncated its session to the
+    /// system message (the server's truncate keeps a prefix, never the last turns).
+    /// </summary>
+    public IReadOnlyList<TurnMessage>? Prior { get; init; }
+
+    /// <summary>The turn's text is the whole reply (a JSON value), not its first line.</summary>
+    public bool WholeReply { get; init; }
+}
 
 /// <summary>Token counts of a turn as the engine reports them.</summary>
 public readonly record struct TurnUsage(int PromptTokens, int CompletionTokens, int CachedTokens);
@@ -67,19 +100,24 @@ public readonly record struct TurnUsage(int PromptTokens, int CompletionTokens, 
 public readonly record struct TurnTimings(double PromptMs, double PredictedMs, int PromptN, int CacheN);
 
 /// <summary>
-/// What a turn produced: the action line (the text up to the first line end), the finish reason, usage, timings and the
-/// session's message count after the turn, and the <see cref="TimeProvider"/> timestamps of request start, first content
-/// token, action complete (the finish event, or the first line end when text follows it) and the end of the stream.
+/// What a turn produced: the action line (the text up to the first line end; the whole reply for a turn that asked for it),
+/// the finish reason, usage, timings and the session's message count after the turn, and the <see cref="TimeProvider"/>
+/// timestamps of request start, first content token, action complete (the finish event, or the first line end when text
+/// follows it) and the end of the stream.
 /// </summary>
 public sealed record TurnResult(string Text, string? FinishReason, TurnUsage? Usage, TurnTimings? Timings, int? SessionMessages,
     long RequestStart, long FirstToken, long ActionComplete, long Finished);
 
+/// <summary>Where the base64 of one picture lies in a request body.</summary>
+public readonly record struct ImageSpan(int Offset, int Length);
+
 /// <summary>
 /// A request as it went to the engine, for the episode log, which keeps bodies exactly as sent: the method, the path (no
-/// leading slash, as the client sends it), the body's bytes and where in them the base64 of the turn's image is
-/// (<see cref="ImageLength"/> 0: no image). The body of a turn is the client's reused buffer, valid until its next turn.
+/// leading slash, as the client sends it), the body's bytes and where in them the base64 of each picture is, in the order
+/// the pictures were given (empty: no picture). A turn's body and its spans are the client's reused buffers, valid until its
+/// next turn.
 /// </summary>
-public readonly record struct SentRequest(string Method, string Path, ReadOnlyMemory<byte> Body, int ImageOffset, int ImageLength);
+public readonly record struct SentRequest(string Method, string Path, ReadOnlyMemory<byte> Body, IReadOnlyList<ImageSpan> Images);
 
 /// <summary>The engine as the run sees it; the scripted engine of the tests and the live one look the same through it.</summary>
 public interface IEngine : IAsyncDisposable
@@ -127,9 +165,10 @@ public sealed class SessionEngine : IEngine
     private readonly byte[] _read = new byte[16 * 1024];
     private byte[] _line = new byte[4 * 1024];
     private readonly StringBuilder _text = new(64);
+    private readonly List<ImageSpan> _images = new(4);
     private int _connections;
     private long _lastRequest;
-    private int _imageOffset, _imageLength;
+    private bool _wholeReply;
 
     public SessionEngine(string baseUrl, string? apiKey, TimeProvider? time = null)
     {
@@ -195,23 +234,38 @@ public sealed class SessionEngine : IEngine
     public async Task<EngineSession> CreateSessionAsync(SessionSpec spec, CancellationToken cancel)
     {
         // Thinking off (E3: reasoning_effort "none" is fixed at creation and keeps the reply to the action line); the stop at the
-        // line end and the token cap are the session's defaults (E2), so a turn carries only its message.
-        var body = JsonSerializer.SerializeToUtf8Bytes(new Dictionary<string, object>
+        // line end and the token cap are the session's defaults (E2), so a turn carries only its message. A session with a
+        // response format has no stop: its reply ends where the format's grammar ends it.
+        var messages = new List<Dictionary<string, string>> { new() { ["role"] = "system", ["content"] = spec.SystemPrompt } };
+        foreach (var opening in spec.Opening ?? Array.Empty<TurnMessage>())
+        {
+            messages.Add(new Dictionary<string, string> { ["role"] = opening.Role, ["content"] = opening.Text ?? "" });
+        }
+        var fields = new Dictionary<string, object>
         {
             ["model"] = spec.Model,
-            ["messages"] = new[] { new Dictionary<string, string> { ["role"] = "system", ["content"] = spec.SystemPrompt } },
+            ["messages"] = messages,
             ["reasoning_effort"] = "none",
             ["max_tokens"] = spec.MaxTokens,
-            ["temperature"] = spec.Temperature,
-            ["stop"] = new[] { "\n" }
-        });
+            ["temperature"] = spec.Temperature
+        };
+        if (spec.ResponseFormat == null)
+        {
+            fields["stop"] = new[] { "\n" };
+        }
+        else
+        {
+            using var format = JsonDocument.Parse(spec.ResponseFormat);
+            fields["response_format"] = format.RootElement.Clone();
+        }
+        var body = JsonSerializer.SerializeToUtf8Bytes(fields);
         using var doc = await SendJsonAsync(HttpMethod.Post, "v1/sessions", body, cancel);
         var root = doc.RootElement;
         var id = root.TryGetProperty("id", out var i) ? i.GetString() : null;
         if (string.IsNullOrEmpty(id)) throw new EngineException(EngineFailure.Malformed, "the session was created without an id");
-        var messages = root.TryGetProperty("messages", out var m) && m.TryGetInt32(out var count) ? count : 1;
+        var stored = root.TryGetProperty("messages", out var m) && m.TryGetInt32(out var count) ? count : messages.Count;
         var model = root.TryGetProperty("model", out var md) ? md.GetString() ?? spec.Model : spec.Model;
-        return new EngineSession(id, messages, model);
+        return new EngineSession(id, stored, model);
     }
 
     public async Task<int> TruncateAsync(string sessionId, int messages, CancellationToken cancel)
@@ -241,8 +295,9 @@ public sealed class SessionEngine : IEngine
     public async Task<TurnResult> TurnAsync(string sessionId, TurnRequest turn, CancellationToken cancel)
     {
         WriteTurnBody(turn);
+        _wholeReply = turn.WholeReply;
         var path = $"v1/sessions/{Uri.EscapeDataString(sessionId)}/turns";
-        LastSent = new SentRequest("POST", path, _body.WrittenMemory, _imageOffset, _imageLength);
+        LastSent = new SentRequest("POST", path, _body.WrittenMemory, _images);
         using var cts = CancellationTokenSource.CreateLinkedTokenSource(cancel);
         using var deadline = _time.CreateTimer(static state => ((CancellationTokenSource)state!).Cancel(), cts,
             TimeSpan.FromMilliseconds(turn.FirstTokenTimeoutMs), Timeout.InfiniteTimeSpan);
@@ -361,7 +416,11 @@ public sealed class SessionEngine : IEngine
                 if (!string.IsNullOrEmpty(piece))
                 {
                     if (firstToken == 0) firstToken = _time.GetTimestamp();
-                    if (!lineDone)
+                    if (_wholeReply)
+                    {
+                        _text.Append(piece);
+                    }
+                    else if (!lineDone)
                     {
                         var nl = piece.IndexOf('\n');
                         if (nl >= 0 && (_text.Length > 0 || nl > 0))
@@ -410,33 +469,75 @@ public sealed class SessionEngine : IEngine
 
     /// <summary>
     /// <c>{"messages":[{"role":"user","content":[{"type":"image_url","image_url":{"url":"data:…;base64,…"}}(,{"type":"text",…})]}],"stream":true}</c>
-    /// written into the reused buffer; base64 needs no JSON escaping, so it goes in as encoded.
+    /// written into the reused buffer; base64 needs no JSON escaping, so it goes in as encoded. A tier's turn may have several
+    /// pictures in its message and, ahead of it, the messages it sends again (a user message as the turn's own, an
+    /// assistant's as <c>{"role":"assistant","content":"…"}</c>).
     /// </summary>
     private void WriteTurnBody(TurnRequest turn)
     {
         _body.ResetWrittenCount();
-        (_imageOffset, _imageLength) = (0, 0);
-        Append("{\"messages\":[{\"role\":\"user\",\"content\":["u8);
-        var image = turn.Image.Span;
+        _images.Clear();
+        Append("{\"messages\":["u8);
+        if (turn.Prior != null)
+        {
+            foreach (var prior in turn.Prior)
+            {
+                if (prior.Role == "user")
+                {
+                    WriteUserMessage(default, prior.Images, prior.MimeType, prior.Text);
+                }
+                else
+                {
+                    Append("{\"role\":\""u8);
+                    Append(Encoding.ASCII.GetBytes(prior.Role));
+                    Append("\",\"content\":\""u8);
+                    Append(JsonEncodedText.Encode(prior.Text ?? "", JavaScriptEncoder.UnsafeRelaxedJsonEscaping).EncodedUtf8Bytes);
+                    Append("\"}"u8);
+                }
+                Append(","u8);
+            }
+        }
+        WriteUserMessage(turn.Image, turn.Images, turn.MimeType, turn.Text);
+        Append("],\"stream\":true}"u8);
+    }
+
+    private void WriteUserMessage(ReadOnlyMemory<byte> image, IReadOnlyList<ReadOnlyMemory<byte>>? images, string mimeType, string? text)
+    {
+        Append("{\"role\":\"user\",\"content\":["u8);
+        var parts = 0;
         if (!image.IsEmpty)
         {
-            Append("{\"type\":\"image_url\",\"image_url\":{\"url\":\"data:"u8);
-            Append(Encoding.ASCII.GetBytes(turn.MimeType));
-            Append(";base64,"u8);
-            var span = _body.GetSpan(Base64.GetMaxEncodedToUtf8Length(image.Length));
-            Base64.EncodeToUtf8(image, span, out _, out var written);
-            (_imageOffset, _imageLength) = (_body.WrittenCount, written);
-            _body.Advance(written);
-            Append("\"}}"u8);
+            WriteImage(image.Span, mimeType);
+            parts++;
         }
-        if (!string.IsNullOrEmpty(turn.Text))
+        if (images != null)
         {
-            if (!image.IsEmpty) Append(","u8);
+            foreach (var one in images)
+            {
+                if (parts++ > 0) Append(","u8);
+                WriteImage(one.Span, mimeType);
+            }
+        }
+        if (!string.IsNullOrEmpty(text))
+        {
+            if (parts > 0) Append(","u8);
             Append("{\"type\":\"text\",\"text\":\""u8);
-            Append(JsonEncodedText.Encode(turn.Text, JavaScriptEncoder.UnsafeRelaxedJsonEscaping).EncodedUtf8Bytes);
+            Append(JsonEncodedText.Encode(text, JavaScriptEncoder.UnsafeRelaxedJsonEscaping).EncodedUtf8Bytes);
             Append("\"}"u8);
         }
-        Append("]}],\"stream\":true}"u8);
+        Append("]}"u8);
+    }
+
+    private void WriteImage(ReadOnlySpan<byte> image, string mimeType)
+    {
+        Append("{\"type\":\"image_url\",\"image_url\":{\"url\":\"data:"u8);
+        Append(Encoding.ASCII.GetBytes(mimeType));
+        Append(";base64,"u8);
+        var span = _body.GetSpan(Base64.GetMaxEncodedToUtf8Length(image.Length));
+        Base64.EncodeToUtf8(image, span, out _, out var written);
+        _images.Add(new ImageSpan(_body.WrittenCount, written));
+        _body.Advance(written);
+        Append("\"}}"u8);
     }
 
     private void Append(ReadOnlySpan<byte> bytes) => _body.Write(bytes);
@@ -444,7 +545,7 @@ public sealed class SessionEngine : IEngine
     private async Task<JsonDocument> SendJsonAsync(HttpMethod method, string path, byte[]? body, CancellationToken cancel)
     {
         Volatile.Write(ref _lastRequest, _time.GetTimestamp());
-        LastSent = new SentRequest(method.Method, path, body, 0, 0);
+        LastSent = new SentRequest(method.Method, path, body, Array.Empty<ImageSpan>());
         try
         {
             using var request = new HttpRequestMessage(method, path);
