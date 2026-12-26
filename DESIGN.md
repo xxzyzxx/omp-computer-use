@@ -664,6 +664,73 @@ from 152,722,039 bytes in 254 files to 179,391,781 bytes in 256 files (+26.7 MB,
 +17.5 %): `Microsoft.Windows.SDK.NET.dll` (the Windows SDK projection, 26 MB) and
 `WinRT.Runtime.dll`. The hand-written Direct3D interop added no file.
 
+## The held-input watchdog outlives a tree kill
+
+What: the held-input watchdog (`InputWatchdog`, `InputWatchdogProcess`, `InputWatchdogLaunch`, core library) was a
+child of its host. A kill of the process tree (`taskkill /F /T` of the host or of the program that started it, a
+job object that ends its processes when it is closed) ended it in the same sweep, and a held W stayed down in the
+game. Now the host starts a copy of its executable with `--input-watchdog`, the starter, which starts the
+watchdog, a second copy with the same standard input, and exits. The first hold waits for that hand-over.
+
+Why: the game driver is a second host that holds input at five to ten steps a second and is started and stopped
+by a harness; for it a stuck key after a tree kill is the expected failure, not a rare one.
+
+How:
+
+- A tree walk follows parent process ids. The watchdog's parent is the starter, which has exited before the
+  host's first down event goes out, so a walk from the host or from anything above it does not reach the
+  watchdog. The host waits for the starter's exit (normally one .NET start, about 40 ms; at most 2 s, after which
+  the starter is ended and the start counts as failed: one stderr line, the input goes out, the next hold tries
+  again). Nothing has been written to the pipe before the hand-over, so an abandoned watchdog reads end of input
+  with no line and sends nothing.
+- Both copies get the same command line, the quoted executable and `--input-watchdog`, so a host's entry point
+  keeps its one branch `args is [InputWatchdog.Argument]` → `InputWatchdogProcess.Run()`, and the server's
+  `Program.cs` did not change. Which copy is which comes from the environment: the starter sets
+  `INPUT_WATCHDOG_STARTER` to its own process id for the copy it starts, and a copy is the watchdog only when that
+  variable names its parent; a variable a host inherited names some other process, so that host's copy still
+  starts as a starter.
+- The starter's exit code is the watchdog's process id (the negated Win32 error when it could not start it); the
+  host opens that process for `inputWatchdog` in `windows_status` and to notice a dead watchdog before the next
+  line, as before. The watchdog's exit code is still the number of items it released.
+- The channel did not change: one held-set line per change on the watchdog's standard input, an anonymous pipe
+  whose only write end lives in the host and is not inheritable, so end of input means the host is gone however
+  it ended. Each copy is started by `CreateProcessW` with `PROC_THREAD_ATTRIBUTE_HANDLE_LIST` holding only the
+  read end (no other handle of the host is inherited, which replaces clearing the inherit flag of the host's
+  standard handles before `Process.Start`) and with `DETACHED_PROCESS` (no console: no window, no conhost).
+- The host starts the starter with `CREATE_BREAKAWAY_FROM_JOB`. Where its job allows breakaway
+  (`JOB_OBJECT_LIMIT_BREAKAWAY_OK`; with `SILENT_BREAKAWAY_OK` every child is outside anyway), the starter and the
+  watchdog it starts are outside that job, and closing the job ends the host alone. Where the job does not,
+  Windows answers `ERROR_ACCESS_DENIED` and the starter is started again without the flag, inside the job.
+
+Limit: a job with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` and no breakaway permission ends the watchdog together with
+the host, and what was held stays down (M6 asserts this outcome). Tried, in a process put in such a job: the
+breakaway flag is refused with `ERROR_ACCESS_DENIED` (5); a plain start lands in the job; a start with
+`PROC_THREAD_ATTRIBUTE_PARENT_PROCESS` naming a process outside the job is created outside it. That last one is a
+spoofed parent: it overrides the job owner's explicit choice that nothing leaves the job, it looks like process
+hiding to security software, and the only process outside the job a host can name is the program that started it
+(whose tree kill then takes the watchdog) or an unrelated one. It is not used.
+
+Weighed and not taken: giving the watchdog a placeholder parent of its own with `PROC_THREAD_ATTRIBUTE_PARENT_PROCESS`
+(a few milliseconds instead of one .NET start, but a spoofed parent, and the pipe would have to be duplicated into
+the placeholder); a named pipe (only needed with another parent; the inherited pipe reaches the watchdog through
+the starter); the watchdog also waiting on a handle of the host (the pipe's only write end is in the host already);
+`CREATE_BREAKAWAY_FROM_JOB` alone (covers the job, not a tree walk). Nothing hides a process: both copies are
+created by their real parent with plain `CreateProcessW`, and the watchdog's recorded parent is a process that has
+exited, as for any program whose launcher exited.
+
+Measured on the development machine (Debug build; a harness outside the repository drives `InputWatchdog`'s first
+hold; 20 starts each, medians): first hold to watchdog ready, that is until the call returns and the down event
+may go out, 1.6 ms before (the watchdog created, not yet running, and inside the host's tree) and 42.7 and 43.3 ms
+after in two runs (p90 46.8 ms; 56.4 ms, p90 66.6, in an earlier run while other builds ran); an empty .NET 8
+console app starts and exits in 39–50 ms here, so the difference is the starter's runtime start. First hold to the
+watchdog having read the line and exited at end of input: 50–52 ms before, 78–80 ms after. Reporting a held set:
+4.5–6.2 µs before, 5.6–5.8 µs after. Working set of the watchdog: 23.4 MB before, 23.8 MB after (and no conhost
+child any more). M6 in three runs, from the kill to the key-up the game saw: TerminateProcess of the server
+8.0–10.7 ms; `taskkill /F /T` of the server 128.2–147.1 ms and of its launcher 123.6–191.8 ms (both include the
+taskkill run); a job with `BREAKAWAY_OK` or `SILENT_BREAKAWAY_OK` closed 7.9–13.5 ms. 50 clean start-and-stop
+cycles of a server that held and released a key: the watchdog exited 11.2 ms before the server (median), at most
+8.5 ms after it, and none was left.
+
 ## `windows_list_windows` is ungated
 
 Listing top-level windows reveals titles and pids but grants no control and no

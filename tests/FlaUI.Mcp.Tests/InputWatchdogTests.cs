@@ -100,6 +100,37 @@ public class InputWatchdogProtocolTests
     }
 }
 
+/// <summary>The two-step start: the command line of each copy, which copy is the watchdog, and the starter's exit code.</summary>
+public class InputWatchdogStartTests
+{
+    [Fact]
+    public void CommandLine_IsTheQuotedExecutable_AndOnlyTheHiddenArgument()
+    {
+        // Both copies get exactly this, so a host's `args is [InputWatchdog.Argument]` branch takes both.
+        Assert.Equal("\"C:\\Program Files\\Host\\Host.exe\" --input-watchdog", InputWatchdogLaunch.CommandLine(@"C:\Program Files\Host\Host.exe"));
+    }
+
+    [Fact]
+    public void IsWatchdog_OnlyWhenTheStarterVariableNamesTheParent()
+    {
+        Assert.True(InputWatchdogProcess.IsWatchdog("4712", 4712));
+        Assert.False(InputWatchdogProcess.IsWatchdog(null, 4712));   // started by a host: the starter
+        Assert.False(InputWatchdogProcess.IsWatchdog("4712", 9100)); // a variable a host inherited names another process
+        Assert.False(InputWatchdogProcess.IsWatchdog("0", 0));       // the parent could not be read
+        Assert.False(InputWatchdogProcess.IsWatchdog(" 4712", 4712));
+    }
+
+    [Fact]
+    public void WatchdogId_IsThePositiveExitCode_AndNothingElse()
+    {
+        Assert.Equal(25484, InputWatchdogProcess.WatchdogId(25484));
+        Assert.Null(InputWatchdogProcess.WatchdogId(0));
+        Assert.Null(InputWatchdogProcess.WatchdogId(unchecked((uint)-87)));  // the starter's negated Win32 error
+        Assert.Null(InputWatchdogProcess.WatchdogId(0xE0434352));            // an unhandled .NET exception
+        Assert.Null(InputWatchdogProcess.WatchdogId(0xC0000005));            // an access violation
+    }
+}
+
 /// <summary>
 /// The server side against a fake pipe and the injector's recording sink: lazy start, the line before every
 /// down event and after every up event, the release mirroring the press, and the failure policy.

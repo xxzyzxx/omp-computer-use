@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using System.Globalization;
+using System.IO.Pipes;
 using System.Text;
 
 namespace PlaywrightWindows.Mcp.Core;
@@ -18,7 +19,7 @@ public enum HeldKind
 }
 
 /// <summary>
-/// A key or button this server holds down, with what a release needs to mirror the press. <see cref="Code"/>
+/// A key or button this process holds down, with what a release needs to mirror the press. <see cref="Code"/>
 /// is the virtual key (<see cref="HeldKind.Key"/>), the scan code (<see cref="HeldKind.ScanKey"/>) or the
 /// virtual key of the physical mouse button the down event pressed (<see cref="HeldKind.Button"/>: after any
 /// left/right swap, so the release is the same event and GetAsyncKeyState, which reports physical buttons,
@@ -80,21 +81,27 @@ internal enum HeldSource
 }
 
 /// <summary>
-/// The server's end of the held-input watchdog. Keys and buttons that are down are tracked only inside this
-/// process, and a server ended by TerminateProcess runs no cleanup, so the first time input is about to be
-/// held a second copy of this executable is started with <see cref="Argument"/> (<see cref="InputWatchdogProcess"/>).
-/// After every change of the held set the complete set goes down its stdin as one line, before a down event
-/// and after an up event; when that pipe ends because the server is gone, the watchdog releases what the
+/// The host's end of the held-input watchdog. Keys and buttons that are down are tracked only inside this
+/// process, and a host ended by TerminateProcess runs no cleanup, so the first time input is about to be held a
+/// copy of the host's executable is started with <see cref="Argument"/> (<see cref="InputWatchdogProcess"/>).
+/// That copy is only a starter: it starts the watchdog, a second copy that reads the same pipe, and exits, so the
+/// watchdog's parent is gone and a kill of the host's process tree does not reach it; the starter also leaves
+/// the host's job object where the job allows that. The first hold waits until the starter has handed over.
+/// After every change of the held set the complete set goes down the watchdog's stdin as one line, before a down
+/// event and after an up event; when that pipe ends because the host is gone, the watchdog releases what the
 /// last line still holds. A safety net, not a gate: when it cannot be started or its pipe breaks, one line
 /// goes to stderr, the input is sent anyway, and the next hold starts it again.
 /// </summary>
 public sealed class InputWatchdog : IDisposable
 {
-    /// <summary>The hidden command-line argument Program.cs dispatches on before any other setup.</summary>
+    /// <summary>The hidden command-line argument a host's entry point dispatches on before any other setup.</summary>
     public const string Argument = "--input-watchdog";
 
+    /// <summary>How long a first hold waits for the starter to hand over; it normally takes one runtime start.</summary>
+    private const uint HandOverMs = 2000;
+
     /// <summary>
-    /// The watchdog Program.cs attached for the real server. Null in-process (the test graphs, where
+    /// The watchdog the host's entry point attached. Null in-process (the test graphs, where
     /// Environment.ProcessPath is the test host) and with <c>inputWatchdog: false</c>: nothing is started then.
     /// </summary>
     public static InputWatchdog? Current { get; set; }
@@ -115,7 +122,7 @@ public sealed class InputWatchdog : IDisposable
     private State _state = State.NotStarted;
     private bool _disposed;
 
-    /// <summary>A watchdog that starts <paramref name="executable"/> (the server's own path) with <see cref="Argument"/>.</summary>
+    /// <summary>A watchdog that starts <paramref name="executable"/> (the host's own path) with <see cref="Argument"/>.</summary>
     public InputWatchdog(string executable) : this(() => Start(executable))
     {
     }
@@ -180,7 +187,7 @@ public sealed class InputWatchdog : IDisposable
     }
 
     /// <summary>
-    /// Closes the pipe. On a clean shutdown the server has released its held input first, so the last line
+    /// Closes the pipe. On a clean shutdown the host has released its held input first, so the last line
     /// is empty and the watchdog exits without sending anything. The process itself is never killed.
     /// </summary>
     public void Dispose()
@@ -224,28 +231,59 @@ public sealed class InputWatchdog : IDisposable
     }
 
     /// <summary>
-    /// Starts the watchdog process: no window, all three standard streams redirected. Stdin is the channel;
-    /// stdout and stderr are redirected so the child does not get the server's own handles as its standard
-    /// streams, and the inherit flag of those handles is cleared first, because Process.Start passes every
-    /// inheritable handle to the child: a watchdog holding the server's stdout would keep the MCP pipe to the
-    /// host open after the server is gone. The server starts no other process that needs them (windows_launch
-    /// goes through the shell).
+    /// Starts the watchdog: the starter gets the read end of a new pipe as its stdin and no other handle
+    /// (<see cref="InputWatchdogLaunch"/>), this process keeps only the write end, which is not inheritable, so the
+    /// pipe ends exactly when this process is gone.
     /// </summary>
     private static (TextWriter, Process?) Start(string executable)
     {
-        foreach (var std in new[] { Native.STD_INPUT_HANDLE, Native.STD_OUTPUT_HANDLE, Native.STD_ERROR_HANDLE })
+        var pipe = new AnonymousPipeServerStream(PipeDirection.Out, HandleInheritability.Inheritable);
+        try
         {
-            Native.SetHandleInformation(Native.GetStdHandle(std), Native.HANDLE_FLAG_INHERIT, 0);
+            Native.PROCESS_INFORMATION starter;
+            try
+            {
+                starter = InputWatchdogLaunch.Start(executable, pipe.ClientSafePipeHandle.DangerousGetHandle(), leaveJob: true);
+            }
+            finally
+            {
+                pipe.DisposeLocalCopyOfClientHandle();
+            }
+            var watchdog = HandOver(starter);
+            return (new StreamWriter(pipe, new UTF8Encoding(false)), watchdog);
         }
-        var process = Process.Start(new ProcessStartInfo(executable, Argument)
+        catch
         {
-            UseShellExecute = false,
-            CreateNoWindow = true,
-            RedirectStandardInput = true,
-            RedirectStandardOutput = true,
-            RedirectStandardError = true,
-            StandardInputEncoding = new UTF8Encoding(false)
-        }) ?? throw new InvalidOperationException($"{executable} did not start");
-        return (process.StandardInput, process);
+            pipe.Dispose();
+            throw;
+        }
+    }
+
+    /// <summary>
+    /// Waits until the starter has exited and opens the watchdog it started, whose process id is the starter's
+    /// exit code (<see cref="InputWatchdogProcess.WatchdogId"/>). A starter that has not handed over in time is
+    /// ended: nothing has been written to the pipe yet, so a watchdog it may have started reads end of input
+    /// with no line and exits without sending anything.
+    /// </summary>
+    private static Process HandOver(Native.PROCESS_INFORMATION starter)
+    {
+        try
+        {
+            if (Native.WaitForSingleObject(starter.hProcess, HandOverMs) != Native.WAIT_OBJECT_0)
+            {
+                Native.TerminateProcess(starter.hProcess, 0);
+                throw new TimeoutException($"its starter did not hand over within {HandOverMs} ms");
+            }
+            Native.GetExitCodeProcess(starter.hProcess, out var code);
+            var process = Process.GetProcessById(
+                InputWatchdogProcess.WatchdogId(code) ?? throw new InvalidOperationException($"its starter exited with code {(int)code}"));
+            _ = process.SafeHandle; // keeps a handle open, so its exit and exit code stay readable
+            return process;
+        }
+        finally
+        {
+            Native.CloseHandle(starter.hThread);
+            Native.CloseHandle(starter.hProcess);
+        }
     }
 }
