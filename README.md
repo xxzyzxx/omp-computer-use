@@ -277,6 +277,14 @@ player speaks to it (`game_say`) or the world model reports something salient, a
 in character and may give the character an impulse: another goal for now (until the next
 orientation pass) or for good, something to look at, something to remember. Who the character is
 comes from `personaBrief`.
+The run itself supervises these sessions. It checks the world model's own check of its
+predictions against the pixels (a prediction refuted while nothing changed is a miss; three in
+a row make the world model look again at once). It shows every orientation pass one picture
+with eight frames of the last minute (`montageOn`). After a salient damage or death event the
+loop's model answers every frame for `burstTicks` capture ticks, also a still picture, and reads
+the event as an `alert:` line. And it reads the engine's `GET /v1/status` every ten seconds
+(`governorOn`): while the engine serves requests that are not this run's, frames come at twice
+`frameIntervalMs` and the world model rests, until two polls find the engine free of them again.
 A model in the harness only supervises: start, goal, say, status, stop.
 
 It needs an engine that speaks the session API (`POST /v1/sessions`, `POST
@@ -292,7 +300,7 @@ section to `config.json` (every key is in `config.example.json`; the least you n
 | Tool | Purpose |
 |---|---|
 | `game_start {window, goal, max_seconds?, max_steps?}` | Start a run on a game window, or resume a paused one. Returns at once. |
-| `game_status {wait_ms?, image?}` | State, reason, goal, steps, step times, last actions, notes, tokens, the world model's state, the orientation tier's summary and what the persona last said and wanted; waits up to 30 s for a change; `image: true` adds the newest frame. Without a run: the game windows it sees. |
+| `game_status {wait_ms?, image?}` | State, reason, goal, steps, step times, last actions, notes, tokens, the world model's state and its prediction misses, the orientation tier's summary, what the persona last said and wanted, the bursts, and the governor (`slowed` while others use the engine); waits up to 30 s for a change; `image: true` adds the newest frame. Without a run: the game windows it sees. |
 | `game_goal {goal}` | Replace the goal of the running run. |
 | `game_say {text}` | Say something to the character as the player would. Returns the persona's `speech`, its `impulse` and what the run did with it, or `queued: true` when the reply takes longer than a turn. Sends no input and does not pause the run. |
 | `game_stop {}` | Stop and return the final status. |
@@ -321,7 +329,8 @@ run. Each run writes `run.jsonl` (one record per step with stage times and token
 of a slow tier) and `summary.json` into a folder under `game-runs` beside `config.json`, the
 world model its latest state as `world-state.json`, the orientation tier its summary as
 `long-term-summary.json` and the persona its last ten exchanges as `persona-memory.json`; with
-`recordEpisode` also `episode.jsonl` and every captured frame as `f-<n>.jpg`.
+`recordEpisode` also `episode.jsonl`, every captured frame as `f-<n>.jpg` and every orientation
+pass's montage as `m-<n>.jpg`.
 
 **Safety.** The kill switch works as in the server. A person's key or button press pauses the run;
 it resumes after `resumeAfterIdleMs` without one. The driver acts only while the game is in front

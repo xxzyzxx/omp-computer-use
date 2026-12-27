@@ -73,6 +73,12 @@ public sealed class FrameEntry
     public double CaptureMs { get; init; }
     public double EncodeMs { get; init; }
     public string Method { get; init; } = "";
+
+    /// <summary>
+    /// The episode's file of a picture that is not a frame of the ring (an orientation pass's montage, <c>m-&lt;n&gt;.jpg</c>);
+    /// null for a ring frame, whose file follows from its <see cref="Seq"/>.
+    /// </summary>
+    public string? File { get; init; }
 }
 
 /// <summary>
@@ -247,7 +253,9 @@ public sealed class FrameRing
 /// The ring's producer: a timer that takes one frame of the game every <c>frameIntervalMs</c> and adds it to the ring, the
 /// first one at once. A tick takes no frame while its geometry function returns null (the run is not running, the window is
 /// minimized). A capture that fails is reported with the count of failures in a row and tried again after
-/// <see cref="RetryMs"/> instead of at the next tick. The grabber is used by this loop only.
+/// <see cref="RetryMs"/> instead of at the next tick. The grabber is used by this loop only. The period can be changed while
+/// the timer runs (<see cref="IntervalMs"/>: the load governor doubles it while others use the engine); the change is
+/// taken up after the frame in hand, and the next tick comes one new period later.
 /// </summary>
 public sealed class FrameProducer : IAsyncDisposable
 {
@@ -257,6 +265,7 @@ public sealed class FrameProducer : IAsyncDisposable
     private readonly IFrameGrabber _grabber;
     private readonly TimeProvider _time;
     private readonly TimeSpan _interval;
+    private volatile int _intervalMs;
     private readonly Func<FrameGeometry?> _geometry;
     private readonly Action<FrameEntry>? _onFrame;
     private readonly Action<int, string>? _onFailure;
@@ -270,9 +279,17 @@ public sealed class FrameProducer : IAsyncDisposable
         _grabber = grabber;
         _time = time;
         _interval = TimeSpan.FromMilliseconds(Math.Max(1, intervalMs));
+        _intervalMs = Math.Max(1, intervalMs);
         _geometry = geometry;
         _onFrame = onFrame;
         _onFailure = onFailure;
+    }
+
+    /// <summary>The timer's period in milliseconds, as it is now.</summary>
+    public int IntervalMs
+    {
+        get => _intervalMs;
+        set => _intervalMs = Math.Max(1, value);
     }
 
     public void Start() => _loop = Task.Run(RunAsync);
@@ -305,6 +322,8 @@ public sealed class FrameProducer : IAsyncDisposable
                     failed = true;
                     _onFailure?.Invoke(++failures, ex.Message);
                 }
+                var period = TimeSpan.FromMilliseconds(_intervalMs);
+                if (timer.Period != period) timer.Period = period;
                 if (failed) await Task.Delay(retry, _time, _stop.Token);
                 else if (!await timer.WaitForNextTickAsync(_stop.Token)) return;
             }

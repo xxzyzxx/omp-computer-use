@@ -35,7 +35,9 @@ public sealed record ScriptedRequest(string Method, string Path, int Connection,
 /// can tell (keep-alive on the session routes, <c>Connection: close</c> on <c>/v1/models</c>, one chunk per event with
 /// heartbeat events before the content, usage, timings and the session's message count in the finish event, the error
 /// bodies and codes of the real server, an idle close). Every turn is answered by <see cref="OnTurn"/>; every request, its
-/// connection and its time are recorded.
+/// connection and its time are recorded. <c>GET /v1/status</c> answers what the real server's does where the load governor
+/// reads it: the requests in the slots (this engine's turns in flight, as the real one counts every request it serves,
+/// plus <see cref="OthersRunning"/>) and the requests that wait (<see cref="OthersQueued"/>), and closes the connection.
 /// </summary>
 public sealed class ScriptedEngine : IDisposable
 {
@@ -46,7 +48,7 @@ public sealed class ScriptedEngine : IDisposable
     private readonly ConcurrentQueue<(string Id, JsonObject Body)> _creations = new();
     private readonly ConcurrentQueue<ScriptedRequest> _requests = new();
     private readonly ConcurrentBag<TcpClient> _clients = new();
-    private int _connections, _turns, _created;
+    private int _connections, _turns, _created, _turnsInFlight, _statusPolls;
 
     public ScriptedEngine(string? key = null)
     {
@@ -68,6 +70,17 @@ public sealed class ScriptedEngine : IDisposable
 
     /// <summary>The server closes a connection idle for this long; 0 = never.</summary>
     public int IdleCloseMs { get; set; }
+
+    /// <summary>Requests of other clients the status says are in the engine's slots, and waiting for one.</summary>
+    public volatile int OthersRunning, OthersQueued;
+
+    /// <summary>The HTTP status of <c>GET /v1/status</c>: 200 with the load, or an error (404: an engine without the route).</summary>
+    public volatile int StatusAnswer = 200;
+
+    /// <summary>The status as the body names it: true (the real server's <c>concurrency</c> object), or false for a body without any load.</summary>
+    public volatile bool StatusNamesLoad = true;
+
+    public int StatusPolls => Volatile.Read(ref _statusPolls);
 
     public int Connections => Volatile.Read(ref _connections);
     public int Turns => Volatile.Read(ref _turns);
@@ -188,6 +201,24 @@ public sealed class ScriptedEngine : IDisposable
             await JsonAsync(stream, 200, """{"object": "list", "data": [{"id": "scripted-model", "object": "model"}]}""", false);
             return false; // every route but the session routes closes its connection
         }
+        if (method == "GET" && path == "/v1/status")
+        {
+            Interlocked.Increment(ref _statusPolls);
+            if (StatusAnswer != 200)
+            {
+                await JsonAsync(stream, StatusAnswer, Error("no status here", null), false);
+                return false;
+            }
+            var running = Volatile.Read(ref _turnsInFlight) + OthersRunning;
+            var status = new JsonObject { ["service"] = "basalt", ["model"] = "scripted-model", ["loaded"] = true };
+            if (StatusNamesLoad)
+            {
+                status["concurrency"] = new JsonObject { ["serving"] = 4, ["requested"] = 4, ["running"] = running, ["queued"] = (int)OthersQueued, ["preempted"] = 0, ["preemptions"] = 0 };
+                status["activity"] = new JsonObject { ["requests"] = Turns, ["in_flight"] = running + OthersQueued };
+            }
+            await JsonAsync(stream, 200, status.ToJsonString(), false);
+            return false; // the real server answers this route and closes
+        }
         if (method == "POST" && path == "/v1/sessions")
         {
             var request = JsonNode.Parse(body)!.AsObject();
@@ -242,6 +273,20 @@ public sealed class ScriptedEngine : IDisposable
     }
 
     private async Task<bool> TurnAsync(NetworkStream stream, string session, int stored, byte[] body, int connection)
+    {
+        // A turn is in the engine's slots from here to its last byte, as the status counts it.
+        Interlocked.Increment(ref _turnsInFlight);
+        try
+        {
+            return await AnswerTurnAsync(stream, session, stored, body, connection);
+        }
+        finally
+        {
+            Interlocked.Decrement(ref _turnsInFlight);
+        }
+    }
+
+    private async Task<bool> AnswerTurnAsync(NetworkStream stream, string session, int stored, byte[] body, int connection)
     {
         var request = JsonNode.Parse(body)!;
         string? text = null;

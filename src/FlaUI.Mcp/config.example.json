@@ -171,6 +171,17 @@
     "personaBrief": "Your name is Moss. You are the player's companion in Minecraft: calm, curious and loyal, with a dry sense of humour. You have travelled with the player for a long time, you look after them before yourself, and you say what you think in few words.",
     // No two persona turns start closer than this many ms; what is said or happens meanwhile is answered together by the next turn.
     "personaMinIntervalMs": 2000,
+    // The montage: every orientation pass is shown one picture of the frame's size with eight frames of the ring in it
+    // (four across, two down, oldest first, each with the second of the run under it). false: the passes are text only.
+    "montageOn": true,
+    // The combat burst: after the world model reports a salient damage or death event, the policy answers every frame for
+    // this many capture ticks (10 at frameIntervalMs 500: five seconds), also a still picture, and its next turn carries
+    // the event as an "alert:" line. 0 = no burst.
+    "burstTicks": 10,
+    // The load governor: every 10 s the run reads the engine's GET /v1/status. While the engine serves or queues requests
+    // that are not this run's on two polls in a row, frames come at twice frameIntervalMs and the world model takes no
+    // turns; two polls without such requests later the run is back at its own rate. It never changes the engine. false: no polls.
+    "governorOn": true,
     // Every n-th frame is written into the run folder; 0 = none.
     "saveFrames": 0,
     "keepRuns": 20,

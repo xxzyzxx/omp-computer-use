@@ -34,6 +34,12 @@ public sealed record TierSettings
 }
 
 /// <summary>
+/// What a tier made of a reply, for the turn's episode record: what the run did with it (<see cref="Applied"/>; null for
+/// nothing), and for a world turn the verdict of its check and whether the run counts it as a prediction miss.
+/// </summary>
+public sealed record TierNote(string? Applied = null, string? Check = null, bool? Miss = null);
+
+/// <summary>
 /// What became of a tier's turn. <see cref="Reply"/> is the reply's JSON when it is what the tier asked for
 /// (<see cref="Outcome"/> <c>published</c>); otherwise the outcome says why not: <c>rejected:&lt;why&gt;</c> (the exchange is
 /// taken out of the session again), <c>engine:&lt;failure&gt;</c> (no reply), and with <see cref="Lost"/> the session was gone
@@ -107,11 +113,11 @@ public sealed class TierSession
     /// One turn: <paramref name="frames"/> (oldest first, may be empty) and <paramref name="text"/> as the user message.
     /// <paramref name="opening"/> gives the exchange a new session opens with (null or empty: the system message alone).
     /// <paramref name="trigger"/> is what started the turn, for its episode record. <paramref name="apply"/> is called once
-    /// with a reply the tier can use, before the turn is logged, and returns what the tier did with it (the record's
-    /// <c>applied</c>; null for nothing).
+    /// with a reply the tier can use, before the turn is logged, and returns what the tier made of it for the record
+    /// (null for nothing).
     /// </summary>
     public async Task<TierTurn> TurnAsync(IReadOnlyList<FrameEntry> frames, string text, Func<IReadOnlyList<TurnMessage>?> opening, string? trigger,
-        Func<JsonObject, string?>? apply, CancellationToken cancel)
+        Func<JsonObject, TierNote?>? apply, CancellationToken cancel)
     {
         var start = _time.GetTimestamp();
         try
@@ -180,7 +186,7 @@ public sealed class TierSession
             var ms = (Total: Ms(start, _time.GetTimestamp()), First: Ms(result.RequestStart, result.FirstToken == 0 ? result.Finished : result.FirstToken),
                 Decode: result.FirstToken == 0 ? 0 : Ms(result.FirstToken, result.Finished));
             var sent = _engine.LastSent;
-            var applied = reply != null ? apply?.Invoke(reply) : null;
+            var note = reply != null ? apply?.Invoke(reply) : null;
             _episode?.Exchange(Started(Record(EpisodeOps.Turn, session.Id), trigger) with
             {
                 Request = sent,
@@ -192,7 +198,9 @@ public sealed class TierSession
                 Usage = result.Usage,
                 Messages = _messages,
                 Result = why ?? TierTurn.Published,
-                Applied = applied,
+                Applied = note?.Applied,
+                Check = note?.Check,
+                Miss = note?.Miss,
                 Ms = new { total = Math.Round(ms.Total, 2), first_token = Math.Round(ms.First, 2), decode = Math.Round(ms.Decode, 2) }
             });
             if (reply == null)

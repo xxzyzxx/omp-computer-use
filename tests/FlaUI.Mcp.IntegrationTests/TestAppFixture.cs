@@ -489,13 +489,19 @@ public class TestAppFixture : IAsyncLifetime
 
     private static Process LaunchTestApp(string path)
     {
-        return Process.Start(new ProcessStartInfo
+        var process = Process.Start(new ProcessStartInfo
         {
             FileName = path,
             UseShellExecute = true,
             WindowStyle = ProcessWindowStyle.Normal
         }) ?? throw new Exception($"Could not launch {path}");
+        // A test host that ends without disposing the fixture (aborted, killed) takes the test apps and their windows along.
+        TestChildren.Own(process);
+        return process;
     }
+
+    /// <summary>The two test apps of the fixture are in the test host's job (<see cref="TestChildren"/>).</summary>
+    internal bool OwnsItsTestApps => _winFormsProcess != null && _wpfProcess != null && TestChildren.Owns(_winFormsProcess) && TestChildren.Owns(_wpfProcess);
 
     internal static string? FindTestAppPath(string appName)
     {

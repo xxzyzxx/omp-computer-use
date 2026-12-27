@@ -131,6 +131,12 @@ public interface IEngine : IAsyncDisposable
     /// <summary>The <see cref="TimeProvider"/> timestamp of the last request's start; 0 before the first.</summary>
     long LastRequestTimestamp { get; }
 
+    /// <summary>A turn of this client is on its way or being answered: one of the requests the engine is serving is the run's own.</summary>
+    bool TurnInFlight { get; }
+
+    /// <summary>The <see cref="TimeProvider"/> timestamp of the end of the last turn, answered or failed; 0 before the first.</summary>
+    long LastTurnEnd { get; }
+
     /// <summary>The model the engine has loaded (<c>GET /v1/models</c>, the first model it lists).</summary>
     Task<string> ResolveModelAsync(CancellationToken cancel);
 
@@ -167,7 +173,8 @@ public sealed class SessionEngine : IEngine
     private readonly StringBuilder _text = new(64);
     private readonly List<ImageSpan> _images = new(4);
     private int _connections;
-    private long _lastRequest;
+    private long _lastRequest, _lastTurnEnd;
+    private int _turnInFlight;
     private bool _wholeReply;
 
     public SessionEngine(string baseUrl, string? apiKey, TimeProvider? time = null)
@@ -199,6 +206,10 @@ public sealed class SessionEngine : IEngine
     public int ConnectionsOpened => Volatile.Read(ref _connections);
 
     public long LastRequestTimestamp => Volatile.Read(ref _lastRequest);
+
+    public bool TurnInFlight => Volatile.Read(ref _turnInFlight) != 0;
+
+    public long LastTurnEnd => Volatile.Read(ref _lastTurnEnd);
 
     public SentRequest LastSent { get; private set; }
 
@@ -305,6 +316,7 @@ public sealed class SessionEngine : IEngine
         Volatile.Write(ref _lastRequest, start);
         var state = new StreamState();
         _text.Clear();
+        Volatile.Write(ref _turnInFlight, 1);
         try
         {
             using var request = new HttpRequestMessage(HttpMethod.Post, path)
@@ -352,6 +364,11 @@ public sealed class SessionEngine : IEngine
         catch (IOException ex)
         {
             throw Unavailable(ex);
+        }
+        finally
+        {
+            Volatile.Write(ref _lastTurnEnd, _time.GetTimestamp());
+            Volatile.Write(ref _turnInFlight, 0);
         }
     }
 

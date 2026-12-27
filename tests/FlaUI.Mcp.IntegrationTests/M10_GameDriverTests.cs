@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.Runtime.InteropServices;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
@@ -22,10 +23,11 @@ public class M10_GameDriverTests
     private static readonly int SlotW = GameStateBlock.KeySlot(0x11, false), SlotF = GameStateBlock.KeySlot(0x21, false), SlotG = GameStateBlock.KeySlot(0x22, false);
 
     private readonly ITestOutputHelper _output;
+    private readonly TestAppFixture _fixture;
 
     public M10_GameDriverTests(TestAppFixture fixture, ITestOutputHelper output)
     {
-        _ = fixture;
+        _fixture = fixture;
         _output = output;
     }
 
@@ -62,6 +64,10 @@ public class M10_GameDriverTests
             if (!gameDriver.ContainsKey("worldModelOn")) gameDriver["worldModelOn"] = false;
             if (!gameDriver.ContainsKey("orientationOn")) gameDriver["orientationOn"] = false;
             if (!gameDriver.ContainsKey("personaOn")) gameDriver["personaOn"] = false;
+            // So do the montage (a picture in every orientation pass) and the load governor (a status request on a connection
+            // of its own): the test of the whole loop switches everything on.
+            if (!gameDriver.ContainsKey("montageOn")) gameDriver["montageOn"] = false;
+            if (!gameDriver.ContainsKey("governorOn")) gameDriver["governorOn"] = false;
             gameDriver["engine"] = new JsonObject { ["url"] = engineUrl, ["model"] = "scripted-model", ["apiKeyEnv"] = "M10_NO_SUCH_VARIABLE" };
             gameDriver["runRoot"] = Path.Combine(Folder, "runs");
             var root = new JsonObject
@@ -121,6 +127,8 @@ public class M10_GameDriverTests
             info.RedirectStandardOutput = true;
             info.RedirectStandardError = true;
             Process = Process.Start(info)!;
+            // A test host that ends without disposing this (aborted, killed) takes the driver along.
+            TestChildren.Own(Process);
             Process.ErrorDataReceived += (_, e) => { if (e.Data != null) lock (_err) _err.AppendLine(e.Data); };
             Process.BeginErrorReadLine();
         }
@@ -182,13 +190,24 @@ public class M10_GameDriverTests
         }
     }
 
-    private static async Task<GameTestAppProcess> GameAsync(params string[] args)
+    private static Task<GameTestAppProcess> GameAsync(params string[] args) => GameAsync(5000, args);
+
+    private static async Task<GameTestAppProcess> GameAsync(int drawingWithinMs, string[] args)
     {
         // Not brought forward here: the driver does that itself, once, at the start of a run (S2).
         var game = await GameTestAppProcess.StartAsync(args);
-        var (drawing, _) = await game.State.WaitAsync(s => s.FrameCounter > 5, 5000);
-        Assert.True(drawing, "The game drew no frames.");
-        return game;
+        try
+        {
+            var (drawing, _) = await game.State.WaitAsync(s => s.FrameCounter > 5, drawingWithinMs);
+            Assert.True(drawing, "The game drew no frames.");
+            return game;
+        }
+        catch
+        {
+            // The caller never gets the game to dispose: a game that fails this check must not stay on the desktop.
+            game.Dispose();
+            throw;
+        }
     }
 
     private static string Run(Scratch scratch, GameTestAppProcess game, string extra = "--max-seconds 20")
@@ -823,6 +842,238 @@ public class M10_GameDriverTests
         Assert.Equal(2, scratch.Tier("persona").Count);
         await Task.Delay(300);
         Assert.Empty(engine.OpenSessions);
+    }
+
+    [Fact]
+    public async Task AllFourSessions_RunTogetherOnTheDefaultConfiguration_AndTheEpisodeHoldsEveryTiersRecords()
+    {
+        using var engine = new ScriptedEngine();
+        int worldTurns = 0, passes = 0, personaTurns = 0, passPictures = 0;
+        var told = false;
+        var policyTexts = new System.Collections.Concurrent.ConcurrentQueue<string>();
+        engine.OnTurn = turn =>
+        {
+            switch (turn.Schema)
+            {
+                case "world_state":
+                    var n = Interlocked.Increment(ref worldTurns);
+                    var events = new JsonArray();
+                    // The third state reports a hit: the combat burst begins, and the persona has its stimulus.
+                    if (n == 3) events.Add(new JsonObject { ["kind"] = "damage", ["text"] = "a zombie hits the player", ["salient"] = true });
+                    // Answered faster than the policy's line: the world turn of the run's last frame is over when "done" ends
+                    // the run (a turn the stop cuts short is in no log, and its session is deleted on a new connection).
+                    return new ScriptedReply(new JsonObject
+                    {
+                        ["state"] = $"a room, view {n}",
+                        ["events"] = events,
+                        ["predict"] = new JsonArray("the view keeps turning"),
+                        ["check"] = new JsonObject { ["verdict"] = n == 1 ? "unclear" : "confirmed", ["text"] = "" }
+                    }.ToJsonString(Relaxed), DelayMs: 10);
+                case "orientation":
+                    Interlocked.Add(ref passPictures, turn.Images);
+                    return new ScriptedReply($$"""{"summary_update": "Pass {{Interlocked.Increment(ref passes)}}: looked around the room.", "goal_status": "on_track"}""", DelayMs: 60);
+                case "persona":
+                    return Interlocked.Increment(ref personaTurns) == 1
+                        ? new ScriptedReply(PersonaReply("Ow! That hurt.", "attention", target: "the zombie"), DelayMs: 60)
+                        : new ScriptedReply(PersonaReply("The door, then.", "goal_change", "persistent", newGoal: "open the door"), DelayMs: 60);
+                default:
+                    if (!turn.HasImage) return new ScriptedReply("ok");
+                    if (turn.Text != null) policyTexts.Enqueue(turn.Text);
+                    if (turn.Text != null && turn.Text.Contains("new goal: open the door")) Volatile.Write(ref told, true);
+                    // The policy walks until the persona's goal has reached it and the governor has asked the engine once.
+                    return new ScriptedReply(Volatile.Read(ref told) && engine.StatusPolls >= 1 ? "done the door" : "w +2 +0", DelayMs: 40);
+            }
+        };
+        // The configuration as it ships: every tier on, the montage, the burst and the governor, two frames a second. Only the
+        // orientation interval is shortened (60 s by default), so that the run sees several passes: 3 s, so that none is in
+        // flight when the run ends, right after the governor's first poll at 10 s. --detail: a picture that changes every frame.
+        using var scratch = new Scratch(engine.Url, new
+        {
+            frameIntervalMs = 500, recordEpisode = true, worldModelOn = true, orientationOn = true, personaOn = true, montageOn = true, governorOn = true,
+            orientationIntervalS = 3
+        });
+        using var game = await GameAsync("--detail");
+        using var driver = new Driver(Run(scratch, game, "--max-seconds 60"));
+        using (var starting = new CancellationTokenSource(20000))
+        {
+            string? line;
+            do
+            {
+                line = await driver.Process.StandardOutput.ReadLineAsync(starting.Token);
+                Assert.True(line != null, "The driver closed its output before the run started. " + driver.Err);
+            }
+            while (!line!.StartsWith("run started", StringComparison.Ordinal));
+        }
+        // The hit stimulates the persona; once it has answered, the player speaks.
+        var waitUntil = Environment.TickCount64 + 20000;
+        while (Volatile.Read(ref personaTurns) < 1)
+        {
+            Assert.True(Environment.TickCount64 < waitUntil, "The persona never answered the hit. " + driver.Err);
+            await Task.Delay(20);
+        }
+        await driver.Process.StandardInput.WriteLineAsync("say Open the door instead.");
+        await driver.Process.StandardInput.FlushAsync();
+        var (code, output) = await driver.ExitAsync(90000);
+        _output.WriteLine(output);
+        Assert.True(code == 0, $"exit {code}: {output} {driver.Err}");
+        Assert.Contains("stopped(done)", output);
+        Assert.Contains("say: \"The door, then.\" impulse=goal_change durability=persistent applied=\"goal: open the door (persistent)\"", output);
+
+        // Four sessions, each on a connection of its own, all deleted at the end; the governor's polls on connections of their own.
+        var tiers = new[] { ("policy", (string?)null), ("world", "world_state"), ("orientation", "orientation"), ("impulse", "persona") };
+        var sessions = tiers.ToDictionary(t => t.Item1, t => Assert.Single(engine.SessionsOf(t.Item2)));
+        var connections = sessions.Values.Select(id => engine.Requests.Where(r => r.Path.Contains(id)).Select(r => r.Connection).Distinct().ToArray()).ToArray();
+        Assert.All(connections, c => Assert.Single(c));
+        Assert.Equal(4, connections.Select(c => c[0]).Distinct().Count());
+        Assert.Empty(engine.OpenSessions);
+        var polled = engine.Requests.Where(r => r.Path == "/v1/status").ToArray();
+        Assert.True(polled.Length >= 1 && polled.All(r => r.Method == "GET"));
+        Assert.Empty(polled.Select(r => r.Connection).Intersect(connections.Select(c => c[0])));
+
+        // The policy kept its capture cadence beside them: consecutive steps answer consecutive frames, 500 ms apart.
+        var folder = scratch.RunFolder();
+        var steps = scratch.Steps();
+        Assert.Equal("done", steps[^1]["outcome"]!.GetValue<string>());
+        Assert.True(steps.Count >= 18, $"{steps.Count} steps");
+        for (var i = 1; i < steps.Count; i++) Assert.Equal(steps[i - 1]["frame"]!["n"]!.GetValue<long>() + 1, steps[i]["frame"]!["n"]!.GetValue<long>());
+        var gaps = steps.Zip(steps.Skip(1), (a, b) => (Tick(b) - Tick(a)).TotalMilliseconds).ToList();
+        _output.WriteLine("capture ticks of consecutive policy steps, ms apart: " + string.Join(" ", gaps.Select(g => g.ToString("0"))));
+        Assert.All(gaps, gap => Assert.InRange(gap, 450, 550));
+
+        // The episode holds every tier's records: each session from its creation to its deletion, every request rebuilding to
+        // the bytes its session received, in the order it received them.
+        var episode = scratch.Lines("episode.jsonl");
+        Assert.All(episode.Skip(1), r => Assert.Contains(r["kind"]!.GetValue<string>(), new[] { "frame", "policy", "world", "orientation", "impulse", "say", "montage" }));
+        var turnsOf = new Dictionary<string, List<JsonObject>>();
+        foreach (var (kind, session) in sessions)
+        {
+            var mine = episode.Where(r => r["kind"]!.GetValue<string>() == kind).ToList();
+            Assert.All(mine, r => Assert.Equal(session, r["session"]!.GetValue<string>()));
+            Assert.Equal(("create", "delete"), (mine[0]["op"]!.GetValue<string>(), mine[^1]["op"]!.GetValue<string>()));
+            turnsOf[kind] = mine.Where(r => r["op"]!.GetValue<string>() == "turn").ToList();
+            var logged = mine.Where(r => r.ContainsKey("request")).Select(r => r["request"]!).ToList();
+            var rebuilt = logged.Select(request => RebuildBody(folder, request)).ToList();
+            for (var i = 0; i < logged.Count; i++)
+            {
+                Assert.Equal((logged[i]["bytes"]!.GetValue<int>(), logged[i]["sha256"]!.GetValue<string>()), (rebuilt[i].Length, Sha256(rebuilt[i])));
+            }
+            var wire = engine.Requests.Where(r => r.Method != "GET" && r.Path.Contains(session)).Select(r => (r.Method, r.Path, r.BodySha256)).ToArray();
+            Assert.Equal(wire, logged.Skip(1).Select((request, i) => (request["method"]!.GetValue<string>(), request["path"]!.GetValue<string>(), Sha256(rebuilt[i + 1]))));
+            Assert.Contains(engine.Requests, r => r.Path == "/v1/sessions" && r.BodySha256 == Sha256(rebuilt[0]));
+        }
+        _output.WriteLine("turns in the episode: " + string.Join(", ", turnsOf.Select(t => $"{t.Key} {t.Value.Count}")));
+
+        // The world model: a turn for every changed frame, each with the verdict of its check and what the run made of it.
+        var world = turnsOf["world"];
+        Assert.True(world.Count >= 15, $"{world.Count} world turns");
+        Assert.Equal(("unclear", false), (world[0]["check"]!.GetValue<string>(), world[0]["miss"]!.GetValue<bool>()));
+        Assert.All(world.Skip(1), w => Assert.Equal(("published", "confirmed", false), (w["result"]!.GetValue<string>(), w["check"]!.GetValue<string>(), w["miss"]!.GetValue<bool>())));
+        Assert.All(scratch.Tier("world"), w => Assert.Contains(w["check"]!.GetValue<string>(), new[] { "unclear", "confirmed" }));
+
+        // The orientation tier: every pass with its montage, one picture of the frame's size, on disk as it was sent.
+        var orientation = turnsOf["orientation"];
+        Assert.Equal(3, orientation.Count);
+        Assert.Equal(orientation.Count, Volatile.Read(ref passPictures));
+        var montages = episode.Where(r => r["kind"]!.GetValue<string>() == "montage").ToList();
+        Assert.Equal(orientation.Count, montages.Count);
+        for (var i = 0; i < orientation.Count; i++)
+        {
+            var file = $"m-{i + 1:D6}.jpg";
+            Assert.Equal((file, file), (orientation[i]["montage"]!.GetValue<string>(), montages[i]["file"]!.GetValue<string>()));
+            var bytes = File.ReadAllBytes(Path.Combine(folder, file));
+            Assert.Equal(montages[i]["bytes"]!.GetValue<int>(), bytes.Length);
+            using var picture = new System.Drawing.Bitmap(new MemoryStream(bytes));
+            Assert.Equal((448, 256), (picture.Width, picture.Height));
+            var shown = montages[i]["frames"]!.AsArray().Select(f => f!.GetValue<long>()).ToArray();
+            Assert.InRange(shown.Length, 2, 8);
+            Assert.Equal(shown.OrderBy(f => f), shown);
+            Assert.Contains("\\npictures: " + shown.Length + ", taken at ", Encoding.UTF8.GetString(RebuildBody(folder, orientation[i]["request"]!)));
+        }
+        _output.WriteLine("montages: " + string.Join("; ", montages.Select(m => $"{m["frames"]!.AsArray().Count} frames, {m["bytes"]} bytes, {m["compose_ms"]} ms")));
+
+        // The persona: stimulated by the hit, then by the player; the run applied both impulses.
+        var persona = turnsOf["impulse"];
+        Assert.Equal(new[] { ("salient_event", "focus: the zombie"), ("say", "goal: open the door (persistent)") },
+            persona.Select(p => (p["stimulus"]!.GetValue<string>(), p["applied"]!.GetValue<string>())));
+        var said = Assert.Single(episode, r => r["kind"]!.GetValue<string>() == "say");
+        Assert.Equal(("Open the door instead.", "cli", "The door, then."), (said["text"]!.GetValue<string>(), said["source"]!.GetValue<string>(), said["speech"]!.GetValue<string>()));
+
+        // The policy was told each of these once: the hit that began the burst, what to look at, and the new goal.
+        var lines = policyTexts.SelectMany(text => text.Split('\n')).ToList();
+        Assert.Single(lines, line => line == "alert: damage: a zombie hits the player");
+        Assert.Single(lines, line => line == "focus: the zombie");
+        Assert.Single(lines, line => line == "new goal: open the door");
+        Assert.Contains(lines, line => line.StartsWith("world-state (age ", StringComparison.Ordinal));
+
+        // run.jsonl: the burst, and the governor's polls, which found nobody else on the engine.
+        var burst = Assert.Single(scratch.Tier("burst"));
+        Assert.Equal((10, "damage: a zombie hits the player"), (burst["ticks"]!.GetValue<int>(), burst["events"]!.GetValue<string>()));
+        var polls = scratch.Tier("governor");
+        Assert.True(polls.Count >= 1);
+        Assert.All(polls, p => Assert.Equal(("ok", 0, false), (p["outcome"]!.GetValue<string>(), p["others"]!.GetValue<int>(), p["slowed"]!.GetValue<bool>())));
+        _output.WriteLine("governor polls (running/own/others): " + string.Join(" ", polls.Select(p => $"{p["running"]}/{p["own"]}/{p["others"]}")));
+        var run = scratch.Lines("run.jsonl");
+        var started = run.Single(l => l["event"]?.GetValue<string>() == "game_run_start")["details"]!;
+        Assert.Equal((true, true, true, true, 10, true), (started["world_model"]!.GetValue<bool>(), started["orientation"]!.GetValue<bool>(), started["persona"]!.GetValue<bool>(),
+            started["montage"]!.GetValue<bool>(), started["burst_ticks"]!.GetValue<int>(), started["governor"]!.GetValue<bool>()));
+        Assert.DoesNotContain(run, l => l["event"]?.GetValue<string>() == "game_run_governor");
+        // The final status: the run at its own rate, one burst, no prediction miss.
+        var summary = JsonNode.Parse(File.ReadAllText(Path.Combine(folder, "summary.json")))!;
+        Assert.Equal((500, 1, 0, false), (summary["frame_interval_ms"]!.GetValue<int>(), summary["bursts"]!.GetValue<int>(), summary["world"]!["prediction_misses"]!.GetValue<int>(),
+            summary["governor"]!["slowed"]!.GetValue<bool>()));
+        Assert.DoesNotContain("\"tier\"", scratch.AuditText());
+
+        // M10_KEEP_ALL_EPISODE=<folder> keeps this run's folder for the replay harness.
+        if (Environment.GetEnvironmentVariable("M10_KEEP_ALL_EPISODE") is { Length: > 0 } keep)
+        {
+            Directory.CreateDirectory(keep);
+            foreach (var file in Directory.GetFiles(folder)) File.Copy(file, Path.Combine(keep, Path.GetFileName(file)), overwrite: true);
+            _output.WriteLine($"episode kept in {keep}");
+        }
+    }
+
+    [DllImport("user32.dll")] private static extern bool IsWindow(IntPtr hwnd);
+
+    [Fact]
+    public async Task WhatATestStarts_EndsWithTheTest_AlsoWhenItFailsOrTheTestHostDies()
+    {
+        using var engine = new ScriptedEngine();
+        using var scratch = new Scratch(engine.Url);
+        int[] Games() => Process.GetProcessesByName("GameTestApp").Select(p => { using (p) return p.Id; }).ToArray();
+        var before = Games();
+
+        // A game that fails the check after its start is ended there: the test that asked for it never holds it.
+        var failed = await Assert.ThrowsAnyAsync<Xunit.Sdk.XunitException>(() => GameAsync(400, new[] { "--freeze-after", "4" }));
+        Assert.Contains("The game drew no frames.", failed.Message);
+        Assert.Empty(Games().Except(before));
+
+        // A game and a driver the tests start are in the test host's job: when the host ends, however it ends, Windows ends them.
+        using var game = await GameAsync();
+        using var driver = new Driver($"--config \"{scratch.Config}\"");
+        await driver.RpcAsync("initialize", new { protocolVersion = "2024-11-05", capabilities = new { }, clientInfo = new { name = "m10", version = "1" } });
+        Assert.True(TestChildren.Owns(game.Process), "the game is not in the test host's job");
+        Assert.True(TestChildren.Owns(driver.Process), "the driver is not in the test host's job");
+        // So are the two test apps the collection's fixture starts for every run of these tests.
+        Assert.True(_fixture.OwnsItsTestApps, "the fixture's test apps are not in the test host's job");
+
+        // What the end of the test host does to them, shown on a job of the same limits that this test may close: the game
+        // and the driver are gone, and so is the game's window. (The job nests in the test host's.)
+        using var extra = await GameAsync();
+        using var second = new Driver($"--config \"{scratch.Config}\"");
+        await second.RpcAsync("initialize", new { protocolVersion = "2024-11-05", capabilities = new { }, clientInfo = new { name = "m10", version = "1" } });
+        var window = extra.Hwnd;
+        Assert.True(IsWindow(window));
+        using (var job = new TestJobObject(TestChildren.Limits))
+        {
+            job.Assign(extra.Process);
+            job.Assign(second.Process);
+            job.Close();
+        }
+        Assert.True(extra.Process.WaitForExit(5000), "the game outlived its job");
+        Assert.True(second.Process.WaitForExit(5000), "the driver outlived its job");
+        Assert.False(IsWindow(window), "the game's window outlived its job");
+        // The first two are untouched by that, and end with this test's own disposal.
+        Assert.False(game.Process.HasExited || driver.Process.HasExited);
     }
 
     [Fact]

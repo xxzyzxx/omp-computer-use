@@ -45,12 +45,14 @@ public static class OrientationPrompt
 
     /// <summary>
     /// <paramref name="persona"/>: the run has a persona tier, so a pass may be told of a momentary goal; the prompt says what
-    /// that line is. Without the tier the prompt is the same text as before the tier existed.
+    /// that line is. <paramref name="montage"/>: a pass is shown the montage, and the prompt says what the picture is.
+    /// Without either the prompt is the same text as before they existed.
     /// </summary>
-    public static string System(string? brief, bool persona = false)
+    public static string System(string? brief, bool persona = false, bool montage = false)
     {
         var b = new StringBuilder();
-        b.Append("You keep the long view for a character that plays a video game: its memory, and whether its goal still fits. A fast loop plays and a watcher reports what happens; you see no pictures. ");
+        b.Append("You keep the long view for a character that plays a video game: its memory, and whether its goal still fits. A fast loop plays and a watcher reports what happens; ");
+        b.Append(montage ? "you see the game only as the one picture a turn may carry. " : "you see no pictures. ");
         b.Append("Each user turn gives the standing goal, your summary so far and the watcher's events since your last pass. Answer with one JSON object:\n");
         b.Append("- summary_update: the whole summary written again with what matters of the new events, at most six sentences: where the character is, what it has, what it learned, what went wrong.\n");
         b.Append("- goal_status: ").Append(string.Join(", ", GoalStatuses)).Append(". stalled: nothing moved toward the goal since your last pass.\n");
@@ -61,6 +63,11 @@ public static class OrientationPrompt
             b.Append("A line \"momentary goal by the persona\" names what the character does first for now, on the player's word or its own impulse. ");
             b.Append("After your pass the standing goal counts again, unless you make the momentary goal the new_long_goal. ");
             b.Append("The persona candidates are what the character was asked to remember: take them into the summary.\n");
+        }
+        if (montage)
+        {
+            b.Append("The picture is a grid of up to eight frames of the game, oldest first from left to right and top to bottom, each with the second of the run it was taken at written under it: the last minutes at a glance. ");
+            b.Append("The line \"pictures\" gives the same times; the events' times are on the same clock.\n");
         }
         b.Append("Write the JSON on one line, without line breaks or indentation.");
         if (!string.IsNullOrWhiteSpace(brief)) b.Append("\nThe game: ").Append(brief.Trim());
@@ -83,7 +90,9 @@ public sealed record OrientationState(int Pass, string Trigger, string Summary, 
 /// folder. A pass started by stillness is skipped when the world model has reported nothing since the last pass: there is
 /// nothing to consolidate. The session is cut back at an eighth of the context budget and gets its last
 /// <see cref="KeepTurns"/> exchanges again; a session the engine lost is created again with its last reply as the opening
-/// exchange (the summary travels in every turn's text anyway).
+/// exchange (the summary travels in every turn's text anyway). With <c>montageOn</c> every pass carries one picture, the
+/// montage the supervisor composes from the ring when the pass begins (<see cref="Montage"/>); a pass for which none could
+/// be composed is text only.
 /// </summary>
 public sealed class OrientationTier
 {
@@ -109,6 +118,7 @@ public sealed class OrientationTier
     private readonly Func<GoalView> _goal;
     private readonly Func<GoalView, string?, GoalSettled> _settle;
     private readonly Func<bool> _running;
+    private readonly Func<MontagePicture?>? _montage;
     private readonly int _keepAliveMs;
     private readonly int _triggerGapMs;
     private readonly TierSession _session;
@@ -125,12 +135,15 @@ public sealed class OrientationTier
     /// <paramref name="goal"/> reads the run's goal when a pass begins; <paramref name="settle"/> is the supervisor: it is
     /// given the goal the pass read and the new long goal the pass named (null: none) and says what the run did.
     /// <paramref name="persona"/>: the run's persona tier, whose notes are a pass's memory candidates; null without one.
+    /// <paramref name="montage"/>: the supervisor's composer of a pass's picture (null: passes are text only); it returns
+    /// null when there is nothing to show.
     /// </summary>
     public OrientationTier(GameDriverConfig config, string? brief, IEngine engine, WorldModelTier? world, EpisodeLog? episode, IRunRecorder recorder,
         TimeProvider time, Func<double> runMs, Func<GoalView> goal, Func<GoalView, string?, GoalSettled> settle, Func<bool> running, int keepAliveMs, int triggerGapMs,
-        PersonaTier? persona = null)
+        PersonaTier? persona = null, Func<MontagePicture?>? montage = null)
     {
         _persona = persona;
+        _montage = montage;
         _triggerGapMs = triggerGapMs;
         _c = config;
         _world = world;
@@ -145,7 +158,7 @@ public sealed class OrientationTier
         {
             Tier = EpisodeTiers.Orientation,
             Kind = EpisodeKinds.Orientation,
-            SystemPrompt = OrientationPrompt.System(brief, persona != null),
+            SystemPrompt = OrientationPrompt.System(brief, persona != null, montage != null),
             ResponseFormat = OrientationPrompt.ResponseFormat,
             MaxTokens = OrientationPrompt.MaxTokens,
             Temperature = OrientationPrompt.Temperature,
@@ -255,8 +268,10 @@ public sealed class OrientationTier
                 }
                 lastPass = _time.GetTimestamp();
                 passedAt = lastPass;
-                var turn = await PassAsync(trigger, events, candidates, stop);
-                if (turn.Lost) turn = await PassAsync(trigger, events, candidates, stop);
+                // One montage per pass, composed once: a pass that is sent again to a new session shows the same picture.
+                var montage = _montage?.Invoke();
+                var turn = await PassAsync(trigger, events, candidates, montage, stop);
+                if (turn.Lost) turn = await PassAsync(trigger, events, candidates, montage, stop);
                 if (turn.Dead) return;
                 // The events and the candidates of a pass that got no answer are told again in the next one.
                 if (turn.Ok) (_cursor, _noted) = (cursor, noted);
@@ -272,11 +287,13 @@ public sealed class OrientationTier
         }
     }
 
-    private async Task<TierTurn> PassAsync(string trigger, IReadOnlyList<WorldEvent> events, IReadOnlyList<string> candidates, CancellationToken stop)
+    private async Task<TierTurn> PassAsync(string trigger, IReadOnlyList<WorldEvent> events, IReadOnlyList<string> candidates, MontagePicture? montage,
+        CancellationToken stop)
     {
         var goal = _goal();
-        var text = Input(goal.Standing, _summary, events, _world?.Latest, _runMs() / 1000, goal.Momentary ? goal.Goal : null, candidates);
-        var turn = await _session.TurnAsync(Array.Empty<FrameEntry>(), text, Opening, trigger, reply => Apply(trigger, goal, reply), stop);
+        var text = Input(goal.Standing, _summary, events, _world?.Latest, _runMs() / 1000, goal.Momentary ? goal.Goal : null, candidates, montage?.TimesS);
+        var pictures = montage == null ? Array.Empty<FrameEntry>() : new[] { montage.Picture };
+        var turn = await _session.TurnAsync(pictures, text, Opening, trigger, reply => new TierNote(Apply(trigger, goal, reply)), stop);
         var number = Interlocked.Increment(ref _passes);
         if (!turn.Ok) Interlocked.Increment(ref _failures);
         _recorder.Tier(EpisodeTiers.Orientation, new
@@ -287,6 +304,7 @@ public sealed class OrientationTier
             outcome = turn.Outcome,
             events = events.Count,
             candidates = candidates.Count,
+            montage = montage == null ? null : new { file = montage.Picture.File, frames = montage.Frames, bytes = montage.Picture.Encoded.Length, compose_ms = Math.Round(montage.ComposeMs, 2) },
             goal_status = turn.Ok ? Latest?.GoalStatus : null,
             new_goal = turn.Ok ? Latest?.NewGoal : null,
             ms = new { total = Math.Round(turn.TotalMs, 2), first_token = Math.Round(turn.FirstTokenMs, 2), decode = Math.Round(turn.DecodeMs, 2) },
@@ -300,10 +318,11 @@ public sealed class OrientationTier
     /// A pass's text: the standing goal (and the persona's momentary goal while one is in flight), the summary so far, the
     /// world model's events since the last pass (the newest <see cref="DigestEvents"/>, with their time in the run; salient
     /// ones marked) and its latest state, and the persona's memory candidates since the last pass (what its note impulses
-    /// asked the character to remember).
+    /// asked the character to remember). A pass with a montage ends with a <c>pictures</c> line: when the frames of its
+    /// grid were taken, in seconds of the run, in the grid's order.
     /// </summary>
     internal static string Input(string goal, string summary, IReadOnlyList<WorldEvent> events, WorldState? latest, double runSeconds, string? momentary = null,
-        IReadOnlyList<string>? candidates = null)
+        IReadOnlyList<string>? candidates = null, IReadOnlyList<double>? pictures = null)
     {
         var b = new StringBuilder();
         b.Append("goal: ").Append(goal).Append('\n');
@@ -332,6 +351,11 @@ public sealed class OrientationTier
         {
             b.Append("persona candidates: ").Append(candidates.Count);
             foreach (var candidate in candidates) b.Append("\n- ").Append(candidate);
+        }
+        if (pictures is { Count: > 0 })
+        {
+            b.Append("\npictures: ").Append(pictures.Count).Append(", taken at ")
+                .Append(string.Join(", ", pictures.Select(t => Math.Max(0, t).ToString("0", CultureInfo.InvariantCulture)))).Append(" s");
         }
         return b.ToString();
     }
