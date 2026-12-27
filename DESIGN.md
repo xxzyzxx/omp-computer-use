@@ -1013,7 +1013,9 @@ standing goal counts again and the policy is told so (`game_run_goal` with
 `reason: momentary_over`), unless the pass names a new long goal, which may be the momentary
 goal itself, made the standing one. A run without an orientation tier never ends a momentary
 goal by itself. A goal that changes before the policy's first turn is simply the goal that
-turn starts with.
+turn starts with. The run counts the goal's settings and remembers which one the policy was
+told, so a goal that a tier sets while the turn telling the goal before it is in flight is told
+by the next turn (a flag cleared by that turn's answer would lose it).
 
 `game_say` waits for the persona's reply for `personaMinIntervalMs` plus `turnTimeoutMs` (the
 longest a held stimulus and one whole turn take) and answers `speech`, `impulse`, `applied` and

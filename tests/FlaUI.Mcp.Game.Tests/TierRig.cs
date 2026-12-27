@@ -81,6 +81,9 @@ internal sealed class TierRig : IAsyncDisposable
     public Func<ScriptedTurn, int, ScriptedReply> Orientation = (_, n) => new ScriptedReply(OrientationJson($"summary {n}", "on_track"));
     public Func<ScriptedTurn, int, ScriptedReply> Persona = (_, n) => new ScriptedReply(PersonaJson($"speech {n}"));
     public Func<ScriptedTurn, string> Policy = _ => "w";
+
+    /// <summary>How long a policy turn is in flight at the engine before its line comes.</summary>
+    public volatile int PolicyDelayMs = 5;
     public EpisodeLog? Episode;
     public GameRun? Run;
 
@@ -127,7 +130,7 @@ internal sealed class TierRig : IAsyncDisposable
             default:
                 if (!turn.HasImage) return new ScriptedReply("ok");
                 lock (_policy) _policy.Add(turn);
-                return new ScriptedReply(Policy(turn), DelayMs: 5);
+                return new ScriptedReply(Policy(turn), DelayMs: PolicyDelayMs);
         }
     }
 

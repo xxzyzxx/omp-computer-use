@@ -114,7 +114,13 @@ public sealed class GameRun
     /// </summary>
     private string _goal, _standingGoal;
     private bool _momentary;
-    private bool _goalChanged;
+
+    /// <summary>
+    /// How often the goal the policy pursues was set, and the count of the setting the policy was last told. Counts, not a
+    /// flag: a goal set while the turn that tells the goal before it is in flight must not be marked as told by that turn's
+    /// answer. Under <see cref="_lock"/>.
+    /// </summary>
+    private int _goalVersion, _goalTold;
 
     /// <summary>What the persona wants looked at: a <c>focus:</c> line of the next policy turn. Under <see cref="_lock"/>.</summary>
     private string? _focus;
@@ -477,7 +483,7 @@ public sealed class GameRun
     private void AssignGoal(string goal)
     {
         _goal = goal;
-        _goalChanged = true;
+        _goalVersion++;
         Changed();
     }
 
@@ -1077,7 +1083,7 @@ public sealed class GameRun
         bool news;
         lock (_lock)
         {
-            news = _goalChanged || _focus != null;
+            news = _goalVersion != _goalTold || _focus != null;
         }
         // A world state the policy has not been told that carries a salient event is news too: the watcher saw what the
         // change gate did not (the gate looks at the whole picture; a heart less is a few pixels).
@@ -1104,7 +1110,7 @@ public sealed class GameRun
         _idling = false;
         var segmentStart = _segmentPending;
         string text;
-        bool goalSent;
+        int goalSent;
         int worldSent;
         string? focusSent;
         lock (_lock)
@@ -1134,14 +1140,11 @@ public sealed class GameRun
         _messages = turn.SessionMessages ?? countBefore + 2;
         _pendingNote = null;
         _worldTold = worldSent;
-        if (goalSent || focusSent != null)
+        lock (_lock)
         {
-            lock (_lock)
-            {
-                if (goalSent) _goalChanged = false;
-                // A focus the persona named while this turn was in flight is told by the next one.
-                if (focusSent != null && ReferenceEquals(_focus, focusSent)) _focus = null;
-            }
+            // What this turn told, and no more: a goal set or a focus named while it was in flight is told by the next one.
+            if (goalSent > _goalTold) _goalTold = goalSent;
+            if (focusSent != null && ReferenceEquals(_focus, focusSent)) _focus = null;
         }
         if (segmentStart)
         {
@@ -1284,14 +1287,16 @@ public sealed class GameRun
     /// empty when there is none of these. The state's line shows its age, the seconds since it was published: the policy
     /// reads what the world tier last said and never waits for it.
     /// </summary>
-    private string ComposeText(bool segmentStart, out bool goalSent, out int worldSent, out string? focusSent)
+    private string ComposeText(bool segmentStart, out int goalSent, out int worldSent, out string? focusSent)
     {
-        goalSent = segmentStart || _goalChanged;
+        // The goal's count this text tells: the carry-over of a segment start names the goal as it is, as a new goal does.
+        var goalNew = _goalVersion != _goalTold;
+        goalSent = segmentStart || goalNew ? _goalVersion : _goalTold;
         worldSent = _worldTold;
         focusSent = _focus;
         var parts = new List<string>(5);
         if (segmentStart) parts.Add(_memory.CarryOver(_goal, _time.GetElapsedTime(_startedAt).TotalSeconds, _steps));
-        else if (_goalChanged) parts.Add("new goal: " + _goal);
+        else if (goalNew) parts.Add("new goal: " + _goal);
         // What the persona wants looked at, told once.
         if (_focus != null) parts.Add("focus: " + _focus);
         if (_world?.Latest is { } world && (segmentStart || world.Turn != _worldTold))

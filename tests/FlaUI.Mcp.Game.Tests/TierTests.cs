@@ -696,6 +696,27 @@ public class TierTests
         Assert.Equal("idle", Assert.Single(rig.Log.Tiers("orientation"))["trigger"]!.GetValue<string>());
     }
 
+    [Fact]
+    public async Task Run_AGoalSetWhileTheTurnThatTellsTheGoalBeforeItIsInFlight_IsToldByTheNextTurn()
+    {
+        await using var rig = new Rig();
+        // A policy turn is in flight for 150 ms: long enough for a second goal to arrive while the first is being told.
+        rig.PolicyDelayMs = 150;
+        var run = rig.Start(world: false);
+        await Until(() => rig.PolicyTurns().Length >= 2, what: "the policy under way");
+        int Told(string goal) => rig.PolicyLines().Count(lines => lines.Contains("new goal: " + goal));
+
+        run.SetGoal("open the chest");
+        await Until(() => Told("open the chest") == 1, what: "the turn that tells the first goal, at the engine");
+        // The tiers set goals at any moment; this one lands before the reply to that turn.
+        run.SetGoal("fight the zombie");
+        await Until(() => Told("fight the zombie") == 1, what: "the second goal told by the turn after");
+        await Until(() => rig.PolicyTurns().Length >= rig.PolicyLines().ToList().FindIndex(lines => lines.Contains("new goal: fight the zombie")) + 3, what: "two more turns");
+        await rig.StopAsync();
+        // Each goal was told once, in order, and the goal is the last one set.
+        Assert.Equal((1, 1, "fight the zombie"), (Told("open the chest"), Told("fight the zombie"), run.Status().Goal));
+    }
+
     // ---- the three sessions of a run ----
 
     [Fact]
