@@ -223,6 +223,8 @@ public sealed class RunController : IAsyncDisposable
                 var engine = new SessionEngine(engineUrl, key);
                 var worldEngine = config.WorldModelOn ? new SessionEngine(engineUrl, key) : null;
                 var orientationEngine = config.OrientationOn ? new SessionEngine(engineUrl, key) : null;
+                // The persona's client opens no connection before its first stimulus.
+                var personaEngine = config.PersonaOn ? new SessionEngine(engineUrl, key) : null;
                 var grabber = new WindowFrameGrabber(profile, _host.Frames, window, config.FrameFormat, config.FrameQuality ?? _host.Config.JpegQuality);
                 var run = new GameRun(new RunSettings
                 {
@@ -245,9 +247,10 @@ public sealed class RunController : IAsyncDisposable
                     Recorder = recorder,
                     Episode = episode,
                     WorldEngine = worldEngine,
-                    OrientationEngine = orientationEngine
+                    OrientationEngine = orientationEngine,
+                    PersonaEngine = personaEngine
                 });
-                var engines = new IAsyncDisposable?[] { engine, worldEngine, orientationEngine }.Where(e => e != null).Select(e => e!).ToArray();
+                var engines = new IAsyncDisposable?[] { engine, worldEngine, orientationEngine, personaEngine }.Where(e => e != null).Select(e => e!).ToArray();
                 (_run, _recorder, _episode, _runLock, _engines, _grabber, _window, _profile) = (run, recorder, episode, runLock, engines, grabber, window, profile);
                 run.Start();
                 _ = run.Completion.ContinueWith(_ => Finished(run), TaskScheduler.Default);
@@ -311,6 +314,29 @@ public sealed class RunController : IAsyncDisposable
         }
         run.SetGoal(goal.Trim());
         return run.Status();
+    }
+
+    /// <summary>
+    /// game_say (and <c>say</c> on the command line): a line of the player for the run's persona. Waits for the persona's
+    /// reply for the time a held stimulus and one whole turn may take; a reply that takes longer is answered as queued.
+    /// Refusals: bad_request (no text), no_run, persona_off, persona_failed (the turn that carried the line failed).
+    /// </summary>
+    public async Task<PersonaSayResult> SayAsync(string? text, string source)
+    {
+        if (string.IsNullOrWhiteSpace(text)) throw new ToolException("bad_request", "game_say needs text.", "Pass text: what the player says to the character.");
+        var run = Current;
+        if (run == null || run.State == RunState.Stopped)
+        {
+            throw new ToolException("no_run", "No run is going.", "Start one with game_start.");
+        }
+        var driver = _host.Driver;
+        var result = await run.SayAsync(text, source, TimeSpan.FromMilliseconds(driver.PersonaMinIntervalMs + driver.TurnTimeoutMs))
+            ?? throw new ToolException("persona_off", "This run has no persona tier.", "Set gameDriver.personaOn to true in config.json and start the run again.");
+        if (result.Error != null)
+        {
+            throw new ToolException("persona_failed", $"The persona's turn failed ({result.Error}).", "Call game_status for the run's state, then say it again.");
+        }
+        return result;
     }
 
     /// <summary>game_stop: stops the run and waits for its end (the turn in flight, then the session's deletion), bounded.</summary>

@@ -156,12 +156,11 @@ public sealed class TierSession
             catch (EngineException ex)
             {
                 var failure = "engine:" + GameRun.Name(ex.Failure);
-                _episode?.Exchange(Record(EpisodeOps.Turn, session.Id) with
+                _episode?.Exchange(Started(Record(EpisodeOps.Turn, session.Id), trigger) with
                 {
                     Request = _engine.LastSent,
                     Frames = frames.Count > 0 ? frames : null,
                     BodyFrames = bodyFrames,
-                    Trigger = trigger,
                     Error = failure
                 });
                 if (ex.Failure == EngineFailure.TooLarge && prior != null)
@@ -182,12 +181,11 @@ public sealed class TierSession
                 Decode: result.FirstToken == 0 ? 0 : Ms(result.FirstToken, result.Finished));
             var sent = _engine.LastSent;
             var applied = reply != null ? apply?.Invoke(reply) : null;
-            _episode?.Exchange(Record(EpisodeOps.Turn, session.Id) with
+            _episode?.Exchange(Started(Record(EpisodeOps.Turn, session.Id), trigger) with
             {
                 Request = sent,
                 Frames = frames.Count > 0 ? frames : null,
                 BodyFrames = bodyFrames,
-                Trigger = trigger,
                 Reply = reply,
                 ReplyText = reply == null ? result.Text : null,
                 Finish = result.FinishReason,
@@ -308,6 +306,10 @@ public sealed class TierSession
     }
 
     private EpisodeExchange Record(string op, string sessionId) => new() { Kind = _s.Kind, Tier = _s.Tier, Op = op, Session = sessionId };
+
+    /// <summary>What started a turn, in the field the tier's records have for it: the persona's <c>stimulus</c>, the others' <c>trigger</c>.</summary>
+    private EpisodeExchange Started(EpisodeExchange record, string? by)
+        => _s.Kind == EpisodeKinds.Impulse ? record with { Stimulus = by } : record with { Trigger = by };
 
     /// <summary>The reply as a JSON object, or null when it is not one.</summary>
     private static JsonObject? Parse(string text)

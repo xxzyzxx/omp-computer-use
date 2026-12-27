@@ -43,7 +43,11 @@ public static class OrientationPrompt
     /// <summary>The user text of the exchange a new session opens with when a pass has been answered; its answer is that reply.</summary>
     public const string OpeningText = "Your last pass?";
 
-    public static string System(string? brief)
+    /// <summary>
+    /// <paramref name="persona"/>: the run has a persona tier, so a pass may be told of a momentary goal; the prompt says what
+    /// that line is. Without the tier the prompt is the same text as before the tier existed.
+    /// </summary>
+    public static string System(string? brief, bool persona = false)
     {
         var b = new StringBuilder();
         b.Append("You keep the long view for a character that plays a video game: its memory, and whether its goal still fits. A fast loop plays and a watcher reports what happens; you see no pictures. ");
@@ -52,6 +56,12 @@ public static class OrientationPrompt
         b.Append("- goal_status: ").Append(string.Join(", ", GoalStatuses)).Append(". stalled: nothing moved toward the goal since your last pass.\n");
         b.Append("- new_long_goal: only when the standing goal should be replaced (it is done, or it cannot be reached): the new goal in one or two sentences. Leave it out otherwise.\n");
         b.Append("- plan_note: optional, one sentence of advice for the next minute.\n");
+        if (persona)
+        {
+            b.Append("A line \"momentary goal by the persona\" names what the character does first for now, on the player's word or its own impulse. ");
+            b.Append("After your pass the standing goal counts again, unless you make the momentary goal the new_long_goal. ");
+            b.Append("The persona candidates are what the character was asked to remember: take them into the summary.\n");
+        }
         b.Append("Write the JSON on one line, without line breaks or indentation.");
         if (!string.IsNullOrWhiteSpace(brief)) b.Append("\nThe game: ").Append(brief.Trim());
         return b.ToString();
@@ -67,7 +77,9 @@ public sealed record OrientationState(int Pass, string Trigger, string Summary, 
 /// running state: the "sleep" in which a mind consolidates), reads the world model's events since its last pass, its own
 /// summary so far and the standing goal, and answers with the summary rewritten, the goal's status and, when the goal should
 /// change, a new one. A new goal goes through the run's own goal path, so the policy tier is told "new goal: ..." on its
-/// next step, exactly as after <c>game_goal</c>. Every answered pass is written to <c>long-term-summary.json</c> in the run
+/// next step, exactly as after <c>game_goal</c>. A pass also ends a momentary goal of the persona: it is told of it, and
+/// after the pass the standing goal counts again, the one it was or the new one the pass names (which may be the momentary
+/// goal itself, made the standing one). Every answered pass is written to <c>long-term-summary.json</c> in the run
 /// folder. A pass started by stillness is skipped when the world model has reported nothing since the last pass: there is
 /// nothing to consolidate. The session is cut back at an eighth of the context budget and gets its last
 /// <see cref="KeepTurns"/> exchanges again; a session the engine lost is created again with its last reply as the opening
@@ -90,11 +102,12 @@ public sealed class OrientationTier
 
     private readonly GameDriverConfig _c;
     private readonly WorldModelTier? _world;
+    private readonly PersonaTier? _persona;
     private readonly IRunRecorder _recorder;
     private readonly TimeProvider _time;
     private readonly Func<double> _runMs;
-    private readonly Func<string> _goal;
-    private readonly Func<string, string, bool> _replaceGoal;
+    private readonly Func<GoalView> _goal;
+    private readonly Func<GoalView, string?, GoalSettled> _settle;
     private readonly Func<bool> _running;
     private readonly int _keepAliveMs;
     private readonly int _triggerGapMs;
@@ -105,12 +118,19 @@ public sealed class OrientationTier
     private OrientationState? _latest;
     private string _summary = "";
     private string? _lastReply;
-    private int _cursor, _passes, _failures;
+    private int _cursor, _noted, _passes, _failures;
     private Task _loop = Task.CompletedTask;
 
+    /// <summary>
+    /// <paramref name="goal"/> reads the run's goal when a pass begins; <paramref name="settle"/> is the supervisor: it is
+    /// given the goal the pass read and the new long goal the pass named (null: none) and says what the run did.
+    /// <paramref name="persona"/>: the run's persona tier, whose notes are a pass's memory candidates; null without one.
+    /// </summary>
     public OrientationTier(GameDriverConfig config, string? brief, IEngine engine, WorldModelTier? world, EpisodeLog? episode, IRunRecorder recorder,
-        TimeProvider time, Func<double> runMs, Func<string> goal, Func<string, string, bool> replaceGoal, Func<bool> running, int keepAliveMs, int triggerGapMs)
+        TimeProvider time, Func<double> runMs, Func<GoalView> goal, Func<GoalView, string?, GoalSettled> settle, Func<bool> running, int keepAliveMs, int triggerGapMs,
+        PersonaTier? persona = null)
     {
+        _persona = persona;
         _triggerGapMs = triggerGapMs;
         _c = config;
         _world = world;
@@ -118,14 +138,14 @@ public sealed class OrientationTier
         _time = time;
         _runMs = runMs;
         _goal = goal;
-        _replaceGoal = replaceGoal;
+        _settle = settle;
         _running = running;
         _keepAliveMs = keepAliveMs;
         _session = new TierSession(new TierSettings
         {
             Tier = EpisodeTiers.Orientation,
             Kind = EpisodeKinds.Orientation,
-            SystemPrompt = OrientationPrompt.System(brief),
+            SystemPrompt = OrientationPrompt.System(brief, persona != null),
             ResponseFormat = OrientationPrompt.ResponseFormat,
             MaxTokens = OrientationPrompt.MaxTokens,
             Temperature = OrientationPrompt.Temperature,
@@ -224,20 +244,22 @@ public sealed class OrientationTier
                 trigger ??= IntervalTrigger;
                 var cursor = _cursor;
                 var events = _world?.EventsSince(ref cursor) ?? Array.Empty<WorldEvent>();
+                var noted = _noted;
+                var candidates = _persona?.CandidatesSince(ref noted) ?? Array.Empty<string>();
                 // Stillness with nothing new to consolidate is no reason for a pass; the interval's pass comes anyway, unless the
                 // run is paused and nothing was reported: then nothing can have moved, and the interval starts again.
-                if (events.Count == 0 && (trigger != IntervalTrigger || !_running()))
+                if (events.Count == 0 && candidates.Count == 0 && (trigger != IntervalTrigger || !_running()))
                 {
                     if (trigger == IntervalTrigger) lastPass = _time.GetTimestamp();
                     continue;
                 }
                 lastPass = _time.GetTimestamp();
                 passedAt = lastPass;
-                var turn = await PassAsync(trigger, events, stop);
-                if (turn.Lost) turn = await PassAsync(trigger, events, stop);
+                var turn = await PassAsync(trigger, events, candidates, stop);
+                if (turn.Lost) turn = await PassAsync(trigger, events, candidates, stop);
                 if (turn.Dead) return;
-                // The events of a pass that got no answer are told again in the next one.
-                if (turn.Ok) _cursor = cursor;
+                // The events and the candidates of a pass that got no answer are told again in the next one.
+                if (turn.Ok) (_cursor, _noted) = (cursor, noted);
             }
         }
         catch (OperationCanceledException)
@@ -250,11 +272,11 @@ public sealed class OrientationTier
         }
     }
 
-    private async Task<TierTurn> PassAsync(string trigger, IReadOnlyList<WorldEvent> events, CancellationToken stop)
+    private async Task<TierTurn> PassAsync(string trigger, IReadOnlyList<WorldEvent> events, IReadOnlyList<string> candidates, CancellationToken stop)
     {
         var goal = _goal();
-        var turn = await _session.TurnAsync(Array.Empty<FrameEntry>(), Input(goal, _summary, events, _world?.Latest, _runMs() / 1000), Opening, trigger,
-            reply => Apply(trigger, goal, reply), stop);
+        var text = Input(goal.Standing, _summary, events, _world?.Latest, _runMs() / 1000, goal.Momentary ? goal.Goal : null, candidates);
+        var turn = await _session.TurnAsync(Array.Empty<FrameEntry>(), text, Opening, trigger, reply => Apply(trigger, goal, reply), stop);
         var number = Interlocked.Increment(ref _passes);
         if (!turn.Ok) Interlocked.Increment(ref _failures);
         _recorder.Tier(EpisodeTiers.Orientation, new
@@ -264,6 +286,7 @@ public sealed class OrientationTier
             trigger,
             outcome = turn.Outcome,
             events = events.Count,
+            candidates = candidates.Count,
             goal_status = turn.Ok ? Latest?.GoalStatus : null,
             new_goal = turn.Ok ? Latest?.NewGoal : null,
             ms = new { total = Math.Round(turn.TotalMs, 2), first_token = Math.Round(turn.FirstTokenMs, 2), decode = Math.Round(turn.DecodeMs, 2) },
@@ -274,14 +297,17 @@ public sealed class OrientationTier
     }
 
     /// <summary>
-    /// A pass's text: the standing goal, the summary so far, the world model's events since the last pass (the newest
-    /// <see cref="DigestEvents"/>, with their time in the run; salient ones marked) and its latest state, and the persona's
-    /// memory candidates (none until the persona tier exists).
+    /// A pass's text: the standing goal (and the persona's momentary goal while one is in flight), the summary so far, the
+    /// world model's events since the last pass (the newest <see cref="DigestEvents"/>, with their time in the run; salient
+    /// ones marked) and its latest state, and the persona's memory candidates since the last pass (what its note impulses
+    /// asked the character to remember).
     /// </summary>
-    internal static string Input(string goal, string summary, IReadOnlyList<WorldEvent> events, WorldState? latest, double runSeconds)
+    internal static string Input(string goal, string summary, IReadOnlyList<WorldEvent> events, WorldState? latest, double runSeconds, string? momentary = null,
+        IReadOnlyList<string>? candidates = null)
     {
         var b = new StringBuilder();
         b.Append("goal: ").Append(goal).Append('\n');
+        if (momentary != null) b.Append("momentary goal by the persona: ").Append(momentary).Append('\n');
         b.Append("summary so far: ").Append(summary.Length == 0 ? "(none yet)" : summary).Append('\n');
         b.Append(CultureInfo.InvariantCulture, $"running for {runSeconds:0} s. events since the last pass: ");
         if (events.Count == 0)
@@ -298,7 +324,15 @@ public sealed class OrientationTier
             }
         }
         b.Append("latest state: ").Append(latest == null || latest.State.Length == 0 ? "(none)" : latest.State).Append('\n');
-        b.Append("persona candidates: (none)");
+        if (candidates is not { Count: > 0 })
+        {
+            b.Append("persona candidates: (none)");
+        }
+        else
+        {
+            b.Append("persona candidates: ").Append(candidates.Count);
+            foreach (var candidate in candidates) b.Append("\n- ").Append(candidate);
+        }
         return b.ToString();
     }
 
@@ -310,39 +344,30 @@ public sealed class OrientationTier
     public const string GoalEvent = "game_run_goal";
 
     /// <summary>
-    /// A pass was answered: its summary is the summary from now on and goes to disk, and a new goal that differs from the
-    /// standing one goes through the run's goal path, unless the goal was replaced while the pass was in flight (the pass
-    /// answered a goal that no longer stands). Returns what was done with the goal, for the episode record.
+    /// A pass was answered: its summary is the summary from now on and goes to disk, and what it said about the goal goes
+    /// to the run, which settles it (a new long goal becomes the standing goal; a momentary goal of the persona ends),
+    /// unless the goal was replaced while the pass was in flight (the pass answered a goal that no longer stands). Returns
+    /// what was done with the goal, for the episode record.
     /// </summary>
-    private string? Apply(string trigger, string goal, JsonObject reply)
+    private string? Apply(string trigger, GoalView goal, JsonObject reply)
     {
         var summary = Text(reply["summary_update"]) ?? "";
         var status = Text(reply["goal_status"]) ?? "on_track";
         var newGoal = Text(reply["new_long_goal"])?.Trim();
         var note = Text(reply["plan_note"])?.Trim();
-        if (string.IsNullOrEmpty(newGoal) || string.Equals(newGoal, goal, StringComparison.Ordinal)) newGoal = null;
+        if (string.IsNullOrEmpty(newGoal)) newGoal = null;
         if (string.IsNullOrEmpty(note)) note = null;
         if (summary.Length > 0) _summary = summary;
         _lastReply = reply.ToJsonString(McpProtocol.JsonOptions);
-        string? applied = null;
-        if (newGoal != null)
-        {
-            if (_replaceGoal(goal, newGoal))
-            {
-                applied = "goal: " + newGoal;
-            }
-            else
-            {
-                applied = "goal kept: it was replaced during the pass";
-                newGoal = null;
-                goal = _goal();
-            }
-        }
-        var state = new OrientationState(Passes + 1, trigger, _summary, status, newGoal, note, _time.GetTimestamp());
+        var settled = _settle(goal, newGoal);
+        var state = new OrientationState(Passes + 1, trigger, _summary, status, settled.Replaced != null ? settled.Goal : null, note, _time.GetTimestamp());
         lock (_lock) _latest = state;
-        Persist(state, goal);
-        if (newGoal != null) _recorder.Event(GoalEvent, new { by = EpisodeTiers.Orientation, goal = newGoal, was = goal, goal_status = status, trigger });
-        return applied;
+        Persist(state, settled.Goal);
+        if (settled.Replaced != null)
+        {
+            _recorder.Event(GoalEvent, new { by = EpisodeTiers.Orientation, goal = settled.Goal, was = settled.Replaced, goal_status = status, trigger, reason = settled.Reason });
+        }
+        return settled.Applied;
     }
 
     /// <summary>The summary and what the pass said about the goal, as <c>long-term-summary.json</c> in the run folder, replaced whole.</summary>

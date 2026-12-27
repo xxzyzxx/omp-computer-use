@@ -2,6 +2,21 @@ using PlaywrightWindows.Mcp.Core;
 
 namespace PlaywrightWindows.Mcp.Game;
 
+/// <summary>
+/// The run's goal as a slow tier reads it when its turn begins: <see cref="Goal"/> is what the policy pursues now,
+/// <see cref="Standing"/> the long-horizon goal. They differ while a momentary goal of the persona is in flight
+/// (<see cref="Momentary"/>). A tier's answer about the goal is applied only while the view it read still holds.
+/// </summary>
+public sealed record GoalView(string Goal, string Standing, bool Momentary);
+
+/// <summary>
+/// What the run did with an orientation pass's word on the goal: <see cref="Applied"/> for the pass's record (null:
+/// nothing to do), <see cref="Goal"/> the goal the policy pursues afterwards, <see cref="Replaced"/> the goal that counted
+/// before when the pass changed it (null: it did not), <see cref="Reason"/> <c>momentary_over</c> when the change is the
+/// standing goal counting again after a momentary one.
+/// </summary>
+public sealed record GoalSettled(string? Applied, string Goal, string? Replaced, string? Reason);
+
 /// <summary>The run's target window as the loop checks it before every step (S1, S2).</summary>
 public interface IGameWindow
 {

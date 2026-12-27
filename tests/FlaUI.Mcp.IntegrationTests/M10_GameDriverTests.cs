@@ -61,6 +61,7 @@ public class M10_GameDriverTests
             // The two slow tiers have sessions and requests of their own; the tests that count the policy's switch them off.
             if (!gameDriver.ContainsKey("worldModelOn")) gameDriver["worldModelOn"] = false;
             if (!gameDriver.ContainsKey("orientationOn")) gameDriver["orientationOn"] = false;
+            if (!gameDriver.ContainsKey("personaOn")) gameDriver["personaOn"] = false;
             gameDriver["engine"] = new JsonObject { ["url"] = engineUrl, ["model"] = "scripted-model", ["apiKeyEnv"] = "M10_NO_SUCH_VARIABLE" };
             gameDriver["runRoot"] = Path.Combine(Folder, "runs");
             var root = new JsonObject
@@ -316,11 +317,14 @@ public class M10_GameDriverTests
         Assert.Equal("windows-game", init["serverInfo"]!["name"]!.GetValue<string>());
         Assert.InRange(init["instructions"]!.GetValue<string>().Length, 200, 4000);
         var tools = (await driver.RpcAsync("tools/list", null))["tools"]!.AsArray().Select(t => t!["name"]!.GetValue<string>()).OrderBy(n => n).ToArray();
-        Assert.Equal(new[] { "game_goal", "game_start", "game_status", "game_stop" }, tools);
+        Assert.Equal(new[] { "game_goal", "game_say", "game_start", "game_status", "game_stop" }, tools);
 
         var idle = await driver.ToolAsync("game_status", new { });
         Assert.Equal("idle", idle["state"]!.GetValue<string>());
         Assert.Contains("GameTestApp", idle.ToJsonString());
+        // Nobody to speak to before a run.
+        var unheard = await driver.ToolAsync("game_say", new { text = "hello?" });
+        Assert.Equal((false, "no_run"), (unheard["ok"]!.GetValue<bool>(), unheard["code"]!.GetValue<string>()));
 
         var notAGame = await driver.ToolAsync("game_start", new { window = "explorer.exe", goal = "x" });
         Assert.False(notAGame["ok"]?.GetValue<bool>() ?? true, notAGame.ToJsonString());
@@ -336,6 +340,12 @@ public class M10_GameDriverTests
             var (code, output) = await second.ExitAsync(15000);
             Assert.True(code == 11, $"exit {code}: {output}");
         }
+
+        // This run has no persona (the scratch configuration switches it off): game_say says so, and a line without text is refused.
+        var nobody = await driver.ToolAsync("game_say", new { text = "hello?" });
+        Assert.Equal((false, "persona_off"), (nobody["ok"]!.GetValue<bool>(), nobody["code"]!.GetValue<string>()));
+        var wordless = await driver.ToolAsync("game_say", new { });
+        Assert.Equal((false, "bad_request"), (wordless["ok"]!.GetValue<bool>(), wordless["code"]!.GetValue<string>()));
 
         var goal = await driver.ToolAsync("game_goal", new { goal = "open the chest" });
         Assert.Equal("open the chest", goal["goal"]!.GetValue<string>());
@@ -631,6 +641,189 @@ public class M10_GameDriverTests
     }
 
     private static readonly JsonSerializerOptions Relaxed = new() { Encoder = System.Text.Encodings.Web.JavaScriptEncoder.UnsafeRelaxedJsonEscaping };
+
+    private static string PersonaReply(string speech, string kind, string durability = "momentary", string? newGoal = null, string? target = null)
+    {
+        var impulse = new JsonObject { ["kind"] = kind, ["durability"] = durability };
+        if (newGoal != null) impulse["new_goal"] = newGoal;
+        if (target != null) impulse["target"] = target;
+        return new JsonObject { ["speech"] = speech, ["impulse"] = impulse }.ToJsonString(Relaxed);
+    }
+
+    [Fact]
+    public async Task SayOnTheCommandLine_ReachesThePersona_WhoseImpulseTheRunApplies_AndTheEpisodeHoldsTheTurn()
+    {
+        using var engine = new ScriptedEngine();
+        var told = false;
+        var policyTurns = 0;
+        string? heard = null;
+        engine.OnTurn = turn =>
+        {
+            if (turn.Schema == "persona")
+            {
+                Volatile.Write(ref heard, turn.Text);
+                return new ScriptedReply(PersonaReply("On it. The door, then.", "goal_change", "persistent", newGoal: "open the door"), DelayMs: 60);
+            }
+            if (!turn.HasImage) return new ScriptedReply("ok");
+            Interlocked.Increment(ref policyTurns);
+            if (turn.Text != null && turn.Text.Contains("new goal: open the door")) Volatile.Write(ref told, true);
+            // The policy walks until it is told the persona's goal, then says it is done.
+            return new ScriptedReply(Volatile.Read(ref told) ? "done the door" : "w +2 +0", DelayMs: 40);
+        };
+        // The persona is the only slow tier here; the picture changes every frame (--detail) and is answered every 100 ms.
+        using var scratch = new Scratch(engine.Url, new { frameIntervalMs = 100, recordEpisode = true, lookMs = 30, personaOn = true });
+        using var game = await GameAsync("--detail");
+        using var driver = new Driver(Run(scratch, game, "--max-seconds 40"));
+
+        // The run is under way; then the player speaks, on the command line's standard input.
+        using (var starting = new CancellationTokenSource(20000))
+        {
+            string? line;
+            do
+            {
+                line = await driver.Process.StandardOutput.ReadLineAsync(starting.Token);
+                Assert.True(line != null, "The driver closed its output before the run started. " + driver.Err);
+            }
+            while (!line!.StartsWith("run started", StringComparison.Ordinal));
+        }
+        var waitUntil = Environment.TickCount64 + 10000;
+        while (Volatile.Read(ref policyTurns) < 3)
+        {
+            Assert.True(Environment.TickCount64 < waitUntil, "The policy never took its first turns. " + driver.Err);
+            await Task.Delay(20);
+        }
+        Assert.Empty(engine.SessionsOf("persona"));
+        await driver.Process.StandardInput.WriteLineAsync("say Open the door, please.");
+        await driver.Process.StandardInput.FlushAsync();
+        var (code, output) = await driver.ExitAsync(60000);
+        _output.WriteLine(output);
+        Assert.True(code == 0, $"exit {code}: {output} {driver.Err}");
+
+        // The command line printed the persona's reply and what the run did with it.
+        Assert.Contains("say: \"On it. The door, then.\" impulse=goal_change durability=persistent applied=\"goal: open the door (persistent)\"", output);
+        // The persona was asked once, with the goal and the player's line, in a session and on a connection of its own.
+        Assert.StartsWith("goal: test goal\nthe player says: Open the door, please.\nrunning for ", Volatile.Read(ref heard));
+        var session = Assert.Single(engine.SessionsOf("persona"));
+        var policySession = Assert.Single(engine.SessionsOf(null));
+        Assert.Empty(engine.Requests.Where(r => r.Path.Contains(session)).Select(r => r.Connection)
+            .Intersect(engine.Requests.Where(r => r.Path.Contains(policySession)).Select(r => r.Connection)));
+        Assert.Empty(engine.OpenSessions);
+        // The impulse reached the policy as a new goal, and the run ended by it.
+        Assert.True(Volatile.Read(ref told));
+        var steps = scratch.Steps();
+        Assert.Equal("done", steps[^1]["outcome"]!.GetValue<string>());
+
+        // run.jsonl: the persona's turn, the goal event by the persona, and no pause: text is not a person's key.
+        var run = scratch.Lines("run.jsonl");
+        var turn = Assert.Single(scratch.Tier("persona"));
+        Assert.Equal(("say", 1, 0, "published", "goal_change", "persistent", "goal: open the door (persistent)"), (turn["stimulus"]!.GetValue<string>(), turn["says"]!.GetValue<int>(),
+            turn["events"]!.GetValue<int>(), turn["outcome"]!.GetValue<string>(), turn["impulse"]!.GetValue<string>(), turn["durability"]!.GetValue<string>(),
+            turn["applied"]!.GetValue<string>()));
+        _output.WriteLine($"persona turn, ms: total {turn["ms"]!["total"]}, first token {turn["ms"]!["first_token"]}");
+        var goal = Assert.Single(run, l => l["event"]?.GetValue<string>() == "game_run_goal");
+        Assert.Equal(("persona", "goal_change", "persistent", "open the door", "test goal"), (goal["details"]!["by"]!.GetValue<string>(), goal["details"]!["kind"]!.GetValue<string>(),
+            goal["details"]!["durability"]!.GetValue<string>(), goal["details"]!["goal"]!.GetValue<string>(), goal["details"]!["was"]!.GetValue<string>()));
+        Assert.DoesNotContain(run, l => l["event"]?.GetValue<string>() == "game_run_pause" && l["details"]!["reason"]!.GetValue<string>() == "user_input");
+        Assert.True(run.Single(l => l["event"]?.GetValue<string>() == "game_run_start")["details"]!["persona"]!.GetValue<bool>());
+
+        // The run folder: the conversation memory beside the logs.
+        var folder = scratch.RunFolder();
+        var memory = JsonNode.Parse(File.ReadAllText(Path.Combine(folder, "persona-memory.json")))!["exchanges"]!.AsArray();
+        Assert.Equal(("On it. The door, then.", Volatile.Read(ref heard)), (Assert.Single(memory)!["reply"]!["speech"]!.GetValue<string>(), memory[0]!["input"]!.GetValue<string>()));
+
+        // The episode: the persona's session as sent, its turn with the stimulus and what was done, and the player's line.
+        var episode = scratch.Lines("episode.jsonl");
+        Assert.All(episode.Skip(1), r => Assert.Contains(r["kind"]!.GetValue<string>(), new[] { "frame", "policy", "impulse", "say" }));
+        var persona = episode.Where(r => r["kind"]!.GetValue<string>() == "impulse").ToList();
+        Assert.All(persona, r => Assert.Equal(("persona", session), (r["tier"]!.GetValue<string>(), r["session"]!.GetValue<string>())));
+        Assert.Equal(new[] { "create", "turn", "delete" }, persona.Select(r => r["op"]!.GetValue<string>()));
+        Assert.Equal(("say", "goal: open the door (persistent)", "published", "On it. The door, then.", "open the door", 3), (persona[1]["stimulus"]!.GetValue<string>(),
+            persona[1]["applied"]!.GetValue<string>(), persona[1]["result"]!.GetValue<string>(), persona[1]["reply"]!["speech"]!.GetValue<string>(),
+            persona[1]["reply"]!["impulse"]!["new_goal"]!.GetValue<string>(), persona[1]["messages"]!.GetValue<int>()));
+        Assert.True(persona[1]["ms"]!["first_token"]!.GetValue<double>() >= 60);
+        var logged = persona.Select(r => r["request"]!).ToList();
+        var rebuilt = logged.Select(request => RebuildBody(folder, request)).ToList();
+        for (var i = 0; i < logged.Count; i++)
+        {
+            Assert.Equal((logged[i]["bytes"]!.GetValue<int>(), logged[i]["sha256"]!.GetValue<string>()), (rebuilt[i].Length, Sha256(rebuilt[i])));
+        }
+        var wire = engine.Requests.Where(r => r.Method != "GET" && r.Path.Contains(session)).Select(r => (r.Method, r.Path, r.BodySha256)).ToArray();
+        Assert.Equal(wire, logged.Skip(1).Select((request, i) => (request["method"]!.GetValue<string>(), request["path"]!.GetValue<string>(), Sha256(rebuilt[i + 1]))));
+        Assert.Contains(engine.Requests, r => r.Path == "/v1/sessions" && r.BodySha256 == Sha256(rebuilt[0]));
+        var created = JsonNode.Parse(rebuilt[0])!;
+        Assert.Equal(("persona", 0.7, "none"), (created["response_format"]!["json_schema"]!["name"]!.GetValue<string>(), created["temperature"]!.GetValue<double>(),
+            created["reasoning_effort"]!.GetValue<string>()));
+        Assert.Contains("Moss", created["messages"]![0]!["content"]!.GetValue<string>());
+        var said = Assert.Single(episode, r => r["kind"]!.GetValue<string>() == "say");
+        Assert.Equal(("Open the door, please.", "cli", "On it. The door, then.", "goal_change"), (said["text"]!.GetValue<string>(), said["source"]!.GetValue<string>(),
+            said["speech"]!.GetValue<string>(), said["impulse"]!["kind"]!.GetValue<string>()));
+        Assert.Contains(episode.Where(r => r["kind"]!.GetValue<string>() == "policy" && r["op"]!.GetValue<string>() == "turn"),
+            r => Encoding.UTF8.GetString(RebuildBody(folder, r["request"]!)).Contains("new goal: open the door"));
+        Assert.DoesNotContain("\"tier\"", scratch.AuditText());
+
+        // M10_KEEP_PERSONA_EPISODE=<folder> keeps this run's folder for the replay harness.
+        if (Environment.GetEnvironmentVariable("M10_KEEP_PERSONA_EPISODE") is { Length: > 0 } keep)
+        {
+            Directory.CreateDirectory(keep);
+            foreach (var file in Directory.GetFiles(folder)) File.Copy(file, Path.Combine(keep, Path.GetFileName(file)), overwrite: true);
+            _output.WriteLine($"episode kept in {keep}");
+        }
+    }
+
+    [Fact]
+    public async Task OverMcp_GameSay_AnswersWithThePersonasSpeechAndImpulse_AndTheRunGoesOn()
+    {
+        using var engine = new ScriptedEngine();
+        var texts = new List<string?>();
+        engine.OnTurn = turn =>
+        {
+            if (turn.Schema == "persona")
+            {
+                return new ScriptedReply(turn.Text!.Contains("tower")
+                    ? PersonaReply("I see it. Tall, that.", "attention", target: "the tower on the hill")
+                    : PersonaReply("Moss. At your side, as ever.", "none"), DelayMs: 40);
+            }
+            if (!turn.HasImage) return new ScriptedReply("ok");
+            lock (texts) texts.Add(turn.Text);
+            return new ScriptedReply("w", DelayMs: 40);
+        };
+        using var scratch = new Scratch(engine.Url, new { personaOn = true, personaMinIntervalMs = 300 });
+        using var game = await GameAsync();
+        using var driver = new Driver($"--config \"{scratch.Config}\"");
+        await driver.RpcAsync("initialize", new { protocolVersion = "2024-11-05", capabilities = new { }, clientInfo = new { name = "m10", version = "1" } });
+        var started = await driver.ToolAsync("game_start", new { window = game.HwndArgument, goal = "walk forward", max_seconds = 30 });
+        Assert.True(started["state"]!.GetValue<string>() is "running" or "paused", started.ToJsonString());
+        var (down, _) = await game.State.WaitAsync(s => s.IsDown(SlotW), 10000);
+        Assert.True(down, "W never went down. " + driver.Err);
+
+        var hello = await driver.ToolAsync("game_say", new { text = "Who are you?" });
+        Assert.Equal((true, "Moss. At your side, as ever.", "none", "walk forward"), (hello["ok"]!.GetValue<bool>(), hello["speech"]!.GetValue<string>(),
+            hello["impulse"]!["kind"]!.GetValue<string>(), hello["goal"]!.GetValue<string>()));
+        Assert.Null(hello["applied"]);
+        var look = await driver.ToolAsync("game_say", new { text = "Look at that tower." });
+        Assert.Equal(("I see it. Tall, that.", "attention", "the tower on the hill", "focus: the tower on the hill"), (look["speech"]!.GetValue<string>(),
+            look["impulse"]!["kind"]!.GetValue<string>(), look["impulse"]!["target"]!.GetValue<string>(), look["applied"]!.GetValue<string>()));
+        var end = Environment.TickCount64 + 5000;
+        while (true)
+        {
+            lock (texts) if (texts.Contains("focus: the tower on the hill")) break;
+            Assert.True(Environment.TickCount64 < end, "The focus never reached the policy.");
+            await Task.Delay(20);
+        }
+
+        // The status shows what the character last said and wanted; the run was never paused by being spoken to, and W is still held.
+        var status = await driver.ToolAsync("game_status", new { });
+        Assert.Equal(("running", 2, "I see it. Tall, that.", "attention", "focus: the tower on the hill", "say"), (status["state"]!.GetValue<string>(),
+            status["persona"]!["turns"]!.GetValue<int>(), status["persona"]!["speech"]!.GetValue<string>(), status["persona"]!["impulse"]!["kind"]!.GetValue<string>(),
+            status["persona"]!["applied"]!.GetValue<string>(), status["persona"]!["stimulus"]!.GetValue<string>()));
+        Assert.True(game.State.Read().IsDown(SlotW));
+        var stopped = await driver.ToolAsync("game_stop", new { });
+        Assert.Equal("stopped", stopped["state"]!.GetValue<string>());
+        Assert.DoesNotContain(scratch.Lines("run.jsonl"), l => l["event"]?.GetValue<string>() == "game_run_pause" && l["details"]!["reason"]!.GetValue<string>() == "user_input");
+        Assert.Equal(2, scratch.Tier("persona").Count);
+        await Task.Delay(300);
+        Assert.Empty(engine.OpenSessions);
+    }
 
     [Fact]
     public async Task OnAStillPicture_AfterWait_TheLoopSendsNoTurn_UntilTheGoalChanges()

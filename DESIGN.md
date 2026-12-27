@@ -843,7 +843,7 @@ watchdog branch, first in the entry point as in the server.
 **Why a driver at all.** In the audit log of five real game sessions (311 calls) the median time
 between calls outside the server was 16.6 s: the model round trip through the harness is the
 cost, not the server. The driver keeps the harness out of the loop; MCP is only start, goal,
-status and stop.
+say, status and stop.
 
 **The loop** (`GameRun`, with engine, window, frames, input, user activity and recorder behind
 interfaces, so the unit tests run it on plain objects and a scripted engine): check the window,
@@ -897,16 +897,16 @@ but is neither (`tap e`, `type ...`): the unchanged picture is sent once more af
 `frameIntervalMs` 500 a held key survives a turn of up to one interval; a turn that takes longer
 makes the step's period two intervals and the limit lets the key go until the next line.
 
-**The slow tiers** (`TierSession`, `WorldModelTier`, `OrientationTier`). Beside the policy
-session a run keeps up to two more, each on a `SessionEngine` of its own (one kept-open
+**The slow tiers** (`TierSession`, `WorldModelTier`, `OrientationTier`, `PersonaTier`). Beside the policy
+session a run keeps up to three more, each on a `SessionEngine` of its own (one kept-open
 connection per session, as for the policy) and on a task of its own; the engine admits them next
 to a policy turn. The run is their supervisor: it starts them with the capture timer, stops them
 and deletes their sessions before its own at the end, and is the only place they meet the
 policy. A policy step reads what a tier last published under a lock and never waits for a turn
 in flight; a tier's engine failure is the tier's (the world tier tries again 1 s to 8 s apart,
 the orientation tier at its next pass) and neither pauses nor stops the run, except that a key
-the engine refuses ends the tier, as it ends the run through the policy. Both sessions are
-created with `reasoning_effort: "none"`, temperature 0.2,
+the engine refuses ends the tier, as it ends the run through the policy. Their sessions are
+created with `reasoning_effort: "none"`, temperature 0.2 (the persona's 0.7),
 no `stop`, and a `response_format` of type `json_schema` with `strict: true`, so the reply is
 one JSON object of the tier's format (the format's `maxLength` and `maxItems` are enforced by
 the engine's grammar: a text over its limit ends there). What they share is `TierSession`: the
@@ -957,7 +957,9 @@ waits on a moving picture falls idle again and again); the interval's pass is sk
 while the run is paused and nothing was reported. There is no pass at the run's end. A pass
 reads the standing goal, the summary so far (`(none yet)` at first), the run's time, the world
 tier's events since the last answered pass (the newest 40, each with its time and `(salient)`),
-the latest state and a line `persona candidates: (none)` reserved for the persona tier. Its
+the latest state and the persona's memory candidates since the last answered pass (`persona
+candidates: ...`: what its note impulses asked the character to remember; `(none)` without
+any, and always without a persona). Its
 summary replaces `long-term-summary.json` in the run folder (`summary`, `goal_status`, `goal`,
 `plan_note`, `pass`, `trigger`, `at_s`). A `new_long_goal` that differs from the standing goal goes through the run's own goal
 path, the one `game_goal` uses, so the policy reads `new goal: …` in its next turn, and the
@@ -965,10 +967,67 @@ run event `game_run_goal` says `by: orientation` with the goal it replaced; a go
 while the pass was in flight is not replaced by that pass. Its share of the budget is an eighth, it keeps 4
 passes across a rollover, and a session created again opens with its last reply as an exchange.
 
+*The persona tier* (`personaOn`, default true) is the character's voice and its impulses, and
+the one tier a person speaks to. It takes a turn only when it is stimulated: by a line of the
+player (`game_say`, or `say <text>` on the command line's standard input) or by an event the
+world model marked `salient`. Without a stimulus there is no turn and, before the first one, no
+session and no connection: the default loop costs nothing (the unit test counts the engine's
+connections). No two turns start closer than `personaMinIntervalMs` (2000), counted from when a
+turn's request goes out: the first stimulus after a quiet spell is answered at once, and what
+arrives within the interval of a turn is answered together by the next one, which starts when
+the interval is over. Format `persona`:
+`speech` (up to 200 characters, `""` to stay silent) and `impulse` with `kind` (none,
+goal_change, goal_adjust, attention, note), `durability` (momentary, persistent) and, optional,
+`new_goal` (up to 160 characters) and `target` (up to 120). Temperature 0.7, the voice's; token
+cap 200 (the largest reply the limits admit is about 150 tokens on one line; the live model's
+replies in a functional sample took 38 to 55). The system message is the character
+(`personaBrief`; by default a Minecraft companion called Moss) and what the format's parts are
+for; a turn's text is the standing goal, a momentary goal in flight, the player's lines (each
+one line, cut at 400 characters), the salient events since the last turn (the newest 20) and
+the world model's latest state. The conversation is the session's own history: its share of
+the budget is an eighth, it keeps 10 exchanges across a rollover, and the same 10 are
+`persona-memory.json` in the run folder (`exchanges`: `at_s`, `input`, `reply`), with which a
+session the engine lost is created again.
+
+The tier applies nothing itself: the run, as supervisor, is given the impulse and the goal the
+turn read, and what it did is the turn's `applied`. `goal_change` and `goal_adjust` go through
+the goal path of `game_goal` and are applied only while the goal still is the one the turn read
+(a goal set meanwhile stands, `goal kept: ...`); the run event `game_run_goal` says
+`by: persona` with `kind` and `durability`. `attention` becomes a line `focus: <target>` in the
+next policy turn's text, once, and ends the policy's idling as a new goal does (the policy's
+system prompt is unchanged). `note` joins the run's notes, where the policy's own `# note`
+goes: it shows in the status and travels in the carry-over of the next context segment; it is
+also a memory candidate of the next orientation pass, whose summary outlasts the notes' 300
+characters. `none` changes nothing. An impulse that names nothing it needs does nothing (`nothing: ...`), except
+that a goal impulse whose goal is in `target` is taken as that goal: the format has both fields
+for every kind, and the live model put the goal there until the prompt said which field
+belongs to which kind.
+
+*The goal has two levels.* The standing goal comes from `game_start` and `game_goal`, a new
+long goal of the orientation tier, and a persistent goal impulse of the persona. The goal the
+policy pursues is the standing goal unless a momentary goal of the persona is in flight; the
+status then shows it as `goal` and the standing one as `standing_goal`. The next orientation
+pass ends a momentary goal: the pass is told of it (`momentary goal by the persona: ...`, and
+its system prompt says what that line is when the run has a persona), and after it the
+standing goal counts again and the policy is told so (`game_run_goal` with
+`reason: momentary_over`), unless the pass names a new long goal, which may be the momentary
+goal itself, made the standing one. A run without an orientation tier never ends a momentary
+goal by itself. A goal that changes before the policy's first turn is simply the goal that
+turn starts with.
+
+`game_say` waits for the persona's reply for `personaMinIntervalMs` plus `turnTimeoutMs` (the
+longest a held stimulus and one whole turn take) and answers `speech`, `impulse`, `applied` and
+the goal as it then is; a reply that takes longer is answered `queued: true` and shows in the
+status when it is there. Text is not input: `game_say` touches neither the game nor the pause
+states (M10: no `user_input` pause, the held key stays held). Refusals: `no_run`,
+`persona_off`, `bad_request`, `persona_failed` (the turn that carried the line failed, with
+the failure's name).
+
 The status gains `world` (`turns`, `published`, `failures`, `sessions`, `rollovers`, `state` and
-its `age_s`) and `orientation` (`passes`, `failures`, `sessions`, `goal_status`, `plan_note`,
-`summary`, `age_s`); `game_run_start` says which tiers run and `game_run_stop` how many turns
-they took.
+its `age_s`), `orientation` (`passes`, `failures`, `sessions`, `goal_status`, `plan_note`,
+`summary`, `age_s`) and `persona` (`turns`, `failures`, `sessions`, `pending`, and of the last
+answered turn `speech`, `impulse`, `applied`, `stimulus`, `age_s`); `game_run_start` says which
+tiers run and `game_run_stop` how many turns they took.
 
 **The episode log** (`EpisodeLog`, `gameDriver.recordEpisode`; off by default because it puts every
 frame on disk). In the run folder: `episode.jsonl`, one JSON object per line, and every ring
@@ -983,11 +1042,10 @@ needs to send a tier's requests to an engine again without the game. Every recor
 | `policy` | `tier` (`policy`), `op` (`create`, `turn`, `truncate`, `delete`, `idle`), `session`, `step`, `segment`, `frame` (n), `request`, `reply` (`line`, `finish`, `messages`, `usage`, `engine`; for the other ops the session's id and message count), `action` (the parsed line: `kind`, `keys`, `buttons`, `tap_keys`, `tap_buttons`, `look`, `pointer`, `x`, `y`, `text`, `note`), `result` (`applied`, `rejected:<error>`, `refused:<code>`, `not_applied`, `done`, `fail`, `opening`), `reason`, `why` (of a truncate), `error` (a turn without a reply), `ms` (the step's stage times) |
 | `world` | `tier` (`world`), `op` (`create`, `turn`, `truncate`, `delete`), `session`, `frames` (the n of the frames the turn showed for the first time), `request`, `reply` (the reply's JSON object; for the other ops the session's id and message count), `reply_text` (instead of `reply`: the text of a reply that was no JSON object), `finish`, `usage` (`prompt`, `cached`, `completion`), `messages` (the session's count after the turn), `result` (`published`, `rejected:length`, `rejected:invalid_json`), `why` (of a truncate: `budget`, `rejected`), `ms` (`total`, `first_token`, `decode`), `error` (a turn without a reply) |
 | `orientation` | as `world` with `tier` `orientation` and no frames, `trigger` (`interval`, `idle`, `pause`) and `applied` (`goal: <text>` when the pass replaced the goal) |
-| `impulse` | the persona tier's turn: as `world` with `tier` `persona`, `stimulus` (`say`, `salient_event`) and `applied` (what the run did with the impulse) |
-| `say` | `text`, `source` (`mcp`, `cli`), `speech`, `impulse`, `queued` |
+| `impulse` | the persona tier's records: as `world` with `tier` `persona` and no frames, `reply` (`speech`, `impulse`), `stimulus` (`say`, `salient_event`, `say+salient_event`) and `applied` (what the run did with the impulse; absent for `none`) |
+| `say` | a line of the player, written when `game_say` answers: `text`, `source` (`mcp`, `cli`), `speech` and `impulse` of the reply, or `queued` when the reply had not come (it is the `impulse` record that follows) |
 
-`episode`, `frame`, `policy`, `world` and `orientation` are written; `impulse` and `say` are
-defined (the writer and its unit test cover them) for the tier to come. A request is kept
+Every kind is written by the tier it belongs to. A request is kept
 exactly as sent without storing a frame twice: `request` has `method`, `path`, `parts`, `bytes`
 and `sha256`, where `parts` is the body in pieces, a string for text as it was and
 `{"frame": "f-000012.jpg"}` for the base64 of that file's bytes; a body with several pictures
@@ -1065,7 +1123,11 @@ log: M10. The frame ring, the change detector, the idle steps and the episode lo
 `FrameRingTests` and `VisionLoopTests` (unit), and M10 at the default capture rate. The slow
 tiers: `TierTests` (unit: the session's budget, loss and unusable replies with their episode
 records; the world tier's cadence, rate limit and frames; what the policy is told; the
-orientation tier's passes, triggers and goal) and M10 with the three sessions of one run.
+orientation tier's passes, triggers and goal), `PersonaTests` (unit: no turn without a
+stimulus, stimuli close together as one turn, each kind of impulse, a momentary goal against
+the next orientation pass, `game_say` answered and queued, a lost session opened again with
+the conversation) and M10 with the three sessions of one run, `say` on the command line and
+`game_say` over MCP.
 
 **Latency** (2026-12-26, the development machine of "Game-loop latency", Debug build, game test
 target `--detail` at 1280×720, frame 448×256 JPEG, Qwen4-35B-A3B NVFP4 on Basalt v0.11.0 with the
@@ -1091,7 +1153,15 @@ live model the two formats were only sampled for function, never for time: every
 world turns and 2 orientation passes was the JSON asked for, 89 to 123 completion tokens for a
 world turn (its prompt grew by about 380 tokens a turn of two frames) and 86 to 91 for a pass. Not
 measured: how long a world turn or a pass takes on an engine, and what they cost the policy's
-step when they share it.
+step when they share it. The persona was sampled the same way (5 turns of the fixture
+`persona-talk`, twice, the engine's four slots idle before and after): every reply the JSON
+asked for, 38 to 55 completion tokens, the prompt 416 to 460 tokens at the first turn and about
+105 more a turn. The engine's own timings in the finish events of those turns, indicative, live
+engine under its normal load, not a benchmark: 41 to 58 ms prompt and 45 to 106 ms generation
+for a turn into the cached session, 294 and 754 ms prompt for the two first turns. With the
+scripted engine (unit test, `personaMinIntervalMs` 600, five runs): two lines and a salient
+event sent 3 to 16 ms after a turn's request were answered by one turn whose request went out
+605 to 609 ms after that request.
 
 ## Build process: parallel slices, sequential verification
 

@@ -197,6 +197,12 @@ public sealed class WorldModelTier
         }, engine, episode, time);
     }
 
+    /// <summary>
+    /// Called with the salient events of a reply right after it was published (on the tier's task): the stimulus of the
+    /// persona tier. Set before <see cref="Start"/>.
+    /// </summary>
+    public Action<IReadOnlyList<WorldEvent>>? SalientPublished { get; set; }
+
     /// <summary>The latest published state; null before the first.</summary>
     public WorldState? Latest
     {
@@ -388,6 +394,7 @@ public sealed class WorldModelTier
         }
         Interlocked.Increment(ref _published);
         Persist(json);
+        if (salient) SalientPublished?.Invoke(events.Where(e => e.Salient).ToList());
     }
 
     /// <summary>The latest reply as <c>world-state.json</c> in the run folder, replaced whole (a reader never sees half a file).</summary>

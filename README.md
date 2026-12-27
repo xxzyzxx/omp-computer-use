@@ -272,8 +272,12 @@ of the game: what the picture shows, what happened, what it expects. The loop's 
 new state with its age and never waits for one. The orientation tier (`orientationOn`) sees no
 pictures: every `orientationIntervalS` (60 s), and when the loop falls idle or the run is paused,
 it rewrites a summary of the run from the world model's events, says whether the goal still fits
-and may replace it.
-A model in the harness only supervises: start, goal, status, stop.
+and may replace it. The persona (`personaOn`) is the character's voice: it is silent until the
+player speaks to it (`game_say`) or the world model reports something salient, and then answers
+in character and may give the character an impulse: another goal for now (until the next
+orientation pass) or for good, something to look at, something to remember. Who the character is
+comes from `personaBrief`.
+A model in the harness only supervises: start, goal, say, status, stop.
 
 It needs an engine that speaks the session API (`POST /v1/sessions`, `POST
 /v1/sessions/{id}/turns` with `stream: true`, `truncate`, `GET`, `DELETE`) on a kept-open HTTP/1.1
@@ -288,13 +292,15 @@ section to `config.json` (every key is in `config.example.json`; the least you n
 | Tool | Purpose |
 |---|---|
 | `game_start {window, goal, max_seconds?, max_steps?}` | Start a run on a game window, or resume a paused one. Returns at once. |
-| `game_status {wait_ms?, image?}` | State, reason, goal, steps, step times, last actions, notes, tokens, the world model's state and the orientation tier's summary; waits up to 30 s for a change; `image: true` adds the newest frame. Without a run: the game windows it sees. |
+| `game_status {wait_ms?, image?}` | State, reason, goal, steps, step times, last actions, notes, tokens, the world model's state, the orientation tier's summary and what the persona last said and wanted; waits up to 30 s for a change; `image: true` adds the newest frame. Without a run: the game windows it sees. |
 | `game_goal {goal}` | Replace the goal of the running run. |
+| `game_say {text}` | Say something to the character as the player would. Returns the persona's `speech`, its `impulse` and what the run did with it, or `queued: true` when the reply takes longer than a turn. Sends no input and does not pause the run. |
 | `game_stop {}` | Stop and return the final status. |
 
 From the command line: `FlaUI.Mcp.Game.exe run --window <spec> --goal "<text>" [--max-seconds n]
 [--max-steps n] [--engine <url>] [--frame-width n] [--run-dir <path>] [--config <path>]`. It prints
-one status line a second; Ctrl+C stops. Exit codes: 0 done, 1 failed, 2 usage or setup, 3 stopped,
+one status line a second; Ctrl+C stops; a line `say <text>` on its standard input is `game_say`,
+answered with one `say:` line. Exit codes: 0 done, 1 failed, 2 usage or setup, 3 stopped,
 4 kill switch, 5 window gone, 6 max seconds, 7 max steps, 8 engine unavailable, 9 engine
 unauthorized, 10 error, 11 driver busy, 12 engine not local.
 
@@ -313,9 +319,9 @@ unauthorized, 10 error, 11 driver busy, 12 engine not local.
 A line the parser rejects is not applied and is removed from the session; five in a row end the
 run. Each run writes `run.jsonl` (one record per step with stage times and tokens, one per turn
 of a slow tier) and `summary.json` into a folder under `game-runs` beside `config.json`, the
-world model its latest state as `world-state.json` and the orientation tier its summary as
-`long-term-summary.json`; with `recordEpisode` also `episode.jsonl` and every captured frame as
-`f-<n>.jpg`.
+world model its latest state as `world-state.json`, the orientation tier its summary as
+`long-term-summary.json` and the persona its last ten exchanges as `persona-memory.json`; with
+`recordEpisode` also `episode.jsonl` and every captured frame as `f-<n>.jpg`.
 
 **Safety.** The kill switch works as in the server. A person's key or button press pauses the run;
 it resumes after `resumeAfterIdleMs` without one. The driver acts only while the game is in front
