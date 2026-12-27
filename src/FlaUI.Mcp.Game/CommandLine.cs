@@ -8,7 +8,8 @@ namespace PlaywrightWindows.Mcp.Game;
 /// <c>FlaUI.Mcp.Game.exe run --window &lt;spec&gt; --goal "&lt;text&gt;" [--max-seconds n] [--max-steps n] [--engine &lt;url&gt;]
 /// [--frame-width n] [--run-dir &lt;path&gt;] [--config &lt;path&gt;]</c>: the same run as game_start, from a terminal. One status line a
 /// second on standard output, a summary at the end, an exit code per stop reason (<see cref="ExitCodes"/>). Ctrl+C stops the run
-/// as game_stop does.
+/// as game_stop does. While the run goes, a line <c>say &lt;text&gt;</c> on standard input is game_say: the persona's reply is
+/// printed as one <c>say:</c> line.
 /// </summary>
 public static class CommandLine
 {
@@ -36,8 +37,9 @@ public static class CommandLine
     public const string Usage =
         "usage: FlaUI.Mcp.Game.exe run --window <spec> --goal \"<text>\" [--max-seconds n] [--max-steps n] [--engine <url>] " +
         "[--frame-width n] [--run-dir <path>] [--config <path>]\n" +
+        "         while it runs, on standard input: say <text>   (speak to the character; its reply is printed)\n" +
         "       FlaUI.Mcp.Game.exe --version\n" +
-        "       FlaUI.Mcp.Game.exe            (an MCP server on stdio with game_start, game_stop, game_goal, game_status)";
+        "       FlaUI.Mcp.Game.exe            (an MCP server on stdio with game_start, game_stop, game_goal, game_say, game_status)";
 
     /// <summary>The parsed arguments of <c>run</c>, or the reason they do not parse.</summary>
     public sealed record Options(string? Window, string Goal, int? MaxSeconds, int? MaxSteps, string? Engine, int? FrameWidth, string? RunDir, string? Config);
@@ -112,6 +114,7 @@ public static class CommandLine
         }
         var run = host.Runs.Current!;
         Console.WriteLine($"run started on {status.Window} ({status.Profile}), folder {status.RunDir}");
+        _ = Task.Run(() => ReadCommandsAsync(host, Console.In, Console.Out));
         using (cancel.Token.Register(() => run.Stop(StopReasons.Stopped, "Ctrl+C")))
         {
             while (!run.Completion.IsCompleted)
@@ -130,6 +133,56 @@ public static class CommandLine
         Console.WriteLine(Line(final));
         Console.WriteLine("summary: " + JsonSerializer.Serialize(final.ToJson(), McpProtocol.JsonOptions));
         return ExitCodes.For(final.Reason);
+    }
+
+    /// <summary>
+    /// The command line's standing input while a run goes: <c>say &lt;text&gt;</c> is game_say. Ends with the input (a closed or
+    /// absent standard input reads as its end) and never keeps the process: it runs beside the run, not ahead of its end.
+    /// </summary>
+    internal static async Task ReadCommandsAsync(DriverHost host, TextReader input, TextWriter output)
+    {
+        try
+        {
+            while (await input.ReadLineAsync() is { } line)
+            {
+                var (text, error) = SayCommand(line);
+                if (error != null) await Console.Error.WriteLineAsync(error);
+                if (text == null) continue;
+                try
+                {
+                    var result = await host.Runs.SayAsync(text, "cli");
+                    await output.WriteLineAsync(SayLine(result));
+                }
+                catch (ToolException ex)
+                {
+                    await output.WriteLineAsync($"say: {ex.Code}: {ex.Message}");
+                }
+            }
+        }
+        catch (Exception ex) when (ex is IOException or ObjectDisposedException or InvalidOperationException)
+        {
+            // the input is gone
+        }
+    }
+
+    /// <summary>The text of a <c>say &lt;text&gt;</c> line (pure; unit-tested): null with no error for an empty line, null with one for anything else.</summary>
+    public static (string? Text, string? Error) SayCommand(string line)
+    {
+        var trimmed = line.Trim();
+        if (trimmed.Length == 0) return (null, null);
+        if (trimmed.Equals("say", StringComparison.OrdinalIgnoreCase)) return (null, "say needs text: say <what the player says>");
+        if (!trimmed.StartsWith("say ", StringComparison.OrdinalIgnoreCase)) return (null, $"unknown command (only: say <text>): {trimmed}");
+        return (trimmed[4..].Trim(), null);
+    }
+
+    /// <summary>The one line a <c>say</c> is answered with: the speech, the impulse and what the run did with it.</summary>
+    public static string SayLine(PersonaSayResult result)
+    {
+        if (result.Answer is not { } answer) return "say: queued (the reply is on its way; the status line shows the run)";
+        var impulse = answer.Impulse;
+        var line = $"say: \"{answer.Speech}\" impulse={impulse.Kind}";
+        if (impulse.Kind != PersonaPrompt.None) line += $" durability={impulse.Durability}";
+        return answer.Applied != null ? line + $" applied=\"{answer.Applied}\"" : line;
     }
 
     /// <summary>One status line: elapsed, state, steps, rate, step time, tokens, segments, rejects, connections, last action.</summary>

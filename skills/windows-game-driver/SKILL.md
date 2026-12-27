@@ -29,8 +29,15 @@ no local engine is running, use the `windows_game_input` and `windows_screenshot
    `stalled`): the local model's words, useful hints, not facts.
 4. `game_goal {goal}` when the next thing should happen; the run continues with the new goal.
    Read `goal` in the status first: the driver may have replaced the goal itself when it judged it
-   done or out of reach (the run log's `game_run_goal` event then says `by: orientation`).
-5. `game_stop {}` when finished. A run also ends by itself at `max_seconds`.
+   done or out of reach (the run log's `game_run_goal` event then says `by: orientation`), or the
+   character may be doing something else for now (`standing_goal` is then the goal it returns to).
+5. `game_say {text}` when the user wants to tell the character something: pass their words on as
+   they said them. The character answers in its own voice (`speech`: give that to the user) and may
+   act on it (`impulse`, with `applied` saying what the run did: a goal for now or for good,
+   something to look at, a note). `queued: true` means the reply is still coming: it shows as
+   `persona` in the next `game_status`. Use `game_goal`, not `game_say`, when you decide the goal
+   yourself: the character may answer a line without changing anything.
+6. `game_stop {}` when finished. A run also ends by itself at `max_seconds`.
 
 ## What the states mean
 

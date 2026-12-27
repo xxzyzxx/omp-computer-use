@@ -137,8 +137,8 @@ public sealed record EpisodeSay
 /// A request is kept exactly as sent: <c>request.parts</c> is the body in pieces, a string for text as it was and
 /// <c>{"frame": "f-000012.jpg"}</c> for the base64 of that file's bytes, with the body's length (<c>bytes</c>) and
 /// <c>sha256</c>, so a reader can prove it rebuilt the same bytes (<see cref="RebuildBody"/>, <see cref="BodyMatches"/>). The
-/// API key is a header of the client and never part of a body. Until P2 only <c>episode</c>, <c>frame</c> and <c>policy</c>
-/// records are written. A write that fails ends the log with one line on standard error; the run goes on.
+/// API key is a header of the client and never part of a body. A write that fails ends the log with one line on standard
+/// error; the run goes on.
 /// </summary>
 public sealed class EpisodeLog : IDisposable
 {

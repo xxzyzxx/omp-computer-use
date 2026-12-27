@@ -162,6 +162,15 @@
     "orientationOn": true,
     // An orientation pass every this many seconds, and when the policy falls idle or the run is paused.
     "orientationIntervalS": 60,
+    // The persona: a fourth session without pictures, the character's voice. It takes a turn only when the player speaks
+    // to it (game_say, or "say <text>" typed into a command-line run) or the world model reports a salient event; its reply
+    // is speech and an impulse (another goal for now or for good, something to look at or to remember). false: the run has none.
+    "personaOn": true,
+    // Who the character is, in a few sentences: name, temperament, how it stands to the player. Omit for the default,
+    // a Minecraft companion called Moss.
+    "personaBrief": "Your name is Moss. You are the player's companion in Minecraft: calm, curious and loyal, with a dry sense of humour. You have travelled with the player for a long time, you look after them before yourself, and you say what you think in few words.",
+    // No two persona turns start closer than this many ms; what is said or happens meanwhile is answered together by the next turn.
+    "personaMinIntervalMs": 2000,
     // Every n-th frame is written into the run folder; 0 = none.
     "saveFrames": 0,
     "keepRuns": 20,

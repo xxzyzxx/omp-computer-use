@@ -57,6 +57,9 @@ public sealed class RunParts
     /// <summary>The orientation tier's own client (<c>orientationOn</c>); null runs without the tier.</summary>
     public IEngine? OrientationEngine { get; init; }
 
+    /// <summary>The persona tier's own client (<c>personaOn</c>); null runs without the tier.</summary>
+    public IEngine? PersonaEngine { get; init; }
+
     public TimeProvider Time { get; init; } = TimeProvider.System;
 }
 
@@ -70,9 +73,13 @@ public sealed class RunParts
 /// the input's one release path, at once (also while a turn is in flight: a monitor timer checks the pause conditions every
 /// <see cref="RunSettings.MonitorMs"/>), and an action that arrives after that is not applied; frames are taken only while the
 /// run is running. The safety rules this class enforces are listed in DESIGN.md, "Run states and safety rules".
-/// The run is also the supervisor of the two slow tiers (<see cref="WorldModelTier"/>, <see cref="OrientationTier"/>): each
-/// runs on a task and a client of its own, a policy step reads what they last published and never waits for them, and only
-/// the policy's client pauses or stops the run for the engine.
+/// The run is also the supervisor of the slow tiers (<see cref="WorldModelTier"/>, <see cref="OrientationTier"/>,
+/// <see cref="PersonaTier"/>): each runs on a task and a client of its own, a policy step reads what they last published
+/// and never waits for them, and only the policy's client pauses or stops the run for the engine. The goal has two
+/// levels: the standing goal (from game_start and game_goal, a new long goal of the orientation tier, a persistent impulse
+/// of the persona) and the goal the policy pursues, which is the standing goal unless a momentary goal of the persona is in
+/// flight; the next orientation pass ends that. What a tier says about the goal is applied by the run, and only while the
+/// goal is still the one the tier read when its turn began.
 /// </summary>
 public sealed class GameRun
 {
@@ -90,6 +97,7 @@ public sealed class GameRun
     private FrameProducer? _producer;
     private WorldModelTier? _world;
     private OrientationTier? _orientation;
+    private PersonaTier? _persona;
     private Task _loop = Task.CompletedTask;
     private ITimer? _monitor;
 
@@ -100,8 +108,22 @@ public sealed class GameRun
     // Shared state, under _lock.
     private RunState _state = RunState.Idle;
     private string? _pauseReason, _stopReason, _message;
-    private string _goal;
-    private bool _goalChanged;
+    /// <summary>
+    /// The goal the policy pursues, the standing goal, and whether the first is a momentary goal of the persona that the
+    /// next orientation pass ends (otherwise the two are the same). Under <see cref="_lock"/>.
+    /// </summary>
+    private string _goal, _standingGoal;
+    private bool _momentary;
+
+    /// <summary>
+    /// How often the goal the policy pursues was set, and the count of the setting the policy was last told. Counts, not a
+    /// flag: a goal set while the turn that tells the goal before it is in flight must not be marked as told by that turn's
+    /// answer. Under <see cref="_lock"/>.
+    /// </summary>
+    private int _goalVersion, _goalTold;
+
+    /// <summary>What the persona wants looked at: a <c>focus:</c> line of the next policy turn. Under <see cref="_lock"/>.</summary>
+    private string? _focus;
     private bool _userPaused;
     private long _userBaseline = long.MinValue, _lastUserInput = long.MinValue;
     private string? _enginePause;
@@ -156,7 +178,7 @@ public sealed class GameRun
         _p = parts;
         _c = settings.Driver;
         _time = parts.Time;
-        _goal = settings.Goal;
+        _goal = _standingGoal = settings.Goal;
         _ring = new FrameRing(_c.RingFrames, _c.ChangeThreshold);
         _tierStop = CancellationTokenSource.CreateLinkedTokenSource(_shutdown.Token);
     }
@@ -166,6 +188,9 @@ public sealed class GameRun
 
     /// <summary>The orientation tier of this run; null when it runs without one.</summary>
     public OrientationTier? Orientation => _orientation;
+
+    /// <summary>The persona tier of this run; null when it runs without one.</summary>
+    public PersonaTier? Persona => _persona;
 
     /// <summary>The run's frame memory: the newest <c>ringFrames</c> frames the capture timer took.</summary>
     public FrameRing Frames => _ring;
@@ -225,7 +250,8 @@ public sealed class GameRun
             change_threshold = _c.ChangeThreshold,
             episode = _p.Episode != null,
             world_model = _p.WorldEngine != null,
-            orientation = _p.OrientationEngine != null
+            orientation = _p.OrientationEngine != null,
+            persona = _p.PersonaEngine != null
         });
         _p.Episode?.Start(new
         {
@@ -247,12 +273,19 @@ public sealed class GameRun
         if (_p.WorldEngine != null)
         {
             _world = new WorldModelTier(_c, _s.Brief, _p.WorldEngine, _ring, _p.Episode, _p.Recorder, _time, RunMs, _s.KeepAliveMs);
-            _world.Start(_tierStop.Token);
         }
+        if (_p.PersonaEngine != null)
+        {
+            _persona = new PersonaTier(_c, _s.Brief, _p.PersonaEngine, _world, _p.Episode, _p.Recorder, _time, RunMs, CurrentGoal, ApplyImpulse, _s.KeepAliveMs);
+            // A salient event of the world model is the persona's stimulus; without a world model only game_say is.
+            if (_world != null) _world.SalientPublished = _persona.Salient;
+            _persona.Start(_tierStop.Token);
+        }
+        _world?.Start(_tierStop.Token);
         if (_p.OrientationEngine != null)
         {
-            _orientation = new OrientationTier(_c, _s.Brief, _p.OrientationEngine, _world, _p.Episode, _p.Recorder, _time, RunMs, CurrentGoal, ReplaceGoal,
-                () => State == RunState.Running, _s.KeepAliveMs, _s.OrientationTriggerGapMs);
+            _orientation = new OrientationTier(_c, _s.Brief, _p.OrientationEngine, _world, _p.Episode, _p.Recorder, _time, RunMs, CurrentGoal, SettleGoal,
+                () => State == RunState.Running, _s.KeepAliveMs, _s.OrientationTriggerGapMs, _persona);
             _orientation.Start(_tierStop.Token);
         }
         _loop = Task.Run(LoopAsync);
@@ -260,10 +293,13 @@ public sealed class GameRun
 
     private double RunMs() => _time.GetElapsedTime(_startedAt).TotalMilliseconds;
 
-    private string CurrentGoal()
+    private GoalView CurrentGoal()
     {
-        lock (_lock) return _goal;
+        lock (_lock) return View();
     }
+
+    /// <summary>The goal as a tier reads it; under <see cref="_lock"/>.</summary>
+    private GoalView View() => new(_goal, _standingGoal, _momentary);
 
     /// <summary>
     /// The capture timer's question before every tick: the geometry of the frame to take, or null while none is taken (the run
@@ -314,29 +350,140 @@ public sealed class GameRun
         Evaluate(_p.Window.Probe(), "game_start");
     }
 
+    /// <summary>game_goal: a new standing goal, which also ends a momentary goal of the persona.</summary>
     public void SetGoal(string goal)
-    {
-        lock (_lock) AssignGoal(goal);
-    }
-
-    /// <summary>
-    /// The same as <see cref="SetGoal"/>, but only while the goal still is <paramref name="was"/>: the orientation tier
-    /// answers the goal it read when its pass began, and a goal the supervisor set meanwhile is not replaced by that answer.
-    /// </summary>
-    public bool ReplaceGoal(string was, string goal)
     {
         lock (_lock)
         {
-            if (!string.Equals(_goal, was, StringComparison.Ordinal)) return false;
+            _standingGoal = goal;
+            _momentary = false;
             AssignGoal(goal);
-            return true;
         }
+    }
+
+    /// <summary>
+    /// An orientation pass's word on the goal, applied only while the goal still is what the pass read
+    /// (<paramref name="seen"/>): a goal set while the pass was in flight is not replaced by its answer. A new long goal
+    /// becomes the standing goal and the goal the policy pursues (naming the persona's momentary goal makes that one the
+    /// standing goal). Without one, a momentary goal in flight ends and the standing goal counts again. The policy is told
+    /// through the same path as after game_goal.
+    /// </summary>
+    internal GoalSettled SettleGoal(GoalView seen, string? newLongGoal)
+    {
+        lock (_lock)
+        {
+            if (View() != seen)
+            {
+                var hadWord = seen.Momentary || (newLongGoal != null && !string.Equals(newLongGoal, seen.Standing, StringComparison.Ordinal));
+                return new GoalSettled(hadWord ? "goal kept: it was replaced during the pass" : null, _goal, null, null);
+            }
+            if (newLongGoal != null && !string.Equals(newLongGoal, _standingGoal, StringComparison.Ordinal))
+            {
+                var same = string.Equals(_goal, newLongGoal, StringComparison.Ordinal);
+                var was = same ? _standingGoal : _goal;
+                _standingGoal = newLongGoal;
+                _momentary = false;
+                if (same) Changed();
+                else AssignGoal(newLongGoal);
+                return new GoalSettled("goal: " + newLongGoal, newLongGoal, was, null);
+            }
+            if (_momentary)
+            {
+                var was = _goal;
+                _momentary = false;
+                AssignGoal(_standingGoal);
+                return new GoalSettled("goal: " + _standingGoal + " (the standing goal again)", _standingGoal, was, "momentary_over");
+            }
+            return new GoalSettled(null, _goal, null, null);
+        }
+    }
+
+    /// <summary>
+    /// The supervisor's part of a persona turn: what the run does with the impulse, and the text of that for the turn's
+    /// record (null: nothing). A goal goes through the same path as after game_goal, and only while the goal still is what
+    /// the turn read (<paramref name="seen"/>); a persistent one becomes the standing goal, a momentary one counts until
+    /// the next orientation pass. An attention impulse becomes a <c>focus:</c> line of the next policy turn; a note joins
+    /// the run's notes, where the policy's own <c># note</c> goes. A goal impulse that names its goal as <c>target</c>
+    /// is a goal all the same: the format has both fields for every kind, and the live model was seen to pick that one.
+    /// </summary>
+    internal string? ApplyImpulse(PersonaImpulse impulse, GoalView seen)
+    {
+        switch (impulse.Kind)
+        {
+            case PersonaPrompt.GoalChange or PersonaPrompt.GoalAdjust:
+                if ((impulse.NewGoal ?? impulse.Target) is not { } goal) return "nothing: the impulse names no new_goal";
+                var persistent = impulse.Durability == PersonaPrompt.Persistent;
+                string was;
+                lock (_lock)
+                {
+                    if (View() != seen) return "goal kept: it was replaced during the turn";
+                    var same = string.Equals(_goal, goal, StringComparison.Ordinal);
+                    // Already the goal, and nothing to make of it: a momentary goal stays momentary, a standing one standing.
+                    if (same && !(persistent && _momentary)) return "goal unchanged";
+                    was = same ? _standingGoal : _goal;
+                    if (persistent) _standingGoal = goal;
+                    // A momentary goal that is the standing goal is no override: the standing goal simply counts again.
+                    _momentary = !persistent && !string.Equals(goal, _standingGoal, StringComparison.Ordinal);
+                    if (same) Changed();
+                    else AssignGoal(goal);
+                }
+                _p.Recorder.Event(OrientationTier.GoalEvent, new { by = EpisodeTiers.Persona, kind = impulse.Kind, durability = impulse.Durability, goal, was });
+                return $"goal: {goal} ({impulse.Durability})";
+            case PersonaPrompt.Attention:
+                if (impulse.Target is not { } target) return "nothing: the impulse names no target";
+                lock (_lock)
+                {
+                    _focus = PersonaTier.Line(target, PersonaPrompt.TargetChars);
+                    Changed();
+                }
+                return "focus: " + target;
+            case PersonaPrompt.Note:
+                if (impulse.Target is not { } note) return "nothing: the impulse names no target";
+                lock (_lock)
+                {
+                    _memory.AddNote(PersonaTier.Line(note, PersonaPrompt.TargetChars));
+                    Changed();
+                }
+                return "note: " + note;
+            default:
+                return null;
+        }
+    }
+
+    /// <summary>
+    /// game_say: a line of the player for the persona. Answers with the persona's reply, or as queued when the reply does not
+    /// come within <paramref name="wait"/> (it then shows in the status, and its turn is an <c>impulse</c> record of the
+    /// episode). Null when the run has no persona tier. Text is not input: nothing here touches the game or the pause states.
+    /// </summary>
+    public async Task<PersonaSayResult?> SayAsync(string text, string source, TimeSpan wait)
+    {
+        if (_persona is not { } persona) return null;
+        var say = persona.Say(text, source);
+        PersonaSayResult result;
+        try
+        {
+            var outcome = await say.Answer.WaitAsync(wait, _time);
+            result = new PersonaSayResult(false, outcome.Answer, outcome.Error);
+        }
+        catch (TimeoutException)
+        {
+            result = new PersonaSayResult(true, null, null);
+        }
+        _p.Episode?.Say(new EpisodeSay
+        {
+            Text = say.Text,
+            Source = source,
+            Speech = result.Answer?.Speech,
+            Impulse = result.Answer?.Impulse.ToJson(),
+            Queued = result.Queued
+        });
+        return result;
     }
 
     private void AssignGoal(string goal)
     {
         _goal = goal;
-        _goalChanged = true;
+        _goalVersion++;
         Changed();
     }
 
@@ -603,6 +750,7 @@ public sealed class GameRun
             _p.Input.ReleaseAll();
             _tierStop.Cancel();
             if (_world != null) await _world.StopAsync();
+            if (_persona != null) await _persona.StopAsync();
             if (_orientation != null) await _orientation.StopAsync();
             if (_producer != null) await _producer.DisposeAsync();
             await DeleteSessionAsync();
@@ -627,7 +775,8 @@ public sealed class GameRun
                 idle_steps = _idleSteps,
                 frames = _ring.LastSeq,
                 world_turns = _world?.Turns,
-                orientation_passes = _orientation?.Passes
+                orientation_passes = _orientation?.Passes,
+                persona_turns = _persona?.Turns
             });
         }
     }
@@ -934,7 +1083,7 @@ public sealed class GameRun
         bool news;
         lock (_lock)
         {
-            news = _goalChanged;
+            news = _goalVersion != _goalTold || _focus != null;
         }
         // A world state the policy has not been told that carries a salient event is news too: the watcher saw what the
         // change gate did not (the gate looks at the whole picture; a heart less is a few pixels).
@@ -961,11 +1110,12 @@ public sealed class GameRun
         _idling = false;
         var segmentStart = _segmentPending;
         string text;
-        bool goalSent;
+        int goalSent;
         int worldSent;
+        string? focusSent;
         lock (_lock)
         {
-            text = ComposeText(segmentStart, out goalSent, out worldSent);
+            text = ComposeText(segmentStart, out goalSent, out worldSent, out focusSent);
         }
         var countBefore = _messages;
         var capture = new StepCapture(frame.Seq, frame.Utc, Ms(frame.Timestamp, _time.GetTimestamp()), frame.Changed, frame.Diff);
@@ -990,9 +1140,11 @@ public sealed class GameRun
         _messages = turn.SessionMessages ?? countBefore + 2;
         _pendingNote = null;
         _worldTold = worldSent;
-        if (goalSent)
+        lock (_lock)
         {
-            lock (_lock) _goalChanged = false;
+            // What this turn told, and no more: a goal set or a focus named while it was in flight is told by the next one.
+            if (goalSent > _goalTold) _goalTold = goalSent;
+            if (focusSent != null && ReferenceEquals(_focus, focusSent)) _focus = null;
         }
         if (segmentStart)
         {
@@ -1135,13 +1287,18 @@ public sealed class GameRun
     /// empty when there is none of these. The state's line shows its age, the seconds since it was published: the policy
     /// reads what the world tier last said and never waits for it.
     /// </summary>
-    private string ComposeText(bool segmentStart, out bool goalSent, out int worldSent)
+    private string ComposeText(bool segmentStart, out int goalSent, out int worldSent, out string? focusSent)
     {
-        goalSent = segmentStart || _goalChanged;
+        // The goal's count this text tells: the carry-over of a segment start names the goal as it is, as a new goal does.
+        var goalNew = _goalVersion != _goalTold;
+        goalSent = segmentStart || goalNew ? _goalVersion : _goalTold;
         worldSent = _worldTold;
-        var parts = new List<string>(4);
+        focusSent = _focus;
+        var parts = new List<string>(5);
         if (segmentStart) parts.Add(_memory.CarryOver(_goal, _time.GetElapsedTime(_startedAt).TotalSeconds, _steps));
-        else if (_goalChanged) parts.Add("new goal: " + _goal);
+        else if (goalNew) parts.Add("new goal: " + _goal);
+        // What the persona wants looked at, told once.
+        if (_focus != null) parts.Add("focus: " + _focus);
         if (_world?.Latest is { } world && (segmentStart || world.Turn != _worldTold))
         {
             parts.Add(world.Line(_time));
@@ -1239,8 +1396,12 @@ public sealed class GameRun
                     Remember(new DesiredState(), pointer: false, idle: false);
                     break;
             }
-            _memory.AddAction(line.Trim());
-            _memory.AddNote(action.Note);
+            // Under the lock: the persona's notes come in from its own task.
+            lock (_lock)
+            {
+                _memory.AddAction(line.Trim());
+                _memory.AddNote(action.Note);
+            }
             return "applied";
         }
         catch (ToolException ex)
@@ -1352,6 +1513,7 @@ public sealed class GameRun
                 Reason = _state == RunState.Paused ? _pauseReason : _state == RunState.Stopped ? _stopReason : null,
                 Message = _state == RunState.Stopped ? _message : null,
                 Goal = _goal,
+                StandingGoal = _momentary ? _standingGoal : null,
                 Window = _s.WindowHandle,
                 Profile = _s.Profile,
                 Steps = _steps,
@@ -1359,6 +1521,7 @@ public sealed class GameRun
                 FramesCaptured = _ring.LastSeq,
                 World = _world?.Status(),
                 Orientation = _orientation?.Status(),
+                Persona = _persona?.Status(),
                 StepsPerSecond = Math.Round(_stats.StepsPerSecond(now, _time.TimestampFrequency, 10_000, age), 2),
                 StepTimes = _stats.Summary(),
                 LastActions = _memory.Recent.ToList(),
@@ -1406,6 +1569,15 @@ public sealed record RunStatus
 
     /// <summary>The orientation tier: its passes, the goal's status, its note and its summary; null without the tier.</summary>
     public object? Orientation { get; init; }
+
+    /// <summary>The persona tier: its turns, and what it last said and wanted with what the run did about it; null without the tier.</summary>
+    public object? Persona { get; init; }
+
+    /// <summary>
+    /// While <see cref="Goal"/> is a momentary goal of the persona: the standing goal, which counts again after the next
+    /// orientation pass. Null otherwise (the goal is the standing goal).
+    /// </summary>
+    public string? StandingGoal { get; init; }
 
     public double StepsPerSecond { get; init; }
     public object? StepTimes { get; init; }
@@ -1461,6 +1633,8 @@ public sealed record RunStatus
         idle_steps = IdleSteps,
         frames_captured = FramesCaptured,
         world = World,
-        orientation = Orientation
+        orientation = Orientation,
+        persona = Persona,
+        standing_goal = StandingGoal
     };
 }

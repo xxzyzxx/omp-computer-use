@@ -1,8 +1,9 @@
-using System.Security.Cryptography;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using System.Text.RegularExpressions;
 using PlaywrightWindows.Mcp.Game;
+using static FlaUI.Mcp.Game.Tests.TierRig;
+using Rig = FlaUI.Mcp.Game.Tests.TierRig;
 
 namespace FlaUI.Mcp.Game.Tests;
 
@@ -14,199 +15,6 @@ namespace FlaUI.Mcp.Game.Tests;
 /// </summary>
 public class TierTests
 {
-    private static readonly System.Drawing.Size Client = new(1280, 720);
-
-    private sealed class Window : IGameWindow
-    {
-        public volatile bool Foreground = true;
-        public string Handle => "w1";
-        public WindowProbe Probe() => new(true, true, Foreground, false, Client.Width, Client.Height);
-    }
-
-    /// <summary>A recorder with a run folder (the tiers persist into it) that keeps the steps, the events and the tier lines.</summary>
-    private sealed class Log : IRunRecorder
-    {
-        private readonly List<StepRecord> _steps = new();
-        private readonly List<(string Kind, JsonObject Details)> _events = new();
-        private readonly List<JsonObject> _tiers = new();
-
-        public string? Folder { get; } = Directory.CreateDirectory(Path.Combine(Path.GetTempPath(), "tiers-" + Guid.NewGuid().ToString("N")[..8])).FullName;
-        public void Event(string kind, object details) { lock (_events) _events.Add((kind, JsonSerializer.SerializeToNode(details)!.AsObject())); }
-        public void Step(StepRecord step, FrameEntry? frame) { lock (_steps) _steps.Add(step); }
-        public void Tier(string tier, object record)
-        {
-            var line = JsonSerializer.SerializeToNode(record)!.AsObject();
-            line["tier"] = tier;
-            lock (_tiers) _tiers.Add(line);
-        }
-        public void Dispose() { }
-        public StepRecord[] Steps() { lock (_steps) return _steps.ToArray(); }
-        public (string Kind, JsonObject Details)[] Events() { lock (_events) return _events.ToArray(); }
-        public JsonObject[] Tiers(string tier) { lock (_tiers) return _tiers.Where(t => t["tier"]!.GetValue<string>() == tier).ToArray(); }
-    }
-
-    private static string WorldJson(string state, params (string Kind, string Text, bool Salient)[] events) => JsonSerializer.Serialize(new
-    {
-        state,
-        events = events.Select(e => new { kind = e.Kind, text = e.Text, salient = e.Salient }),
-        predict = new[] { "nothing moves" },
-        check = new { verdict = "unclear", text = "" }
-    });
-
-    private static string OrientationJson(string summary, string status, string? newGoal = null, string? note = null)
-    {
-        var reply = new JsonObject { ["summary_update"] = summary, ["goal_status"] = status };
-        if (newGoal != null) reply["new_long_goal"] = newGoal;
-        if (note != null) reply["plan_note"] = note;
-        return reply.ToJsonString();
-    }
-
-    private sealed class Rig : IAsyncDisposable
-    {
-        public readonly ScriptedEngine Engine = new();
-        public readonly VisionLoopTests.PictureFrames Frames = new();
-        public readonly VisionLoopTests.Input Input = new();
-        public readonly Window Window = new();
-        public readonly Log Log = new();
-        private readonly List<ScriptedTurn> _world = new(), _orientation = new(), _policy = new();
-        private readonly List<(string Session, string Reply)> _worldReplies = new();
-        private readonly List<IAsyncDisposable> _clients = new();
-        public Func<ScriptedTurn, int, ScriptedReply> World = (_, n) => new ScriptedReply(WorldJson($"state {n}"));
-        public Func<ScriptedTurn, int, ScriptedReply> Orientation = (_, n) => new ScriptedReply(OrientationJson($"summary {n}", "on_track"));
-        public Func<ScriptedTurn, string> Policy = _ => "w";
-        public EpisodeLog? Episode;
-        public GameRun? Run;
-
-        public Rig()
-        {
-            Engine.OnTurn = Answer;
-            Current.Value = this;
-        }
-
-        /// <summary>What the rig has seen so far, for the message of a wait that timed out.</summary>
-        public string Describe()
-        {
-            string Lines(string tier) => string.Join(" ", Log.Tiers(tier).Select(l => $"{l["outcome"]!.GetValue<string>()}@{l["at_ms"]!.GetValue<double>():0}"));
-            var status = Run?.Status();
-            return $"state {status?.State} {status?.Reason} steps {status?.Steps} idle {status?.IdleSteps} frames {status?.FramesCaptured}; policy turns {PolicyTurns().Length}; "
-                + $"world [{Lines("world")}]; orientation [{Lines("orientation")}]; engine requests {Engine.Requests.Count} on {Engine.Requests.Select(r => r.Connection).Distinct().Count()} connections, "
-                + $"sessions created {Engine.SessionsCreated}";
-        }
-
-        private ScriptedReply Answer(ScriptedTurn turn)
-        {
-            switch (turn.Schema)
-            {
-                case WorldModelPrompt.SchemaName:
-                    lock (_world)
-                    {
-                        _world.Add(turn);
-                        var reply = World(turn, _world.Count);
-                        _worldReplies.Add((turn.Session, reply.Text));
-                        return reply;
-                    }
-                case OrientationPrompt.SchemaName:
-                    lock (_orientation)
-                    {
-                        _orientation.Add(turn);
-                        return Orientation(turn, _orientation.Count);
-                    }
-                default:
-                    if (!turn.HasImage) return new ScriptedReply("ok");
-                    lock (_policy) _policy.Add(turn);
-                    return new ScriptedReply(Policy(turn), DelayMs: 5);
-            }
-        }
-
-        public ScriptedTurn[] WorldTurns() { lock (_world) return _world.ToArray(); }
-        public (string Session, string Reply)[] WorldReplies() { lock (_world) return _worldReplies.ToArray(); }
-        public ScriptedTurn[] OrientationTurns() { lock (_orientation) return _orientation.ToArray(); }
-        public ScriptedTurn[] PolicyTurns() { lock (_policy) return _policy.ToArray(); }
-
-        /// <summary>The world-state lines the policy was told, as (age in seconds, JSON), in order.</summary>
-        public (double Age, string Json)[] Told() => PolicyTurns().Select(t => t.Text ?? "").SelectMany(text => text.Split('\n'))
-            .Select(line => Regex.Match(line, @"^world-state \(age (\d+\.\d) s\): (\{.*\})$")).Where(m => m.Success)
-            .Select(m => (double.Parse(m.Groups[1].Value, System.Globalization.CultureInfo.InvariantCulture), m.Groups[2].Value)).ToArray();
-
-        public GameRun Start(Action<GameDriverConfig>? configure = null, bool world = true, bool orientation = false, bool episode = false, int triggerGapMs = 0)
-        {
-            var config = new GameDriverConfig
-            {
-                FirstTokenTimeoutMs = 2000, TurnTimeoutMs = 4000, FrameIntervalMs = 50, IdleRecheckMs = 50, WorldModelMinIntervalMs = 100,
-                OrientationIntervalS = 3600
-            };
-            config.Engine.Url = Engine.Url;
-            config.Engine.Model = "scripted-model";
-            configure?.Invoke(config);
-            config.Normalize(new List<string>());
-            if (episode) Episode = new EpisodeLog(Log.Folder!);
-            var rules = new ActionRules { LookUnit = config.LookUnit, MaxLook = config.MaxLook, PointerSpace = config.PointerSpace };
-            SessionEngine Client()
-            {
-                var client = new SessionEngine(Engine.Url, null);
-                _clients.Add(client);
-                return client;
-            }
-            Run = new GameRun(new RunSettings
-            {
-                Goal = "reach the exit",
-                Driver = config,
-                Rules = rules,
-                SystemPrompt = SystemPrompt.Build(rules, "a test game", worldState: world),
-                Brief = "a test game",
-                MaxSeconds = 60,
-                KeepAliveMs = 200,
-                MonitorMs = 10,
-                PausePollMs = 10,
-                OrientationTriggerGapMs = triggerGapMs
-            }, new RunParts
-            {
-                Engine = Client(), Window = Window, Frames = Frames, Input = Input, User = new VisionLoopTests.Nobody(), Recorder = Log, Episode = Episode,
-                WorldEngine = world ? Client() : null, OrientationEngine = orientation ? Client() : null
-            });
-            Run.Start();
-            return Run;
-        }
-
-        public async Task StopAsync()
-        {
-            await Run!.StopAsync(StopReasons.Stopped, "test end", TimeSpan.FromSeconds(8));
-            await Run.Completion.WaitAsync(TimeSpan.FromSeconds(8));
-        }
-
-        public async ValueTask DisposeAsync()
-        {
-            if (Run != null)
-            {
-                await Run.StopAsync(StopReasons.Stopped, "test end", TimeSpan.FromSeconds(8));
-                Run.Abort();
-            }
-            Episode?.Dispose();
-            foreach (var client in _clients) await client.DisposeAsync();
-            Engine.Dispose();
-            try { Directory.Delete(Log.Folder!, true); } catch (IOException) { /* left to the temp cleaner */ }
-        }
-    }
-
-    /// <summary>The rig of the test that is running, so that a wait that times out can say what the rig saw.</summary>
-    private static readonly AsyncLocal<Rig?> Current = new();
-
-    /// <summary>
-    /// Waits for the rig to get somewhere. The time is generous on purpose: on the development machine a new loopback
-    /// connection now and then stalls for seconds, a turn caught by it fails, and the tier tries again after its pause.
-    /// </summary>
-    private static async Task Until(Func<bool> condition, int timeoutMs = 15000, string what = "condition")
-    {
-        var end = Environment.TickCount64 + timeoutMs;
-        while (!condition())
-        {
-            if (Environment.TickCount64 >= end) Assert.Fail($"Timed out waiting for: {what} ({Current.Value?.Describe()})");
-            await Task.Delay(5);
-        }
-    }
-
-    private static string Sha(byte[] bytes) => Convert.ToHexString(SHA256.HashData(bytes)).ToLowerInvariant();
-
     // ---- the session both tiers stand on ----
 
     private static FrameEntry[] SomeFrames(int count)
@@ -229,14 +37,6 @@ public class TierTests
     };
 
     private static readonly Func<IReadOnlyList<TurnMessage>?> NoOpening = () => null;
-
-    /// <summary>TIER_KEEP_EPISODES=&lt;folder&gt; keeps the episodes of the session tests for the replay harness, each under its name.</summary>
-    private static void Keep(string folder, string name)
-    {
-        if (Environment.GetEnvironmentVariable("TIER_KEEP_EPISODES") is not { Length: > 0 } keep) return;
-        var target = Directory.CreateDirectory(Path.Combine(keep, name)).FullName;
-        foreach (var file in Directory.GetFiles(folder)) File.Copy(file, Path.Combine(target, Path.GetFileName(file)), overwrite: true);
-    }
 
     [Fact]
     public async Task Session_IsCreatedWithItsFormat_CutBackAtItsBudget_AndSendsItsLastExchangesAgain_AllOfItInTheEpisodeAsSent()
@@ -701,6 +501,12 @@ public class TierTests
         var text = OrientationTier.Input("g", "", many, null, 100);
         Assert.Contains($"events since the last pass: {many.Length}\n- (5 earlier ones left out)\n- at 6 s other: event 6\n", text);
         Assert.DoesNotContain("event 5\n", text);
+        // With a persona: its momentary goal beside the standing one, and what it asked to remember.
+        Assert.Equal(
+            "goal: reach the exit\nmomentary goal by the persona: fight the zombie\nsummary so far: Found a chest.\nrunning for 75 s. events since the last pass: (none)\n" +
+            "latest state: (none)\npersona candidates: 2\n- our chest is behind the red door\n- the player dislikes caves",
+            OrientationTier.Input("reach the exit", "Found a chest.", Array.Empty<WorldEvent>(), null, 75, "fight the zombie",
+                new[] { "our chest is behind the red door", "the player dislikes caves" }));
     }
 
     [Fact]
@@ -888,6 +694,27 @@ public class TierTests
         await Until(() => run.Status().IdleSteps >= idle + 6 && run.World.Published >= published + 3, what: "six more idle steps and three more world states");
         Assert.Equal(1, run.Orientation!.Passes);
         Assert.Equal("idle", Assert.Single(rig.Log.Tiers("orientation"))["trigger"]!.GetValue<string>());
+    }
+
+    [Fact]
+    public async Task Run_AGoalSetWhileTheTurnThatTellsTheGoalBeforeItIsInFlight_IsToldByTheNextTurn()
+    {
+        await using var rig = new Rig();
+        // A policy turn is in flight for 150 ms: long enough for a second goal to arrive while the first is being told.
+        rig.PolicyDelayMs = 150;
+        var run = rig.Start(world: false);
+        await Until(() => rig.PolicyTurns().Length >= 2, what: "the policy under way");
+        int Told(string goal) => rig.PolicyLines().Count(lines => lines.Contains("new goal: " + goal));
+
+        run.SetGoal("open the chest");
+        await Until(() => Told("open the chest") == 1, what: "the turn that tells the first goal, at the engine");
+        // The tiers set goals at any moment; this one lands before the reply to that turn.
+        run.SetGoal("fight the zombie");
+        await Until(() => Told("fight the zombie") == 1, what: "the second goal told by the turn after");
+        await Until(() => rig.PolicyTurns().Length >= rig.PolicyLines().ToList().FindIndex(lines => lines.Contains("new goal: fight the zombie")) + 3, what: "two more turns");
+        await rig.StopAsync();
+        // Each goal was told once, in order, and the goal is the last one set.
+        Assert.Equal((1, 1, "fight the zombie"), (Told("open the chest"), Told("fight the zombie"), run.Status().Goal));
     }
 
     // ---- the three sessions of a run ----

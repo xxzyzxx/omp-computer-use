@@ -196,6 +196,26 @@ public sealed class GameDriverConfig
     [JsonPropertyName("orientationIntervalS")]
     public int OrientationIntervalS { get; set; } = 60;
 
+    /// <summary>
+    /// The persona tier: a fourth, text-only session that speaks for the character and gives it impulses (another goal for
+    /// now or for good, something to look at, something to remember). It takes a turn only when it is stimulated: by text
+    /// from <c>game_say</c>, or by a world-model event marked salient. On by default; without a stimulus it costs nothing.
+    /// </summary>
+    [JsonPropertyName("personaOn")]
+    public bool PersonaOn { get; set; } = true;
+
+    /// <summary>Who the character is, in a few sentences: its name, its temperament, how it stands to the player.</summary>
+    [JsonPropertyName("personaBrief")]
+    public string PersonaBrief { get; set; } = PersonaPrompt.DefaultBrief;
+
+    /// <summary>
+    /// No two persona turns start closer than this; stimuli that arrive meanwhile are answered together by the next turn.
+    /// 2000: a burst of events or several lines from the player become one reply, and the persona cannot be driven faster
+    /// than a person reads its speech.
+    /// </summary>
+    [JsonPropertyName("personaMinIntervalMs")]
+    public int PersonaMinIntervalMs { get; set; } = 2000;
+
     /// <summary>Every n-th frame goes into the run folder; 0 = none (S11).</summary>
     [JsonPropertyName("saveFrames")]
     public int SaveFrames { get; set; }
@@ -275,6 +295,8 @@ public sealed class GameDriverConfig
         WorldModelKeepTurns = Clamp("worldModelKeepTurns", WorldModelKeepTurns, 0, 64);
         WorldModelMinIntervalMs = Clamp("worldModelMinIntervalMs", WorldModelMinIntervalMs, 0, 60_000);
         OrientationIntervalS = Clamp("orientationIntervalS", OrientationIntervalS, 1, 86_400);
+        PersonaMinIntervalMs = Clamp("personaMinIntervalMs", PersonaMinIntervalMs, 0, 600_000);
+        if (string.IsNullOrWhiteSpace(PersonaBrief)) PersonaBrief = PersonaPrompt.DefaultBrief;
         if (double.IsNaN(ChangeThreshold) || ChangeThreshold is < 0 or > 255)
         {
             notes.Add($"gameDriver.changeThreshold {ChangeThreshold} is outside 0..255, using 2");
