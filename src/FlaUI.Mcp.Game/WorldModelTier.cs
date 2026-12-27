@@ -48,6 +48,19 @@ public static class WorldModelPrompt
 
     public static readonly IReadOnlyList<string> EventKinds = new[] { "damage", "death", "discovery", "mob", "chat", "block_change", "prediction_miss", "other" };
 
+    /// <summary>
+    /// The kinds of event that can be salient. A salient event ends the policy's idling, stimulates the persona and, for
+    /// damage and death, begins the combat burst, so it has to be rare. The other three kinds are never salient, whatever a
+    /// reply marks: <c>block_change</c> and <c>other</c> are what a model reaches for when nothing of note happened (on the
+    /// game test target the live model marked every one of 113 reports of a bar that moves by itself as a salient
+    /// block_change, which kept the persona turning at its rate limit and the policy from ever idling), and a
+    /// <c>prediction_miss</c> is the watcher's own bookkeeping, which the run counts itself (<see cref="PredictionCheck"/>).
+    /// </summary>
+    public static readonly IReadOnlyList<string> SalientKinds = new[] { "damage", "death", "discovery", "mob", "chat" };
+
+    /// <summary>True when an event of that kind marked salient counts as salient.</summary>
+    public static bool CanBeSalient(string? kind) => kind != null && SalientKinds.Contains(kind);
+
     public static readonly IReadOnlyList<string> Verdicts = new[] { "confirmed", "refuted", "unclear" };
 
     public static readonly string ResponseFormat = new JsonObject
@@ -114,8 +127,9 @@ public static class WorldModelPrompt
         b.Append("- state: what the newest picture shows, in one or two short sentences of at most ").Append(StateChars)
             .Append(" characters together: where the player is, what is near, and what the screen says (health, held item, an open menu).\n");
         b.Append("- events: what happened since the pictures before, at most ").Append(MaxEvents).Append(", each in at most ").Append(EventChars)
-            .Append(" characters; an empty list when nothing did. kind is one of ").Append(string.Join(", ", EventKinds))
-            .Append(". salient is true only for what the player must react to or will want to remember: damage, death, something new found, a prediction that failed.\n");
+            .Append(" characters; an empty list when nothing did, and when what moved before only goes on moving. kind is one of ").Append(string.Join(", ", EventKinds))
+            .Append(". salient is true only for what the player must react to at once or will want to remember: damage, death, a mob that is a threat, something found for the first time, a chat line for the player.")
+            .Append(" A block_change, a prediction_miss and an other are never salient, and nothing is salient twice. Most events are not salient.\n");
         b.Append("- predict: what the next pictures will show, at most ").Append(MaxPredictions).Append(" short sentences of at most ").Append(PredictChars).Append(" characters each.\n");
         b.Append("- check: your predictions of the turn before against these pictures: verdict ").Append(string.Join(", ", Verdicts))
             .Append(", and in at most ").Append(CheckChars).Append(" characters why; unclear when there were none.\n");
@@ -132,6 +146,72 @@ public static class WorldModelPrompt
     }
 }
 
+/// <summary>What the run made of a world turn's check: the verdict, whether it is a miss, the misses in a row after it, and whether one turn follows at once.</summary>
+public readonly record struct CheckOutcome(string Verdict, bool Miss, int MissesInRow, bool Immediate);
+
+/// <summary>
+/// The run's cross-check of the world model's own check. Every world reply says whether the predictions of the turn before
+/// held (<c>check.verdict</c>: confirmed, refuted, unclear). A refuted verdict is a prediction miss when the picture did not
+/// change between the prediction and the pictures that refuted it (the change detector saw no change: no frame since the
+/// predicting turn's newest one became a keyframe): the game did nothing that could have surprised the model, so its
+/// picture of the game was wrong. A refuted verdict after a change is the game moving on, not a miss.
+/// Misses in a row are counted until a confirmed verdict or the second unclear verdict in a row ends the row (one unclear
+/// verdict, or a refuted one after a change, leaves it as it is). From the third miss in a row
+/// (<see cref="RaiseAfter"/>) the tier's cadence is raised: that miss and every further one asks for one turn at once, on
+/// the next frame, whatever the cadence and however still the picture; the end of the row ends that. Pure state.
+/// </summary>
+public sealed class PredictionCheck
+{
+    public const string Confirmed = "confirmed", Refuted = "refuted", Unclear = "unclear";
+
+    /// <summary>Misses in a row from which every miss asks for a turn at once.</summary>
+    public const int RaiseAfter = 3;
+
+    /// <summary>Unclear verdicts in a row that end a row of misses.</summary>
+    public const int UnclearEnds = 2;
+
+    private int _inRow, _unclearInRow;
+
+    /// <summary>Misses in the run so far.</summary>
+    public int Misses { get; private set; }
+
+    public int ConfirmedCount { get; private set; }
+    public int RefutedCount { get; private set; }
+    public int UnclearCount { get; private set; }
+
+    /// <summary>Misses in a row now.</summary>
+    public int MissesInRow => _inRow;
+
+    /// <summary>The cadence is raised: three or more misses in a row.</summary>
+    public bool Raised => _inRow >= RaiseAfter;
+
+    /// <summary>
+    /// A world turn's verdict. <paramref name="predicted"/>: the turn before it made a prediction this one could check;
+    /// <paramref name="pixelChange"/>: the picture changed since that prediction.
+    /// </summary>
+    public CheckOutcome Observe(string? verdict, bool predicted, bool pixelChange)
+    {
+        switch (verdict)
+        {
+            case Confirmed:
+                ConfirmedCount++;
+                _inRow = _unclearInRow = 0;
+                return new CheckOutcome(Confirmed, false, 0, false);
+            case Refuted:
+                RefutedCount++;
+                _unclearInRow = 0;
+                if (!predicted || pixelChange) return new CheckOutcome(Refuted, false, _inRow, false);
+                Misses++;
+                _inRow++;
+                return new CheckOutcome(Refuted, true, _inRow, _inRow >= RaiseAfter);
+            default:
+                UnclearCount++;
+                if (++_unclearInRow >= UnclearEnds) _inRow = 0;
+                return new CheckOutcome(Unclear, false, _inRow, false);
+        }
+    }
+}
+
 /// <summary>
 /// The world-model tier: a session of its own, on a client of its own, that is shown the ring's frames and keeps a small
 /// JSON state of the game (what the picture shows, what happened, what it expects, whether its last expectation held). It
@@ -143,7 +223,9 @@ public static class WorldModelPrompt
 /// through (a heart less, a chat line), not for nothing at all. Every published reply goes to <c>world-state.json</c> in the
 /// run folder. The session is cut back at a quarter of the context budget and gets its last <c>worldModelKeepTurns</c>
 /// exchanges again; a session the engine lost is created again with its last state as the opening exchange and the newest
-/// frame as its first turn.
+/// frame as its first turn. Every reply's check of its own last predictions goes through the run's cross-check
+/// (<see cref="PredictionCheck"/>), which may ask for one turn at once. While the load governor has slowed the run
+/// (<c>skip</c>) the tier takes no turns: the frames stay unseen and the newest of them are its first turn afterwards.
 /// </summary>
 public sealed class WorldModelTier
 {
@@ -167,14 +249,22 @@ public sealed class WorldModelTier
     private readonly TierSession _session;
     private readonly object _lock = new();
     private readonly List<WorldEvent> _events = new();
+    private readonly PredictionCheck _check = new();
+    private readonly Func<bool>? _skip;
     private int _eventsDropped;
     private WorldState? _latest;
     private Task _loop = Task.CompletedTask;
-    private int _turns, _published, _failures;
+    private int _turns, _published, _failures, _skipped;
 
+    /// <summary>The keyframe of the newest frame of the last published turn, and whether that turn predicted anything: what the next check is held against.</summary>
+    private long _predictedKey;
+    private bool _predicted;
+
+    /// <summary><paramref name="skip"/>: true while the tier is to take no turns (the load governor has slowed the run); null never.</summary>
     public WorldModelTier(GameDriverConfig config, string? brief, IEngine engine, FrameRing ring, EpisodeLog? episode, IRunRecorder recorder, TimeProvider time,
-        Func<double> runMs, int keepAliveMs)
+        Func<double> runMs, int keepAliveMs, Func<bool>? skip = null)
     {
+        _skip = skip;
         _c = config;
         _ring = ring;
         _recorder = recorder;
@@ -218,6 +308,18 @@ public sealed class WorldModelTier
     public int Sessions => _session.Created;
     public int Rollovers => _session.Rollovers;
 
+    /// <summary>Turns that were due and not taken because the load governor had slowed the run.</summary>
+    public int Skipped => Volatile.Read(ref _skipped);
+
+    /// <summary>Prediction misses in the run so far (<see cref="PredictionCheck"/>).</summary>
+    public int PredictionMisses
+    {
+        get
+        {
+            lock (_lock) return _check.Misses;
+        }
+    }
+
     /// <summary>The events published after the first <paramref name="cursor"/> ones, and the cursor after them.</summary>
     public IReadOnlyList<WorldEvent> EventsSince(ref int cursor)
     {
@@ -254,6 +356,9 @@ public sealed class WorldModelTier
         // Nothing was shown yet, so the first frame is something to see; later "something" means a frame since the last turn is
         // not, thumbnail for thumbnail, the picture the session saw last.
         bool changed = false, something = true, stillExact = false, turned = false;
+        // A turn the cross-check asked for at once (a prediction miss in a raised row): it goes out with the next frame,
+        // whatever the cadence and however still the picture.
+        var atOnce = false;
         var retryMs = 0;
         try
         {
@@ -262,15 +367,24 @@ public sealed class WorldModelTier
                 stop.ThrowIfCancellationRequested();
                 var sinceLast = turned ? _time.GetElapsedTime(lastStart).TotalMilliseconds : double.MaxValue;
                 var pending = seen > sentThrough;
-                var due = pending && sinceLast >= retryMs
-                    && ((ticks >= _c.WorldModelCadenceTicks && something) || (changed && sinceLast >= _c.WorldModelMinIntervalMs));
+                var wanted = (ticks >= _c.WorldModelCadenceTicks && something) || ((changed || atOnce) && sinceLast >= _c.WorldModelMinIntervalMs);
+                var due = pending && sinceLast >= retryMs && wanted;
+                var skipping = _skip?.Invoke() == true;
+                if (due && skipping)
+                {
+                    // The run is slowed for the load of others: the turn that was due is not taken. Its frames stay unseen, and
+                    // the cadence counts again from here (a frame must come before the next turn can be due, and be skipped).
+                    if (ticks > 0) Interlocked.Increment(ref _skipped);
+                    ticks = 0;
+                    due = false;
+                }
                 if (!due)
                 {
                     // A changed frame the rate limit (or a failure's pause) holds back goes out when that has passed; otherwise
                     // the next frame decides.
                     double wait = _keepAliveMs;
-                    var held = pending && (changed || (ticks >= _c.WorldModelCadenceTicks && something));
-                    if (held) wait = Math.Clamp(Math.Max(retryMs, changed ? _c.WorldModelMinIntervalMs : 0) - sinceLast, 1, _keepAliveMs);
+                    var held = !skipping && pending && (changed || atOnce || (ticks >= _c.WorldModelCadenceTicks && something));
+                    if (held) wait = Math.Clamp(Math.Max(retryMs, changed || atOnce ? _c.WorldModelMinIntervalMs : 0) - sinceLast, 1, _keepAliveMs);
                     var entry = await _ring.NextAsync(seen, TimeSpan.FromMilliseconds(wait), _time, stop);
                     if (entry == null)
                     {
@@ -301,12 +415,12 @@ public sealed class WorldModelTier
                 }
                 lastStart = _time.GetTimestamp();
                 turned = true;
-                var turn = await TurnAsync(frames, stop);
+                var (turn, immediate) = await TurnAsync(frames, stop);
                 if (turn.Lost)
                 {
                     // The engine lost the session: a new one opens with the last state and is shown the newest frame.
                     frames = new List<FrameEntry> { frames[^1] };
-                    turn = await TurnAsync(frames, stop);
+                    (turn, immediate) = await TurnAsync(frames, stop);
                 }
                 if (turn.Dead) return;
                 if (turn.Outcome.StartsWith("engine:", StringComparison.Ordinal))
@@ -319,6 +433,8 @@ public sealed class WorldModelTier
                 sentThrough = seen;
                 ticks = 0;
                 changed = something = false;
+                // One turn at once per miss of a raised row; any other outcome of the turn that was asked for ends the asking.
+                atOnce = immediate;
                 var last = frames[^1];
                 stillKey = last.Keyframe;
                 stillExact = last.Seq == last.Keyframe || last.Diff is 0.0;
@@ -334,9 +450,16 @@ public sealed class WorldModelTier
         }
     }
 
-    private async Task<TierTurn> TurnAsync(List<FrameEntry> frames, CancellationToken stop)
+    private async Task<(TierTurn Turn, bool Immediate)> TurnAsync(List<FrameEntry> frames, CancellationToken stop)
     {
-        var turn = await _session.TurnAsync(frames, AgeLine(frames, _time.GetTimestamp()), Opening, null, null, stop);
+        CheckOutcome? check = null;
+        var turn = await _session.TurnAsync(frames, AgeLine(frames, _time.GetTimestamp()), Opening, null, reply =>
+        {
+            // Before the turn is logged: its record carries the verdict and what the run made of it.
+            var outcome = Check(reply, frames[^1]);
+            check = outcome;
+            return new TierNote(Check: outcome.Verdict, Miss: outcome.Miss);
+        }, stop);
         var number = Interlocked.Increment(ref _turns);
         if (turn.Reply is { } reply) Publish(number, reply, frames[^1]);
         else Interlocked.Increment(ref _failures);
@@ -345,12 +468,31 @@ public sealed class WorldModelTier
             turn = number,
             at_ms = Math.Round(_runMs(), 1),
             outcome = turn.Outcome,
+            check = check?.Verdict,
+            miss = check?.Miss,
+            misses_in_row = check?.MissesInRow,
+            at_once = check is { Immediate: true } ? true : (bool?)null,
             frames = frames.Select(f => f.Seq),
             ms = new { total = Math.Round(turn.TotalMs, 2), first_token = Math.Round(turn.FirstTokenMs, 2), decode = Math.Round(turn.DecodeMs, 2) },
             tokens = turn.Result?.Usage is { } u ? new { prompt = u.PromptTokens, cached = u.CachedTokens, completion = u.CompletionTokens } : null,
             messages = turn.Result?.SessionMessages
         });
-        return turn;
+        return (turn, check is { Immediate: true });
+    }
+
+    /// <summary>
+    /// The cross-check of a reply's verdict (<see cref="PredictionCheck"/>): held against whether the picture changed
+    /// between the newest frame of the turn that predicted and the newest frame of this one, and against whether that turn
+    /// predicted anything. This reply's own predictions are what the next turn's verdict is held against.
+    /// </summary>
+    private CheckOutcome Check(JsonObject reply, FrameEntry newest)
+    {
+        var verdict = Text(reply["check"]?["verdict"]);
+        CheckOutcome outcome;
+        lock (_lock) outcome = _check.Observe(verdict, _predicted, newest.Keyframe != _predictedKey);
+        _predicted = reply["predict"] is JsonArray { Count: > 0 };
+        _predictedKey = newest.Keyframe;
+        return outcome;
     }
 
     /// <summary>How old the turn's frames are, oldest first: the one line of text a world turn carries.</summary>
@@ -375,9 +517,11 @@ public sealed class WorldModelTier
             foreach (var item in list)
             {
                 if (item is not JsonObject one) continue;
-                var isSalient = one["salient"] is JsonValue flag && flag.TryGetValue<bool>(out var value) && value;
+                var kind = Text(one["kind"]) ?? "other";
+                // What the reply marks counts only for the kinds that can be salient.
+                var isSalient = one["salient"] is JsonValue flag && flag.TryGetValue<bool>(out var value) && value && WorldModelPrompt.CanBeSalient(kind);
                 salient |= isSalient;
-                events.Add(new WorldEvent(at, Text(one["kind"]) ?? "other", Text(one["text"]) ?? "", isSalient));
+                events.Add(new WorldEvent(at, kind, Text(one["text"]) ?? "", isSalient));
             }
         }
         var state = new WorldState(turn, json, Text(reply["state"]) ?? "", salient, _time.GetTimestamp(), newest.Seq);
@@ -419,6 +563,8 @@ public sealed class WorldModelTier
     public object Status()
     {
         var latest = Latest;
+        (int Misses, int InRow, bool Raised, int Confirmed, int Refuted, int Unclear) check;
+        lock (_lock) check = (_check.Misses, _check.MissesInRow, _check.Raised, _check.ConfirmedCount, _check.RefutedCount, _check.UnclearCount);
         return new
         {
             turns = Turns,
@@ -426,6 +572,11 @@ public sealed class WorldModelTier
             failures = Failures,
             sessions = Sessions,
             rollovers = Rollovers,
+            skipped_for_load = Skipped,
+            prediction_misses = check.Misses,
+            misses_in_row = check.InRow,
+            cadence_raised = check.Raised,
+            checks = new { confirmed = check.Confirmed, refuted = check.Refuted, unclear = check.Unclear },
             age_s = latest == null ? (double?)null : Math.Round(_time.GetElapsedTime(latest.PublishedAt).TotalSeconds, 1),
             state = latest?.State
         };

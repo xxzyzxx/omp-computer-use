@@ -413,9 +413,9 @@ public sealed class PersonaTier
             answer = new PersonaAnswer(Turns + 1, stimulus, speech, impulse, applied, _time.GetTimestamp());
             return applied;
         }
-        var turn = await _session.TurnAsync(Array.Empty<FrameEntry>(), text, Opening, stimulus, Apply, stop);
+        var turn = await _session.TurnAsync(Array.Empty<FrameEntry>(), text, Opening, stimulus, reply => new TierNote(Apply(reply)), stop);
         // The engine lost the session: a new one opens with the conversation memory, and the stimuli are asked again.
-        if (turn.Lost) turn = await _session.TurnAsync(Array.Empty<FrameEntry>(), text, Opening, stimulus, Apply, stop);
+        if (turn.Lost) turn = await _session.TurnAsync(Array.Empty<FrameEntry>(), text, Opening, stimulus, reply => new TierNote(Apply(reply)), stop);
         if (turn.Dead) _dead = true;
         _sentAt = turn.Result?.RequestStart ?? 0;
         var number = Interlocked.Increment(ref _turns);

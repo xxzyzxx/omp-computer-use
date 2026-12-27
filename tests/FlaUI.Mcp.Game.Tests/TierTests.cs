@@ -457,7 +457,8 @@ public class TierTests
         rig.World = (_, n) => new ScriptedReply(Volatile.Read(ref salient)
             ? WorldJson($"state {n}", ("damage", "a zombie hit the player", true))
             : WorldJson($"state {n}", ("other", "a leaf fell", false)));
-        var run = rig.Start(c => c.WorldModelMinIntervalMs = 0);
+        // Without the combat burst (its own tests are in SupervisorTests): this is about the one turn a salient event asks for.
+        var run = rig.Start(c => (c.WorldModelMinIntervalMs, c.BurstTicks) = (0, 0));
         await Until(() => run.Status().IdleSteps >= 2 && run.World!.Published >= 1, what: "the policy idling on a still picture");
         var answered = rig.PolicyTurns().Length;
 

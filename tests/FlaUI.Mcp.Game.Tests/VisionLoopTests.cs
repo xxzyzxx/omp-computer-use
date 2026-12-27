@@ -33,12 +33,18 @@ public class VisionLoopTests
 
         /// <summary>Added to <see cref="Picture"/> after every frame: a picture that changes by itself.</summary>
         public volatile int Drift;
+
+        /// <summary>
+        /// Every other frame is one level brighter: a picture that never stands still thumbnail for thumbnail and never
+        /// passes a change gate of 2 (a blinking cursor, a few pixels of a heart).
+        /// </summary>
+        public volatile bool Flutter;
         public int Grabs;
 
         public Task<GrabbedFrame> GrabAsync(FrameGeometry geometry, CancellationToken cancel)
         {
             var n = Interlocked.Increment(ref Grabs);
-            var level = (byte)Picture;
+            var level = (byte)(Picture + (Flutter && (n & 1) == 1 ? 1 : 0));
             if (Drift != 0) Picture = level + Drift;
             Array.Fill(_thumbnail, level);
             Array.Fill(_encoded, level);

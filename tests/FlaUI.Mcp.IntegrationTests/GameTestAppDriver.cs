@@ -234,7 +234,8 @@ public static unsafe class GameStateExtensions
 
 /// <summary>
 /// One GameTestApp process started by a test: launched with the given arguments, its window found by process
-/// id and window class, its side channel opened and its first frames drawn. Disposal kills it by PID.
+/// id and window class, its side channel opened and its first frames drawn. Disposal kills it by PID; a test host
+/// that ends without disposing takes it along (<see cref="TestChildren"/>).
 /// </summary>
 public sealed class GameTestAppProcess : IDisposable
 {
@@ -264,6 +265,7 @@ public sealed class GameTestAppProcess : IDisposable
         var process = Process.Start(psi) ?? throw new Exception($"Could not start {exe}");
         try
         {
+            TestChildren.Own(process);
             var sw = Stopwatch.StartNew();
             var hwnd = IntPtr.Zero;
             GameStateReader? reader = null;

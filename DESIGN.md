@@ -1025,11 +1025,96 @@ states (M10: no `user_input` pause, the held key stays held). Refusals: `no_run`
 `persona_off`, `bad_request`, `persona_failed` (the turn that carried the line failed, with
 the failure's name).
 
-The status gains `world` (`turns`, `published`, `failures`, `sessions`, `rollovers`, `state` and
+*The prediction self-check.* Every world reply says whether the predictions of the turn before
+held (`check.verdict`: confirmed, refuted, unclear). The verdict is written with the turn, in
+`run.jsonl` (`check`, `miss`, `misses_in_row`, `at_once`) and in the episode (`check`, `miss`),
+and the run cross-checks it against the pixels (`PredictionCheck`). The rule:
+
+- A refuted verdict is a *prediction miss* when the turn before predicted something and the
+  picture did not change between the prediction and the pictures that refuted it: no frame
+  after the predicting turn's newest one passed the change gate (it has the same keyframe). The
+  game did nothing that could have surprised the model, so its picture of the game was wrong.
+  A refuted verdict after a change is the game moving on, and no miss.
+- Misses are counted in the status (`world.prediction_misses`) and in a row. A confirmed verdict
+  ends the row; so does the second unclear verdict in a row. One unclear verdict, and a refuted
+  one after a change, leave the row as it is.
+- From the third miss in a row the world tier's cadence is raised: that miss and every further
+  one asks for one turn at once, which goes out with the next captured frame whatever
+  `worldModelCadenceTicks` says and however still the picture is (the rate limit
+  `worldModelMinIntervalMs` still holds). When the row ends, the cadence is the usual one again.
+
+*What can be salient.* A salient event ends the policy's idling, stimulates the persona and, for
+damage and death, begins the combat burst, so it has to be rare. Only events of the kinds
+damage, death, discovery, mob and chat can be salient; a `salient: true` on a block_change, a
+prediction_miss or an other does not count (the reply itself is kept and told as it was
+written). The world prompt says the same: salient is for what the player must react to at once
+or will want to remember, the three kinds are never salient, nothing is salient twice, most
+events are not. This is the outcome of a tuning pass on the game test target (there are no
+Minecraft frames to tune on): with the prompt before it, the live model reported the bar that
+moves by itself in that scene as a salient block_change in 113 of 114 world turns of a 60 s
+run, which made the persona take 29 turns (its rate limit) and kept the policy from idling;
+with this prompt, the same model marked 0 of 32 events salient on the same frames, and a 90 s
+run had 0 salient events in 173 world turns and one persona turn, the one the player's line
+asked for. `changeThreshold` stays 2.0: the test target's still scene differs by exactly 0
+between frames, its scene with the moving bar by 1.5 to 5.4 (median 4.1; 5 of 181 frames under
+2), its `--detail` scene by 17 to 46, so the gate separates still from moving there, and a
+frame it misses costs one cadence period, not an event.
+
+*The montage* (`montageOn`, default true). When an orientation pass begins, the run composes
+one picture from the frame ring and the pass carries it as its one image (`Montage`): eight
+frames sampled evenly from the oldest the ring holds to the newest (all of them when it holds no
+more), four across and two down, oldest first in reading order, in a picture of the newest
+frame's size, so it costs the pass what one frame costs a policy turn. A cell is a quarter of
+the width and half of the height: the frame is drawn into its upper half at its own proportions
+and the lower half says when it was taken, in whole seconds of the run, the clock the pass's
+events are told in. The pass's text ends with the same times (`pictures: 8, taken at 11, 20, …
+s`), and the system prompt says what the picture is (the last minutes at a glance; without the
+montage the prompt is the text it was). One composition and one JPEG encode per pass (6 to 16
+ms on the development machine for a 448x256 picture of 16 to 26 KB); a pass that is sent again
+to a new session shows the same picture, and the pictures of the kept passes cost no new
+encoding on the engine after a rollover. A ring whose frames cannot be drawn gives no montage
+and the pass is text only. With the episode log the picture is `m-<n>.jpg` beside the frames.
+
+*The combat burst* (`burstTicks`, default 10; 0 switches it off). When the world model
+publishes a salient damage or death event, the next `burstTicks` capture ticks belong to the
+fight: the policy answers every frame of them, also an unchanged picture after `.` or `wait`
+(no idle step, no wait for the recheck time), and the event's text goes into its next turn as a
+line of its own, once: `alert: damage: <text>` (the policy's system prompt is unchanged). A
+further such event while a burst runs starts the count again. The burst takes hold with the
+next captured frame; its begin is a `burst` line in `run.jsonl` (`after_frame`, `until_frame`,
+`events`), and the status shows `bursts` and `burst_ticks_left`.
+
+*The load governor* (`governorOn`, default true). The run shares its engine with whoever else
+uses it and backs off while they do. Every 10 s it reads the engine's `GET /v1/status` on a
+client of its own, with the run's engine URL and key (so the loopback rule S10 holds for it as
+for the sessions); the route answers and closes, so each poll is a connection of its own. It
+takes `concurrency.running` plus `concurrency.queued` (from an engine without them,
+`activity.in_flight`) and subtracts the run's own turns: the engine counts every request it
+serves, the run's four sessions among them (in the live run the status showed up to two
+requests running and one queued that were all the run's), and a governor that counted those
+would slow the run down for its own work. The run's turns are counted generously (every turn in
+flight at any moment of the poll, or ended up to 50 ms before it), so what is left is certainly
+others' load; a single request of another client can hide behind a turn of the run for one
+poll, never the other way round. On two polls in a row with such load the run is *slowed*: the
+capture timer's period is twice `frameIntervalMs`, which halves the policy's rate with it, and
+the world model takes no turns (its frames stay unseen; the newest are its first turn
+afterwards). The orientation and the persona tier go on as they are. On two polls in a row
+without it the run is back at its own rate. A poll that fails says nothing and breaks both
+rows; after three failed polls in a row a slowed run is let go; an engine whose status cannot
+be read at all (no such route, no permission, another format) ends the governor for the run.
+Every poll is a `governor` line in `run.jsonl` (`running`, `queued`, `own`, `others`,
+`slowed`), every change a run event `game_run_governor`. The governor reads; it never posts and
+never changes a setting of the engine.
+
+The status gains `world` (`turns`, `published`, `failures`, `sessions`, `rollovers`,
+`skipped_for_load`, `prediction_misses`, `misses_in_row`, `cadence_raised`, `checks`, `state` and
 its `age_s`), `orientation` (`passes`, `failures`, `sessions`, `goal_status`, `plan_note`,
-`summary`, `age_s`) and `persona` (`turns`, `failures`, `sessions`, `pending`, and of the last
-answered turn `speech`, `impulse`, `applied`, `stimulus`, `age_s`); `game_run_start` says which
-tiers run and `game_run_stop` how many turns they took.
+`summary`, `age_s`), `persona` (`turns`, `failures`, `sessions`, `pending`, and of the last
+answered turn `speech`, `impulse`, `applied`, `stimulus`, `age_s`), `governor` (`slowed`,
+`polls`, `failures`, `slowdowns`, `off`, and what the last poll read), `frame_interval_ms` (the
+capture timer's period as it is now), `bursts` and `burst_ticks_left`; `game_run_start` says
+which tiers and parts run and `game_run_stop` how many turns they took, with the prediction
+misses, the bursts and the governor's polls and slow-downs.
 
 **The episode log** (`EpisodeLog`, `gameDriver.recordEpisode`; off by default because it puts every
 frame on disk). In the run folder: `episode.jsonl`, one JSON object per line, and every ring
@@ -1042,8 +1127,9 @@ needs to send a tier's requests to an engine again without the game. Every recor
 | `episode` | first line: `version` (1), driver version, goal, window, profile, frame width and format, `frame_interval_ms`, `ring_frames`, `change_threshold`, `idle_recheck_ms`, `pointer_settle_ms` |
 | `frame` | `n`, `file`, `changed`, `diff` (null: nothing to compare with), `keyframe`, `width`, `height`, `bytes`, `capture_ms`, `encode_ms`, `method` |
 | `policy` | `tier` (`policy`), `op` (`create`, `turn`, `truncate`, `delete`, `idle`), `session`, `step`, `segment`, `frame` (n), `request`, `reply` (`line`, `finish`, `messages`, `usage`, `engine`; for the other ops the session's id and message count), `action` (the parsed line: `kind`, `keys`, `buttons`, `tap_keys`, `tap_buttons`, `look`, `pointer`, `x`, `y`, `text`, `note`), `result` (`applied`, `rejected:<error>`, `refused:<code>`, `not_applied`, `done`, `fail`, `opening`), `reason`, `why` (of a truncate), `error` (a turn without a reply), `ms` (the step's stage times) |
-| `world` | `tier` (`world`), `op` (`create`, `turn`, `truncate`, `delete`), `session`, `frames` (the n of the frames the turn showed for the first time), `request`, `reply` (the reply's JSON object; for the other ops the session's id and message count), `reply_text` (instead of `reply`: the text of a reply that was no JSON object), `finish`, `usage` (`prompt`, `cached`, `completion`), `messages` (the session's count after the turn), `result` (`published`, `rejected:length`, `rejected:invalid_json`), `why` (of a truncate: `budget`, `rejected`), `ms` (`total`, `first_token`, `decode`), `error` (a turn without a reply) |
-| `orientation` | as `world` with `tier` `orientation` and no frames, `trigger` (`interval`, `idle`, `pause`) and `applied` (`goal: <text>` when the pass replaced the goal) |
+| `world` | `tier` (`world`), `op` (`create`, `turn`, `truncate`, `delete`), `session`, `frames` (the n of the frames the turn showed for the first time), `request`, `reply` (the reply's JSON object; for the other ops the session's id and message count), `reply_text` (instead of `reply`: the text of a reply that was no JSON object), `finish`, `usage` (`prompt`, `cached`, `completion`), `messages` (the session's count after the turn), `result` (`published`, `rejected:length`, `rejected:invalid_json`), `check` (the verdict of the reply's check of its last predictions) and `miss` (the run's cross-check of it), `why` (of a truncate: `budget`, `rejected`), `ms` (`total`, `first_token`, `decode`), `error` (a turn without a reply) |
+| `orientation` | as `world` with `tier` `orientation` and no frames, `trigger` (`interval`, `idle`, `pause`), `montage` (the file of the pass's picture, when it had one) and `applied` (`goal: <text>` when the pass replaced the goal) |
+| `montage` | the picture of an orientation pass, written before the pass's record: `n`, `file` (`m-<n>.jpg`), `frames` (the n of the ring frames it shows, oldest first), `times_s` (when each was taken), `width`, `height`, `bytes`, `compose_ms` |
 | `impulse` | the persona tier's records: as `world` with `tier` `persona` and no frames, `reply` (`speech`, `impulse`), `stimulus` (`say`, `salient_event`, `say+salient_event`) and `applied` (what the run did with the impulse; absent for `none`) |
 | `say` | a line of the player, written when `game_say` answers: `text`, `source` (`mcp`, `cli`), `speech` and `impulse` of the reply, or `queued` when the reply had not come (it is the `impulse` record that follows) |
 
@@ -1051,7 +1137,8 @@ Every kind is written by the tier it belongs to. A request is kept
 exactly as sent without storing a frame twice: `request` has `method`, `path`, `parts`, `bytes`
 and `sha256`, where `parts` is the body in pieces, a string for text as it was and
 `{"frame": "f-000012.jpg"}` for the base64 of that file's bytes; a body with several pictures
-(a world turn, or the turn after a tier cut its session back) names each in its place. A reader
+(a world turn, or the turn after a tier cut its session back) names each in its place, and an
+orientation pass names its montage the same way (`{"frame": "m-000003.jpg"}`). A reader
 joins the parts and proves with the length and the hash that it has the body that was sent; M10
 holds the rebuilt bodies against what the scripted engine received, request by request and
 session by session. The client hands the log its last request (`IEngine.LastSent`: the body in
@@ -1064,7 +1151,9 @@ the server does (per answered turn the messages its body carries and one for the
 must get the logged timeline back exactly; with an engine URL it sends the same requests to a
 session of its own and reports how the replies differ (for the policy tier: the action, the
 line without its note; for the other tiers: whether each reply is the JSON its format asks for,
-and which fields differ).
+and which fields differ; for the world tier also the live events by kind with how many were
+marked salient, and with `--system-file` a changed prompt is tried on the recorded frames, which
+is how the salience pass above was measured).
 
 **The engine client** (`SessionEngine`): one `SocketsHttpHandler` connection, HTTP/1.1, Nagle
 off, the turn body built in a reused buffer with the frame's base64 written straight into it.
@@ -1128,8 +1217,16 @@ records; the world tier's cadence, rate limit and frames; what the policy is tol
 orientation tier's passes, triggers and goal), `PersonaTests` (unit: no turn without a
 stimulus, stimuli close together as one turn, each kind of impulse, a momentary goal against
 the next orientation pass, `game_say` answered and queued, a lost session opened again with
-the conversation) and M10 with the three sessions of one run, `say` on the command line and
-`game_say` over MCP.
+the conversation), `SupervisorTests` (unit: the prediction check's rule and the world tier's
+turns at once; the kinds that can be salient; the montage's sampling, its cells and its place
+in a pass and in the episode; the burst's frames, its end and its `alert:` line; the governor's
+rows of polls, the run's own turns, the status client, and a run slowed and let go over HTTP)
+and M10 with the three sessions of one run, `say` on the command line, `game_say` over MCP,
+and all four sessions on the shipped configuration in one run. What M10 starts belongs to the
+test host: the game test targets and the drivers are in one job object with
+KILL_ON_JOB_CLOSE and BREAKAWAY_OK (the driver's held-input watchdog starts outside it and
+outlives the driver to release what it held), so a test host that is aborted or killed takes
+them along; a test that fails ends them itself, also the game that fails its first check.
 
 **Latency** (2026-12-26, the development machine of "Game-loop latency", Debug build, game test
 target `--detail` at 1280×720, frame 448×256 JPEG, Qwen4-35B-A3B NVFP4 on Basalt v0.11.0 with the
@@ -1163,7 +1260,23 @@ engine under its normal load, not a benchmark: 41 to 58 ms prompt and 45 to 106 
 for a turn into the cached session, 294 and 754 ms prompt for the two first turns. With the
 scripted engine (unit test, `personaMinIntervalMs` 600, five runs): two lines and a salient
 event sent 3 to 16 ms after a turn's request were answered by one turn whose request went out
-605 to 609 ms after that request.
+605 to 609 ms after that request. The supervisor's parts on the scripted engine (unit tests,
+frames every 50 ms): a burst of 10 ticks had 10 policy turns on its 10 frames and one of 4
+ticks 4, each after `wait` on a still picture, and idle steps from the frame after; with the
+world cadence at 4 ticks, turns of the cadence came 200 ms apart and the two turns the third
+and the fourth miss in a row asked for 46 and 48 ms after the turn before; the capture period's
+median was 47 ms alone, 94 ms while five requests of others were in the engine's status, and 47
+ms again two clear polls later, with 6 world turns skipped (three runs alike). All four
+sessions on the shipped configuration (M10, scripted engine, `orientationIntervalS` 3, two
+runs): the policy's steps 495 to 514 ms apart (40 gaps) beside 20 world turns, 3 passes with
+their montages, 2 persona turns and the governor's poll. A live run of the driver executable on
+the game test target (2026-12-26, the engine's four slots idle before and after, 90 s, every
+tier on, `orientationIntervalS` 20) was read for what flowed, not for time: 177 policy steps
+and 4 idle steps, 173 world turns (171 checks confirmed, 2 unclear, no miss), 4 orientation
+passes each with a montage of 8 frames, 1 persona turn, 8 governor polls (7 read, none with
+load of others; 1 failed as unavailable and changed nothing), every reply of the three slow tiers the JSON asked
+for, and the four sessions gone from the engine afterwards (GET 404). Not seen live: a burst
+(the scene has no damage), a refuted check, and a slow-down by the governor.
 
 ## Build process: parallel slices, sequential verification
 

@@ -26,7 +26,10 @@ no local engine is running, use the `windows_game_input` and `windows_screenshot
    actions, the model's notes, steps per second and step times. Look at the frame; do not trust the
    notes alone. `world.state` is what the driver's world model last saw (`age_s` seconds ago) and
    `orientation` its own summary of the run with `goal_status` (`on_track`, `done`, `blocked`,
-   `stalled`): the local model's words, useful hints, not facts.
+   `stalled`): the local model's words, useful hints, not facts. `governor.slowed: true` means
+   someone else is using the engine and the run plays at half its rate until they stop; that is
+   not a fault. `world.prediction_misses` counts how often the world model was wrong about a
+   picture that had not changed: a number that keeps growing means its `state` deserves less trust.
 4. `game_goal {goal}` when the next thing should happen; the run continues with the new goal.
    Read `goal` in the status first: the driver may have replaced the goal itself when it judged it
    done or out of reach (the run log's `game_run_goal` event then says `by: orientation`), or the

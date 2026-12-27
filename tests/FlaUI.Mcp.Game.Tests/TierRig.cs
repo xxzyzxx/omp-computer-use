@@ -14,6 +14,38 @@ internal sealed class RigWindow : IGameWindow
     public WindowProbe Probe() => new(true, true, Foreground, false, TierRig.Client.Width, TierRig.Client.Height);
 }
 
+/// <summary>
+/// Frames that are real pictures: a JPEG of one gray level at the frame's size, so a montage can be drawn from them.
+/// <see cref="Step"/> is added to the level after every frame (a picture that changes by itself); the thumbnail is the level.
+/// </summary>
+internal sealed class JpegFrames : IFrameGrabber
+{
+    private readonly byte[] _thumbnail = new byte[ChangeDetector.Cells];
+    public volatile int Level = 40;
+    public volatile int Step;
+    public int Grabs;
+
+    public Task<GrabbedFrame> GrabAsync(FrameGeometry geometry, CancellationToken cancel)
+    {
+        Interlocked.Increment(ref Grabs);
+        var level = (byte)Level;
+        if (Step != 0) Level = level + Step;
+        using var bitmap = new System.Drawing.Bitmap(geometry.Width, geometry.Height, System.Drawing.Imaging.PixelFormat.Format24bppRgb);
+        using (var graphics = System.Drawing.Graphics.FromImage(bitmap)) graphics.Clear(System.Drawing.Color.FromArgb(level, level, level));
+        Array.Fill(_thumbnail, level);
+        return Task.FromResult(new GrabbedFrame
+        {
+            Encoded = PlaywrightWindows.Mcp.Core.ImageOps.Encode(bitmap, PlaywrightWindows.Mcp.Core.ImageOps.Jpeg, 90),
+            Thumbnail = _thumbnail,
+            Width = geometry.Width,
+            Height = geometry.Height,
+            Method = "jpeg"
+        });
+    }
+
+    public void Dispose() { }
+}
+
 /// <summary>A recorder with a run folder (the tiers persist into it) that keeps the steps, the events and the tier lines.</summary>
 internal sealed class RigLog : IRunRecorder
 {
@@ -53,6 +85,15 @@ internal sealed class TierRig : IAsyncDisposable
         check = new { verdict = "unclear", text = "" }
     });
 
+    /// <summary>A world reply whose check of its last predictions has that verdict.</summary>
+    public static string WorldChecked(string state, string verdict, params (string Kind, string Text, bool Salient)[] events) => JsonSerializer.Serialize(new
+    {
+        state,
+        events = events.Select(e => new { kind = e.Kind, text = e.Text, salient = e.Salient }),
+        predict = new[] { "nothing moves" },
+        check = new { verdict, text = "" }
+    });
+
     public static string OrientationJson(string summary, string status, string? newGoal = null, string? note = null)
     {
         var reply = new JsonObject { ["summary_update"] = summary, ["goal_status"] = status };
@@ -84,6 +125,12 @@ internal sealed class TierRig : IAsyncDisposable
 
     /// <summary>How long a policy turn is in flight at the engine before its line comes.</summary>
     public volatile int PolicyDelayMs = 5;
+
+    /// <summary>The run's frames when they are to be something else than <see cref="Frames"/> (real pictures for a montage); set before <see cref="Start"/>.</summary>
+    public IFrameGrabber? Grabber;
+
+    /// <summary>The run's load governor polls the scripted engine's status this often; 0 runs without a governor. Set before <see cref="Start"/>.</summary>
+    public int GovernorPollMs;
     public EpisodeLog? Episode;
     public GameRun? Run;
 
@@ -151,10 +198,11 @@ internal sealed class TierRig : IAsyncDisposable
     public GameRun Start(Action<GameDriverConfig>? configure = null, bool world = true, bool orientation = false, bool episode = false, int triggerGapMs = 0,
         bool persona = false)
     {
+        // No montage unless a test asks for one: the rig's default frames are bytes, not pictures.
         var config = new GameDriverConfig
         {
             FirstTokenTimeoutMs = 2000, TurnTimeoutMs = 4000, FrameIntervalMs = 50, IdleRecheckMs = 50, WorldModelMinIntervalMs = 100,
-            OrientationIntervalS = 3600, PersonaMinIntervalMs = 100
+            OrientationIntervalS = 3600, PersonaMinIntervalMs = 100, MontageOn = false
         };
         config.Engine.Url = Engine.Url;
         config.Engine.Model = "scripted-model";
@@ -168,6 +216,8 @@ internal sealed class TierRig : IAsyncDisposable
             _clients.Add(client);
             return client;
         }
+        EngineStatusClient? load = null;
+        if (GovernorPollMs > 0) _clients.Add(load = new EngineStatusClient(Engine.Url, null));
         Run = new GameRun(new RunSettings
         {
             Goal = "reach the exit",
@@ -179,11 +229,13 @@ internal sealed class TierRig : IAsyncDisposable
             KeepAliveMs = 200,
             MonitorMs = 10,
             PausePollMs = 10,
-            OrientationTriggerGapMs = triggerGapMs
+            OrientationTriggerGapMs = triggerGapMs,
+            GovernorPollMs = Math.Max(1, GovernorPollMs)
         }, new RunParts
         {
-            Engine = NewClient(), Window = Window, Frames = Frames, Input = Input, User = new VisionLoopTests.Nobody(), Recorder = Log, Episode = Episode,
-            WorldEngine = world ? NewClient() : null, OrientationEngine = orientation ? NewClient() : null, PersonaEngine = persona ? NewClient() : null
+            Engine = NewClient(), Window = Window, Frames = Grabber ?? Frames, Input = Input, User = new VisionLoopTests.Nobody(), Recorder = Log, Episode = Episode,
+            WorldEngine = world ? NewClient() : null, OrientationEngine = orientation ? NewClient() : null, PersonaEngine = persona ? NewClient() : null,
+            Load = load
         });
         Run.Start();
         return Run;

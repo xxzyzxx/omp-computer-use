@@ -216,6 +216,31 @@ public sealed class GameDriverConfig
     [JsonPropertyName("personaMinIntervalMs")]
     public int PersonaMinIntervalMs { get; set; } = 2000;
 
+    /// <summary>
+    /// The montage of an orientation pass: eight frames sampled evenly from the ring, drawn into one picture of the ring's
+    /// frame size (four across, two down, each with its time in the run) and sent with the pass as its one image: the last
+    /// minute at a glance, for the price of one frame. On by default; off leaves the pass text only.
+    /// </summary>
+    [JsonPropertyName("montageOn")]
+    public bool MontageOn { get; set; } = true;
+
+    /// <summary>
+    /// The combat burst: after the world model reports a salient damage or death event, the policy answers every frame of
+    /// the next this many capture ticks, also an unchanged picture after <c>.</c> or <c>wait</c> (no idle step), and the
+    /// event's text goes into its next turn. 10 ticks are five seconds at two frames a second. 0 switches the burst off.
+    /// </summary>
+    [JsonPropertyName("burstTicks")]
+    public int BurstTicks { get; set; } = 10;
+
+    /// <summary>
+    /// The engine load governor: every ten seconds the run asks the engine what it is serving (<c>GET /v1/status</c>, on a
+    /// client of its own). While the engine serves or queues requests that are not this run's on two polls in a row, the
+    /// capture timer runs at twice <c>frameIntervalMs</c> and the world model takes no turns; two polls without such
+    /// requests later the run is back at its own rate. It reads the engine's status and changes nothing on the engine.
+    /// </summary>
+    [JsonPropertyName("governorOn")]
+    public bool GovernorOn { get; set; } = true;
+
     /// <summary>Every n-th frame goes into the run folder; 0 = none (S11).</summary>
     [JsonPropertyName("saveFrames")]
     public int SaveFrames { get; set; }
@@ -296,6 +321,7 @@ public sealed class GameDriverConfig
         WorldModelMinIntervalMs = Clamp("worldModelMinIntervalMs", WorldModelMinIntervalMs, 0, 60_000);
         OrientationIntervalS = Clamp("orientationIntervalS", OrientationIntervalS, 1, 86_400);
         PersonaMinIntervalMs = Clamp("personaMinIntervalMs", PersonaMinIntervalMs, 0, 600_000);
+        BurstTicks = Clamp("burstTicks", BurstTicks, 0, 1000);
         if (string.IsNullOrWhiteSpace(PersonaBrief)) PersonaBrief = PersonaPrompt.DefaultBrief;
         if (double.IsNaN(ChangeThreshold) || ChangeThreshold is < 0 or > 255)
         {

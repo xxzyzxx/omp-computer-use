@@ -225,7 +225,10 @@ public sealed class RunController : IAsyncDisposable
                 var orientationEngine = config.OrientationOn ? new SessionEngine(engineUrl, key) : null;
                 // The persona's client opens no connection before its first stimulus.
                 var personaEngine = config.PersonaOn ? new SessionEngine(engineUrl, key) : null;
-                var grabber = new WindowFrameGrabber(profile, _host.Frames, window, config.FrameFormat, config.FrameQuality ?? _host.Config.JpegQuality);
+                // The load governor reads the engine's status on a client of its own, at the run's URL and with its key.
+                var load = config.GovernorOn ? new EngineStatusClient(engineUrl, key) : null;
+                var quality = config.FrameQuality ?? _host.Config.JpegQuality;
+                var grabber = new WindowFrameGrabber(profile, _host.Frames, window, config.FrameFormat, quality);
                 var run = new GameRun(new RunSettings
                 {
                     Goal = goal.Trim(),
@@ -236,7 +239,8 @@ public sealed class RunController : IAsyncDisposable
                     WindowHandle = window.Handle,
                     Profile = profile.DisplayName,
                     MaxSeconds = GameDriverConfig.Cap(driver.MaxSeconds, maxSeconds),
-                    MaxSteps = GameDriverConfig.Cap(driver.MaxSteps, maxSteps)
+                    MaxSteps = GameDriverConfig.Cap(driver.MaxSteps, maxSteps),
+                    MontageQuality = quality
                 }, new RunParts
                 {
                     Engine = engine,
@@ -248,9 +252,10 @@ public sealed class RunController : IAsyncDisposable
                     Episode = episode,
                     WorldEngine = worldEngine,
                     OrientationEngine = orientationEngine,
-                    PersonaEngine = personaEngine
+                    PersonaEngine = personaEngine,
+                    Load = load
                 });
-                var engines = new IAsyncDisposable?[] { engine, worldEngine, orientationEngine, personaEngine }.Where(e => e != null).Select(e => e!).ToArray();
+                var engines = new IAsyncDisposable?[] { engine, worldEngine, orientationEngine, personaEngine, load }.Where(e => e != null).Select(e => e!).ToArray();
                 (_run, _recorder, _episode, _runLock, _engines, _grabber, _window, _profile) = (run, recorder, episode, runLock, engines, grabber, window, profile);
                 run.Start();
                 _ = run.Completion.ContinueWith(_ => Finished(run), TaskScheduler.Default);

@@ -36,6 +36,12 @@ public sealed class RunSettings
 
     /// <summary>How often a paused run looks at its conditions again.</summary>
     public int PausePollMs { get; init; } = 50;
+
+    /// <summary>How often the load governor asks the engine what it is serving.</summary>
+    public int GovernorPollMs { get; init; } = 10_000;
+
+    /// <summary>The JPEG quality of an orientation pass's montage (the frames' own quality).</summary>
+    public int MontageQuality { get; init; } = 80;
 }
 
 /// <summary>The run's collaborators, each behind an interface so the loop runs on fakes in the unit tests.</summary>
@@ -60,6 +66,9 @@ public sealed class RunParts
     /// <summary>The persona tier's own client (<c>personaOn</c>); null runs without the tier.</summary>
     public IEngine? PersonaEngine { get; init; }
 
+    /// <summary>The engine's status for the load governor (<c>governorOn</c>); null runs without the governor.</summary>
+    public IEngineStatus? Load { get; init; }
+
     public TimeProvider Time { get; init; } = TimeProvider.System;
 }
 
@@ -79,7 +88,11 @@ public sealed class RunParts
 /// levels: the standing goal (from game_start and game_goal, a new long goal of the orientation tier, a persistent impulse
 /// of the persona) and the goal the policy pursues, which is the standing goal unless a momentary goal of the persona is in
 /// flight; the next orientation pass ends that. What a tier says about the goal is applied by the run, and only while the
-/// goal is still the one the tier read when its turn began.
+/// goal is still the one the tier read when its turn began. Three more things are the supervisor's: the combat burst (a
+/// salient damage or death event of the world model makes the policy answer every frame for <c>burstTicks</c> capture
+/// ticks and puts the event's text into its next turn), the montage an orientation pass is shown (eight frames of the ring
+/// in one picture), and the load governor's slow-down (the capture timer at twice its period, no world turns, while others
+/// use the engine).
 /// </summary>
 public sealed class GameRun
 {
@@ -98,6 +111,7 @@ public sealed class GameRun
     private WorldModelTier? _world;
     private OrientationTier? _orientation;
     private PersonaTier? _persona;
+    private LoadGovernor? _governor;
     private Task _loop = Task.CompletedTask;
     private ITimer? _monitor;
 
@@ -124,6 +138,19 @@ public sealed class GameRun
 
     /// <summary>What the persona wants looked at: a <c>focus:</c> line of the next policy turn. Under <see cref="_lock"/>.</summary>
     private string? _focus;
+
+    /// <summary>
+    /// The combat burst: frames up to this number are answered one by one, also an unchanged picture after <c>.</c> or
+    /// <c>wait</c> (0: no burst yet). Written under <see cref="_lock"/>, read by the loop without it.
+    /// </summary>
+    private long _burstUntil;
+
+    /// <summary>The text of the event that began the burst: an <c>alert:</c> line of the next policy turn. Under <see cref="_lock"/>.</summary>
+    private string? _alert;
+    private int _bursts;
+
+    /// <summary>Montages composed so far (the orientation tier's task only).</summary>
+    private int _montages;
     private bool _userPaused;
     private long _userBaseline = long.MinValue, _lastUserInput = long.MinValue;
     private string? _enginePause;
@@ -251,7 +278,10 @@ public sealed class GameRun
             episode = _p.Episode != null,
             world_model = _p.WorldEngine != null,
             orientation = _p.OrientationEngine != null,
-            persona = _p.PersonaEngine != null
+            persona = _p.PersonaEngine != null,
+            montage = _p.OrientationEngine != null && _c.MontageOn,
+            burst_ticks = _c.BurstTicks,
+            governor = _p.Load != null
         });
         _p.Episode?.Start(new
         {
@@ -270,25 +300,128 @@ public sealed class GameRun
         _monitor = _time.CreateTimer(_ => Monitor(), null, TimeSpan.FromMilliseconds(_s.MonitorMs), TimeSpan.FromMilliseconds(_s.MonitorMs));
         _producer = new FrameProducer(_ring, _p.Frames, _time, _c.FrameIntervalMs, CaptureGeometry, _p.Episode == null ? null : _p.Episode.Frame, CaptureFailed);
         _producer.Start();
+        if (_p.Load != null)
+        {
+            _governor = new LoadGovernor(_p.Load, OwnTurns, Governed, _p.Recorder, _time, RunMs, _s.GovernorPollMs);
+        }
         if (_p.WorldEngine != null)
         {
-            _world = new WorldModelTier(_c, _s.Brief, _p.WorldEngine, _ring, _p.Episode, _p.Recorder, _time, RunMs, _s.KeepAliveMs);
+            // While the governor has slowed the run for the load of others, the world model takes no turns.
+            _world = new WorldModelTier(_c, _s.Brief, _p.WorldEngine, _ring, _p.Episode, _p.Recorder, _time, RunMs, _s.KeepAliveMs,
+                _governor == null ? null : () => _governor.Slowed);
         }
         if (_p.PersonaEngine != null)
         {
             _persona = new PersonaTier(_c, _s.Brief, _p.PersonaEngine, _world, _p.Episode, _p.Recorder, _time, RunMs, CurrentGoal, ApplyImpulse, _s.KeepAliveMs);
-            // A salient event of the world model is the persona's stimulus; without a world model only game_say is.
-            if (_world != null) _world.SalientPublished = _persona.Salient;
             _persona.Start(_tierStop.Token);
         }
-        _world?.Start(_tierStop.Token);
+        if (_world != null)
+        {
+            // A salient event of the world model begins the combat burst when it is damage or death, and is the persona's
+            // stimulus (without a world model only game_say is).
+            _world.SalientPublished = Salient;
+            _world.Start(_tierStop.Token);
+        }
         if (_p.OrientationEngine != null)
         {
             _orientation = new OrientationTier(_c, _s.Brief, _p.OrientationEngine, _world, _p.Episode, _p.Recorder, _time, RunMs, CurrentGoal, SettleGoal,
-                () => State == RunState.Running, _s.KeepAliveMs, _s.OrientationTriggerGapMs, _persona);
+                () => State == RunState.Running, _s.KeepAliveMs, _s.OrientationTriggerGapMs, _persona, _c.MontageOn ? ComposeMontage : null);
             _orientation.Start(_tierStop.Token);
         }
+        _governor?.Start(_tierStop.Token);
         _loop = Task.Run(LoopAsync);
+    }
+
+    /// <summary>The salient events of a world reply, on the world tier's task: the burst first, then the persona's stimulus.</summary>
+    private void Salient(IReadOnlyList<WorldEvent> events)
+    {
+        Burst(events);
+        _persona?.Salient(events);
+    }
+
+    /// <summary>The line of the run log that says a burst began.</summary>
+    public const string BurstLog = "burst";
+
+    /// <summary>
+    /// The combat burst. A salient damage or death event means the next seconds decide: for the next <c>burstTicks</c>
+    /// capture ticks the policy answers every frame (no idle step, no wait for an unchanged picture's recheck time), and
+    /// the event's text is an <c>alert:</c> line of its next turn. A further such event while a burst runs starts the count
+    /// again. The burst takes hold with the next captured frame.
+    /// </summary>
+    private void Burst(IReadOnlyList<WorldEvent> events)
+    {
+        if (_c.BurstTicks <= 0) return;
+        var hits = events.Where(e => e.Salient && e.Kind is "damage" or "death").ToList();
+        if (hits.Count == 0) return;
+        var text = string.Join("; ", hits.Select(e => $"{e.Kind}: {PersonaTier.Line(e.Text, WorldModelPrompt.EventChars)}"));
+        long from, until;
+        int number;
+        lock (_lock)
+        {
+            from = _ring.LastSeq;
+            until = from + _c.BurstTicks;
+            Volatile.Write(ref _burstUntil, until);
+            _alert = "alert: " + text;
+            number = ++_bursts;
+        }
+        _p.Recorder.Tier(BurstLog, new { burst = number, at_ms = Math.Round(RunMs(), 1), events = text, ticks = _c.BurstTicks, after_frame = from, until_frame = until });
+    }
+
+    /// <summary>The run's own turns the engine may be counting: in flight now, or ended at or after <paramref name="since"/>.</summary>
+    private int OwnTurns(long since)
+    {
+        var own = 0;
+        foreach (var engine in new[] { _p.Engine, _p.WorldEngine, _p.OrientationEngine, _p.PersonaEngine })
+        {
+            if (engine != null && (engine.TurnInFlight || engine.LastTurnEnd >= since)) own++;
+        }
+        return own;
+    }
+
+    /// <summary>The load governor's word: the capture timer at twice its period while others use the engine, at its own again after.</summary>
+    private void Governed(bool slowed)
+    {
+        if (_producer is { } producer) producer.IntervalMs = slowed ? _c.FrameIntervalMs * 2 : _c.FrameIntervalMs;
+    }
+
+    /// <summary>
+    /// The montage of an orientation pass (on that tier's task): eight frames sampled evenly from the ring, in one picture
+    /// of the newest frame's size, each with its time in the run. Null when the ring is empty or none of its frames can be
+    /// drawn; the pass is then text only. With an episode log the picture is written beside the frames.
+    /// </summary>
+    private MontagePicture? ComposeMontage()
+    {
+        var start = _time.GetTimestamp();
+        var sample = Montage.Sample(_ring.Snapshot());
+        if (sample.Count == 0) return null;
+        var newest = sample[^1];
+        var times = sample.Select(f => Math.Max(0, Ms(_startedAt, f.Timestamp) / 1000)).ToArray();
+        byte[]? bytes;
+        try
+        {
+            bytes = Montage.Compose(sample, times.Select(Montage.Caption).ToArray(), newest.Width, newest.Height, _s.MontageQuality);
+        }
+        catch (Exception ex) when (ex is ArgumentException or System.Runtime.InteropServices.ExternalException or InvalidOperationException or OutOfMemoryException)
+        {
+            Console.Error.WriteLine($"montage not composed: {ex.GetType().Name}: {ex.Message}");
+            bytes = null;
+        }
+        if (bytes == null) return null;
+        var number = ++_montages;
+        var montage = new MontagePicture(new FrameEntry
+        {
+            Seq = number,
+            Timestamp = _time.GetTimestamp(),
+            Utc = _time.GetUtcNow().UtcDateTime,
+            Encoded = bytes,
+            MimeType = "image/jpeg",
+            Width = newest.Width,
+            Height = newest.Height,
+            Method = "montage",
+            File = EpisodeLog.MontageFile(number)
+        }, sample.Select(f => f.Seq).ToArray(), times, _time.GetElapsedTime(start).TotalMilliseconds);
+        _p.Episode?.Montage(montage);
+        return montage;
     }
 
     private double RunMs() => _time.GetElapsedTime(_startedAt).TotalMilliseconds;
@@ -749,6 +882,7 @@ public sealed class GameRun
             _monitor?.Dispose();
             _p.Input.ReleaseAll();
             _tierStop.Cancel();
+            if (_governor != null) await _governor.StopAsync();
             if (_world != null) await _world.StopAsync();
             if (_persona != null) await _persona.StopAsync();
             if (_orientation != null) await _orientation.StopAsync();
@@ -776,7 +910,11 @@ public sealed class GameRun
                 frames = _ring.LastSeq,
                 world_turns = _world?.Turns,
                 orientation_passes = _orientation?.Passes,
-                persona_turns = _persona?.Turns
+                persona_turns = _persona?.Turns,
+                prediction_misses = _world?.PredictionMisses,
+                bursts = Volatile.Read(ref _bursts),
+                governor_polls = _governor?.Polls,
+                governor_slowdowns = _governor?.Slowdowns
             });
         }
     }
@@ -1017,7 +1155,8 @@ public sealed class GameRun
                 if (entry.Timestamp >= stepStart) return (null, false);
                 continue;
             }
-            if (!settle && !recheck) return (entry, false);
+            // In a combat burst every frame is answered: an unchanged picture is not held back for its recheck time.
+            if (!settle && (!recheck || entry.Seq <= Volatile.Read(ref _burstUntil))) return (entry, false);
             if (entry.Keyframe != _sentKeyframe) return (entry, false);
             if (settle)
             {
@@ -1088,7 +1227,9 @@ public sealed class GameRun
         // A world state the policy has not been told that carries a salient event is news too: the watcher saw what the
         // change gate did not (the gate looks at the whole picture; a heart less is a few pixels).
         if (_world?.Latest is { Salient: true } salient && salient.Turn != _worldTold) news = true;
-        if (waitedOut && _lastIdle && !news && _pendingNote == null)
+        // In a combat burst there are no idle steps: the policy answers every frame until the burst's ticks are over.
+        var burst = frame.Seq <= Volatile.Read(ref _burstUntil);
+        if (waitedOut && _lastIdle && !news && !burst && _pendingNote == null)
         {
             // The default loop idles: the model's last line was "." or "wait", nothing is held, the picture has not changed for
             // the recheck time and there is nothing new to tell, so its answer would be the same line. No turn is sent.
@@ -1112,10 +1253,10 @@ public sealed class GameRun
         string text;
         int goalSent;
         int worldSent;
-        string? focusSent;
+        string? focusSent, alertSent;
         lock (_lock)
         {
-            text = ComposeText(segmentStart, out goalSent, out worldSent, out focusSent);
+            text = ComposeText(segmentStart, out goalSent, out worldSent, out focusSent, out alertSent);
         }
         var countBefore = _messages;
         var capture = new StepCapture(frame.Seq, frame.Utc, Ms(frame.Timestamp, _time.GetTimestamp()), frame.Changed, frame.Diff);
@@ -1142,9 +1283,11 @@ public sealed class GameRun
         _worldTold = worldSent;
         lock (_lock)
         {
-            // What this turn told, and no more: a goal set or a focus named while it was in flight is told by the next one.
+            // What this turn told, and no more: a goal set, a focus named or a burst begun while it was in flight is told by
+            // the next one.
             if (goalSent > _goalTold) _goalTold = goalSent;
             if (focusSent != null && ReferenceEquals(_focus, focusSent)) _focus = null;
+            if (alertSent != null && ReferenceEquals(_alert, alertSent)) _alert = null;
         }
         if (segmentStart)
         {
@@ -1287,16 +1430,19 @@ public sealed class GameRun
     /// empty when there is none of these. The state's line shows its age, the seconds since it was published: the policy
     /// reads what the world tier last said and never waits for it.
     /// </summary>
-    private string ComposeText(bool segmentStart, out int goalSent, out int worldSent, out string? focusSent)
+    private string ComposeText(bool segmentStart, out int goalSent, out int worldSent, out string? focusSent, out string? alertSent)
     {
+        alertSent = _alert;
         // The goal's count this text tells: the carry-over of a segment start names the goal as it is, as a new goal does.
         var goalNew = _goalVersion != _goalTold;
         goalSent = segmentStart || goalNew ? _goalVersion : _goalTold;
         worldSent = _worldTold;
         focusSent = _focus;
-        var parts = new List<string>(5);
+        var parts = new List<string>(6);
         if (segmentStart) parts.Add(_memory.CarryOver(_goal, _time.GetElapsedTime(_startedAt).TotalSeconds, _steps));
         else if (goalNew) parts.Add("new goal: " + _goal);
+        // The damage or death that began a combat burst, told once.
+        if (_alert != null) parts.Add(_alert);
         // What the persona wants looked at, told once.
         if (_focus != null) parts.Add("focus: " + _focus);
         if (_world?.Latest is { } world && (segmentStart || world.Turn != _worldTold))
@@ -1522,6 +1668,10 @@ public sealed class GameRun
                 World = _world?.Status(),
                 Orientation = _orientation?.Status(),
                 Persona = _persona?.Status(),
+                Governor = _governor?.Status(),
+                FrameIntervalMs = _producer?.IntervalMs ?? _c.FrameIntervalMs,
+                Bursts = _bursts,
+                BurstTicksLeft = (int)Math.Clamp(_burstUntil - _ring.LastSeq, 0, int.MaxValue),
                 StepsPerSecond = Math.Round(_stats.StepsPerSecond(now, _time.TimestampFrequency, 10_000, age), 2),
                 StepTimes = _stats.Summary(),
                 LastActions = _memory.Recent.ToList(),
@@ -1572,6 +1722,17 @@ public sealed record RunStatus
 
     /// <summary>The persona tier: its turns, and what it last said and wanted with what the run did about it; null without the tier.</summary>
     public object? Persona { get; init; }
+
+    /// <summary>The load governor: whether the run is slowed for the load of others, its polls and what the last one read; null without it.</summary>
+    public object? Governor { get; init; }
+
+    /// <summary>The capture timer's period now: <c>frameIntervalMs</c>, or twice that while the governor has slowed the run.</summary>
+    public int FrameIntervalMs { get; init; }
+
+    /// <summary>Combat bursts so far, and the capture ticks the running one has left (0: none runs).</summary>
+    public int Bursts { get; init; }
+
+    public int BurstTicksLeft { get; init; }
 
     /// <summary>
     /// While <see cref="Goal"/> is a momentary goal of the persona: the standing goal, which counts again after the next
@@ -1635,6 +1796,10 @@ public sealed record RunStatus
         world = World,
         orientation = Orientation,
         persona = Persona,
-        standing_goal = StandingGoal
+        standing_goal = StandingGoal,
+        frame_interval_ms = FrameIntervalMs,
+        bursts = Bursts,
+        burst_ticks_left = BurstTicksLeft,
+        governor = Governor
     };
 }

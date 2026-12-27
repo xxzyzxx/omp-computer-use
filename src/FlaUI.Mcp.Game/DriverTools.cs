@@ -78,8 +78,10 @@ public sealed class DriverTools : IMcpToolHost
             Description = "The run's state (running, paused with reason, stopped with reason and message), goal, steps, steps a second, step " +
                           "times, last actions and notes, tokens in the current context segment, segments, unreadable replies, connections, " +
                           "idle steps (no turn sent: the model waits and the picture is unchanged), frames captured, world (the world " +
-                          "model's last state of the game and its age), orientation (the run's own summary and its goal_status), persona " +
-                          "(what the character last said and wanted; standing_goal while its goal is only for now) and " +
+                          "model's last state of the game and its age, its prediction_misses), orientation (the run's own summary and its " +
+                          "goal_status), persona (what the character last said and wanted; standing_goal while its goal is only for now), " +
+                          "bursts (after damage or death the model answers every frame for a while), governor (slowed: others use the " +
+                          "engine, so frames come at twice frame_interval_ms and the world model rests) and " +
                           "the run folder. wait_ms (up to 30000) returns earlier when the state changes or the model reports done or fail. " +
                           "image=true adds the game's current picture. Without a run it lists the game windows.",
             InputSchema = new

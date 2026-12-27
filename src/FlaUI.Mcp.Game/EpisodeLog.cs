@@ -9,7 +9,8 @@ namespace PlaywrightWindows.Mcp.Game;
 /// <summary>The <c>kind</c> of an episode record.</summary>
 public static class EpisodeKinds
 {
-    public const string Episode = "episode", Frame = "frame", World = "world", Policy = "policy", Impulse = "impulse", Orientation = "orientation", Say = "say";
+    public const string Episode = "episode", Frame = "frame", World = "world", Policy = "policy", Impulse = "impulse", Orientation = "orientation", Say = "say",
+        Montage = "montage";
 }
 
 /// <summary>The tiers whose engine requests an episode keeps; the replay harness selects by them.</summary>
@@ -48,7 +49,10 @@ public sealed record EpisodeExchange
     /// <summary>The ring frame the turn answered: the image in the request's body is this frame's file.</summary>
     public FrameEntry? Frame { get; init; }
 
-    /// <summary>The ring frames a tier's turn showed for the first time, oldest first (written as <c>frames</c>).</summary>
+    /// <summary>
+    /// The pictures a tier's turn showed for the first time, oldest first: ring frames are written as <c>frames</c> (their
+    /// numbers), an orientation pass's montage as <c>montage</c> (its file).
+    /// </summary>
     public IReadOnlyList<FrameEntry>? Frames { get; init; }
 
     /// <summary>
@@ -104,6 +108,16 @@ public sealed record EpisodeExchange
 
     /// <summary>What the run did with an impulse (the goal it set, or none).</summary>
     public string? Applied { get; init; }
+
+    // world
+    /// <summary>The verdict of a world turn's check of its last predictions: confirmed, refuted, unclear.</summary>
+    public string? Check { get; init; }
+
+    /// <summary>
+    /// The run's cross-check of a world turn's verdict: true when it counts as a prediction miss (refuted while the
+    /// picture had not changed since the prediction); written for every world turn that has a verdict.
+    /// </summary>
+    public bool? Miss { get; init; }
 }
 
 /// <summary>A <c>say</c> record: what a person told the character through <c>game_say</c> and what came back.</summary>
@@ -131,6 +145,8 @@ public sealed record EpisodeSay
 /// <list type="bullet">
 /// <item><c>episode</c>: the first line; the format version and the run's settings.</item>
 /// <item><c>frame</c>: n, file, changed, diff, keyframe, width, height, bytes, capture_ms, encode_ms, method.</item>
+/// <item><c>montage</c>: the picture of an orientation pass, <c>m-&lt;n&gt;.jpg</c>: n, file, frames (the ring frames it shows,
+/// oldest first), times_s (when each was taken, seconds of the run), width, height, bytes, compose_ms.</item>
 /// <item><c>policy</c>, <c>world</c>, <c>orientation</c>, <c>impulse</c>: <see cref="EpisodeExchange"/>.</item>
 /// <item><c>say</c>: <see cref="EpisodeSay"/>.</item>
 /// </list>
@@ -167,6 +183,12 @@ public sealed class EpisodeLog : IDisposable
     /// <summary>The file name of frame <paramref name="seq"/>.</summary>
     public static string FrameFile(long seq, string mimeType)
         => $"f-{seq.ToString("D6", CultureInfo.InvariantCulture)}.{(mimeType == "image/png" ? "png" : "jpg")}";
+
+    /// <summary>The file name of the <paramref name="n"/>-th montage of a run (always a JPEG).</summary>
+    public static string MontageFile(int n) => $"m-{n.ToString("D6", CultureInfo.InvariantCulture)}.jpg";
+
+    /// <summary>The episode file of a picture: a ring frame's follows from its number, any other picture names its own.</summary>
+    public static string FileOf(FrameEntry picture) => picture.File ?? FrameFile(picture.Seq, picture.MimeType);
 
     /// <summary>The first record: the format version and <paramref name="settings"/> (the run's goal, window and capture settings).</summary>
     public void Start(object settings)
@@ -213,6 +235,41 @@ public sealed class EpisodeLog : IDisposable
         Write(record);
     }
 
+    /// <summary>The montage of an orientation pass: its file, then its record. Written before the pass's own record, which names the file.</summary>
+    public void Montage(MontagePicture montage)
+    {
+        lock (_lock)
+        {
+            if (_log == null) return;
+        }
+        var picture = montage.Picture;
+        var file = FileOf(picture);
+        try
+        {
+            using var stream = new FileStream(Path.Combine(Folder, file), FileMode.Create, FileAccess.Write, FileShare.Read);
+            stream.Write(picture.Encoded.Span);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            Fail(ex);
+            return;
+        }
+        var record = Head(EpisodeKinds.Montage, picture.Utc, Ms(picture.Timestamp));
+        record["n"] = picture.Seq;
+        record["file"] = file;
+        var frames = new JsonArray();
+        foreach (var frame in montage.Frames) frames.Add(frame);
+        record["frames"] = frames;
+        var times = new JsonArray();
+        foreach (var time in montage.TimesS) times.Add(Math.Round(time, 1));
+        record["times_s"] = times;
+        record["width"] = picture.Width;
+        record["height"] = picture.Height;
+        record["bytes"] = picture.Encoded.Length;
+        record["compose_ms"] = Math.Round(montage.ComposeMs, 2);
+        Write(record);
+    }
+
     /// <summary>A request of a tier and what came back.</summary>
     public void Exchange(EpisodeExchange exchange)
     {
@@ -228,8 +285,14 @@ public sealed class EpisodeLog : IDisposable
         if (exchange.Frames != null)
         {
             var numbers = new JsonArray();
-            foreach (var frame in exchange.Frames) numbers.Add(frame.Seq);
-            record["frames"] = numbers;
+            string? montage = null;
+            foreach (var frame in exchange.Frames)
+            {
+                if (frame.File != null) montage = frame.File;
+                else numbers.Add(frame.Seq);
+            }
+            if (numbers.Count > 0 || montage == null) record["frames"] = numbers;
+            if (montage != null) record["montage"] = montage;
         }
         if (exchange.Why != null) record["why"] = exchange.Why;
         if (exchange.Request is { } sent)
@@ -250,6 +313,8 @@ public sealed class EpisodeLog : IDisposable
         if (exchange.Result != null) record["result"] = exchange.Result;
         if (exchange.Reason != null) record["reason"] = exchange.Reason;
         if (exchange.Applied != null) record["applied"] = exchange.Applied;
+        if (exchange.Check != null) record["check"] = exchange.Check;
+        if (exchange.Miss is { } miss) record["miss"] = miss;
         if (exchange.Ms != null) record["ms"] = JsonSerializer.SerializeToNode(exchange.Ms, Options);
         Write(record);
     }
@@ -308,7 +373,7 @@ public sealed class EpisodeLog : IDisposable
             {
                 var span = sent.Images[i];
                 parts.Add(Encoding.UTF8.GetString(body[at..span.Offset]));
-                parts.Add(new JsonObject { ["frame"] = FrameFile(shown[i].Seq, shown[i].MimeType) });
+                parts.Add(new JsonObject { ["frame"] = FileOf(shown[i]) });
                 at = span.Offset + span.Length;
             }
         }
